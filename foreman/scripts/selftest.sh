@@ -95,16 +95,27 @@ expect_no_grep() { local name="$1" pat="$2"; shift 2; local out rc; out="$("$@" 
 expect_rc()   { local name="$1" want="$2"; shift 2; "$@" >/dev/null 2>&1; local rc=$?; if [ "$rc" = "$want" ]; then ok "$name"; else bad "$name" "rc=${rc}，期望 ${want}"; fi; }
 # 只模拟进程行为，argv 与真实 bridge 相同；每条线程独占一个进程。
 cat > "$T/codex_appserver.py" <<'PY'
-import os, signal, time
+import os, signal, sys, time
+from pathlib import Path
 if os.environ.get("FIXTURE_IGNORE_TERM") == "1":
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
+pid_path = Path(sys.argv[2]) / "bridge.pid"
+tmp = pid_path.with_suffix(f".{os.getpid()}.tmp")
+tmp.write_text(str(os.getpid()))
+tmp.replace(pid_path)
 time.sleep(600)
 PY
 start_fixture_hold() {
   mkdir -p "$1/queue"
   "$REAL_PYTHON" "$T/codex_appserver.py" serve "$1" </dev/null >/dev/null 2>&1 &
   fixture_pid=$!
-  printf '%s' "$fixture_pid" > "$1/bridge.pid"
+  local i
+  for i in $(seq 1 100); do
+    [ "$(cat "$1/bridge.pid" 2>/dev/null)" != "$fixture_pid" ] || return 0
+    sleep .02
+  done
+  bad "模拟执行体未发布 PID" "$1"
+  return 1
 }
 make_hold_fixture() { # <票目录> <线程> <轮次> <bridge pid> <PR> <角色>
   local dir="$1" thread="$2" n="$3" pid="$4" pr="$5" role="$6" hd="$1/hold-$2" prefix="$1/run-$3"
@@ -615,48 +626,56 @@ if [ -n "$req3" ]; then
   kill "$stale_pid"
   rm -rf "$d2/hold-stale" "$d2"/run-197.* "$d2"/run-198.* "$d2"/run-200.*
   rm -f "$d2"/run-99.*
-  nn=1; while [ -f "$d2/run-$nn.argv" ] || [ -f "$d2/run-$nn.jsonl" ]; do nn=$((nn+1)); done
-  printf 'implement' > "$d2/run-$nn.thread"; printf '%s' "$sp" > "$d2/run-$nn.pid"; : > "$d2/run-$nn.argv"
-  mkdir -p "$d2/hold-implement/queue"; : > "$d2/hold-implement/queue/run-$nn.request.json"
-  old_started=$(( $(date +%s) - 65 )); printf '%s' "$old_started" > "$d2/run-$nn.started"
-  expect_grep "wait 把 QUEUED 轮次当在跑" "等待 1 个会话" "$F" wait 2 --timeout 1 --no-report
-  queued_elapsed="$($F status 2 | awk -v n="run#$nn" '$2==n {print $7}')"
-  rm -f "$d2/hold-implement/queue/run-$nn.request.json"; printf '{"run":"run-%s"}' "$nn" > "$d2/hold-implement/active.json"
-  running_elapsed="$($F status 2 | awk -v n="run#$nn" '$2==n {print $7}')"
+  kill "$sp"; wait "$sp" 2>/dev/null || true
+  # 这组只测活动轮数，用独立票，避免之前故意制造的启动失败也入选 wait。
+  "$F" here wait-queue >/dev/null
+  queue_dir="${d2%/*}/wait-queue"
+  start_fixture_hold "$queue_dir/hold-implement"; sp=$fixture_pid
+  nn=1
+  printf 'implement' > "$queue_dir/run-$nn.thread"; printf '%s' "$sp" > "$queue_dir/run-$nn.pid"; : > "$queue_dir/run-$nn.argv"
+  mkdir -p "$queue_dir/hold-implement/queue"; : > "$queue_dir/hold-implement/queue/run-$nn.request.json"
+  old_started=$(( $(date +%s) - 65 )); printf '%s' "$old_started" > "$queue_dir/run-$nn.started"
+  expect_grep "wait 把 QUEUED 轮次当在跑" "等待 1 个会话" "$F" wait wait-queue --timeout 1 --no-report
+  queued_elapsed="$($F status wait-queue | awk -v n="run#$nn" '$2==n {print $7}')"
+  rm -f "$queue_dir/hold-implement/queue/run-$nn.request.json"; printf '{"run":"run-%s"}' "$nn" > "$queue_dir/hold-implement/active.json"
+  running_elapsed="$($F status wait-queue | awk -v n="run#$nn" '$2==n {print $7}')"
   elapsed_seconds() { case "$1" in *m*s) printf '%s' "$1" | awk -F'm|s' '{print $1*60+$2}' ;; *) return 1 ;; esac; }
   qsec="$(elapsed_seconds "$queued_elapsed")"; rsec="$(elapsed_seconds "$running_elapsed")"
-  if [ "$rsec" -ge "$qsec" ] && [ "$(cat "$d2/run-$nn.started")" = "$old_started" ]; then ok "QUEUED→RUNNING 主用时沿用派发时间不归零"; else bad "QUEUED→RUNNING 用时归零"; fi
-  rm -f "$d2/hold-implement/active.json"
-  start_fixture_hold "$d2/hold-parallel"; parallel_pid=$fixture_pid
-  printf 'a' > "$d2/run-96.pr"; printf 'parallel' > "$d2/run-96.thread"; printf '%s' "$parallel_pid" > "$d2/run-96.pid"; : > "$d2/run-96.argv"
-  expect_grep "wait 等票下全部线程" "等待 2 个会话" "$F" wait 2 --timeout 1 --no-report
-  kill "$parallel_pid"; rm -f "$d2"/run-96.*
-  printf '%s' "$sp" > "$d2/review-96.pid"; : > "$d2/review-96.argv"
-  expect_grep "wait 收入无 thread 文件的运行中 review" "等待 2 个会话" "$F" wait 2 --timeout 1 --no-report
-  rm -f "$d2"/review-96.*
-  rm -f "$d2/hold-implement/active.json"; printf '{"questions":[{"id":"q1","text":"用哪张任务？"}]}' > "$d2/run-$nn.questions.json"
-  expect_rc "wait 遇到提问返回 3" 3 "$F" wait 2 --timeout 30 --no-report
-  expect_grep "wait 遇到提问首行给票、线程和摘要" "WAITING：票 2 / 线程 implement / 用哪张任务" "$F" wait 2 --timeout 30 --no-report
-  rm -f "$d2/run-$nn.questions.json"
+  if [ "$rsec" -ge "$qsec" ] && [ "$(cat "$queue_dir/run-$nn.started")" = "$old_started" ]; then ok "QUEUED→RUNNING 主用时沿用派发时间不归零"; else bad "QUEUED→RUNNING 用时归零"; fi
+  rm -f "$queue_dir/hold-implement/active.json"
+  start_fixture_hold "$queue_dir/hold-parallel"; parallel_pid=$fixture_pid
+  printf 'a' > "$queue_dir/run-96.pr"; printf 'parallel' > "$queue_dir/run-96.thread"; printf '%s' "$parallel_pid" > "$queue_dir/run-96.pid"; : > "$queue_dir/run-96.argv"
+  expect_grep "wait 等票下全部线程" "等待 2 个会话" "$F" wait wait-queue --timeout 1 --no-report
+  kill "$parallel_pid"; rm -f "$queue_dir"/run-96.*
+  printf '%s' "$sp" > "$queue_dir/review-96.pid"; : > "$queue_dir/review-96.argv"
+  expect_grep "wait 收入无 thread 文件的运行中 review" "等待 2 个会话" "$F" wait wait-queue --timeout 1 --no-report
+  rm -f "$queue_dir"/review-96.*
+  rm -f "$queue_dir/hold-implement/active.json"; printf '{"questions":[{"id":"q1","text":"用哪张任务？"}]}' > "$queue_dir/run-$nn.questions.json"
+  expect_rc "wait 遇到提问返回 3" 3 "$F" wait wait-queue --timeout 30 --no-report
+  expect_grep "wait 遇到提问首行给票、线程和摘要" "WAITING：票 wait-queue / 线程 implement / 用哪张任务" "$F" wait wait-queue --timeout 30 --no-report
+  rm -f "$queue_dir/run-$nn.questions.json"
   d1="$(dirname "$req")"; start_fixture_hold "$d1/hold-implement"; wait_other_pid=$fixture_pid
   printf 'implement' > "$d1/run-95.thread"; printf '%s' "$wait_other_pid" > "$d1/run-95.pid"; : > "$d1/run-95.argv"; printf '{"questions":[{"text":"无关票问题"}]}' > "$d1/run-95.questions.json"
-  expect_rc "wait 指定票不受无关票 WAITING 影响" 2 "$F" wait 2 --timeout 1 --no-report
+  expect_rc "wait 指定票不受无关票 WAITING 影响" 2 "$F" wait wait-queue --timeout 1 --no-report
   wait_all_out="$($F wait --timeout 1 --no-report 2>&1)"; wait_all_rc=$?
-  if [ "$wait_all_rc" = 3 ] && printf '%s' "$wait_all_out" | grep -q '^== 1 ' && printf '%s' "$wait_all_out" | grep -q '^== 2 '; then ok "wait 全票 WAITING 返回前照常打印全表"; else bad "wait 全票 WAITING 全表"; fi
+  if [ "$wait_all_rc" = 3 ] && printf '%s' "$wait_all_out" | grep -q '^== 1 ' && printf '%s' "$wait_all_out" | grep -q '^== wait-queue '; then ok "wait 全票 WAITING 返回前照常打印全表"; else bad "wait 全票 WAITING 全表"; fi
   kill "$wait_other_pid"; rm -f "$d1"/run-95.*
-  rm -rf "$d2/run-$nn".*
-  kill "$sp" 2>/dev/null; rm -f "$d2"/run-99.*
+  rm -rf "$queue_dir/run-$nn".*
+  kill "$sp" 2>/dev/null
   wtb="$(ls -t "$d2"/run-*.wt-before 2>/dev/null | head -1)"
   if [ -n "$wtb" ]; then
     nn="$(basename "$wtb" .wt-before)"; nn="${nn#run-}"; wt2="$T/proj/app/.claude/worktrees/foreman-2"
     echo dirty > "$wt2/dirty.txt"
     expect_grep "只看不改的角色改了 worktree 被标出" "工作树有改动，需人工判" "$F" report 2 "$nn"
-    : > "$d2/run-97.jsonl"; printf '{"_fleet":"thread","threadId":"t"}\n' > "$d2/run-97.jsonl"; : > "$d2/run-97.stderr"; : > "$d2/run-97.last.md"
-    start_fixture_hold "$d2/hold-accept"; accept_pid=$fixture_pid
-    printf 'accept' > "$d2/run-97.thread"; printf 'accept' > "$d2/run-97.role"; printf 'a' > "$d2/run-97.pr"; printf '%s' "$accept_pid" > "$d2/run-97.pid"; : > "$d2/run-97.argv"; cp "$wtb" "$d2/run-97.wt-before"
-    (sleep 1; printf 0 > "$d2/run-97.rc"; rm -f "$d2/run-97.pid") &
-    expect_grep "wait 摘要经过工作树 porcelain 探针" "工作树有改动，需人工判" "$F" wait 2 --timeout 3 --interval 1
-    kill "$accept_pid"; rm -f "$d2"/run-97.*
+    git status --porcelain > "$queue_dir/run-97.wt-before"
+    echo dirty > wait-queue-probe.txt
+    : > "$queue_dir/run-97.jsonl"; printf '{"_fleet":"thread","threadId":"t"}\n' > "$queue_dir/run-97.jsonl"; : > "$queue_dir/run-97.stderr"; : > "$queue_dir/run-97.last.md"
+    start_fixture_hold "$queue_dir/hold-accept"; accept_pid=$fixture_pid
+    printf 'accept' > "$queue_dir/run-97.thread"; printf 'accept' > "$queue_dir/run-97.role"; printf 'here' > "$queue_dir/run-97.pr"; printf '%s' "$accept_pid" > "$queue_dir/run-97.pid"; : > "$queue_dir/run-97.argv"
+    (sleep 1; printf 0 > "$queue_dir/run-97.rc"; rm -f "$queue_dir/run-97.pid") &
+    expect_grep "wait 摘要经过工作树 porcelain 探针" "工作树有改动，需人工判" "$F" wait wait-queue --timeout 3 --interval 1
+    kill "$accept_pid"; rm -f "$queue_dir"/run-97.*
+    rm -f wait-queue-probe.txt
     rm -f "$wt2/dirty.txt"
   else bad "只看不改的角色起跑前没记 wt-before"; fi
 fi
@@ -874,7 +893,7 @@ if printf '%s' "$command_out" | grep -q '最后仍失败的命令' && printf '%s
 if printf '%s' "$command_out" | grep -q '最后仍失败的命令 3 条' && printf '%s' "$command_out" | grep -q '迭代中命令失败 4 次'; then ok "摘要去重键区分 cwd 与 500 字后缀并保留失败次数"; else bad "摘要完整命令 cwd 去重键"; fi
 echo "== 引导竞态与执行体 =="
 python3 - "$SKILL_DIR/scripts/codex_appserver.py" "$T" <<'PY2' && ok "执行体引导：成功、WAITING、结束竞态、失败保留、旧正文、空号与 FIFO" || bad "执行体引导竞态"
-import importlib.util, json, os, pathlib, tempfile, types, sys
+import atexit, importlib.util, json, os, pathlib, subprocess, tempfile, time, types, sys
 spec=importlib.util.spec_from_file_location("bridge",sys.argv[1]); b=importlib.util.module_from_spec(spec); spec.loader.exec_module(b)
 class Server:
     def __init__(self, error=None): self.events=[]; self.calls=[]; self.error=error
@@ -896,7 +915,12 @@ def fixture(active=True, error=None):
     (d/"run-1.prompt.md").write_text(req["prompt"]); (d/"run-1.thread").write_text("implement")
     (d/"run-1.role").write_text("mechanical"); (d/"run-1.engine").write_text("codex")
     (d/"run-1.argv").write_bytes(b"python3\0")
-    (hd/"bridge.pid").write_text(str(os.getpid()))
+    proc=subprocess.Popen([os.environ["REAL_PYTHON"], str(pathlib.Path(sys.argv[2])/"codex_appserver.py"), "serve", str(hd)])
+    atexit.register(lambda: (proc.terminate(), proc.wait()))
+    for _ in range(100):
+        if (hd/"bridge.pid").exists(): break
+        time.sleep(.02)
+    assert b.hold_process(hd, proc.pid)
     r=b.Runner({"question_timeout":1,"questions_path":str(d/"questions.json"),"answer_path":str(d/"answer.json")})
     r.turn_id="turn-A"; r.thread_id="thread-A"
     srv=Server(error); r.server=srv
@@ -961,6 +985,8 @@ print("8 种引导/竞态路径及旧正文、账本、FIFO、模型同意保留
 PY2
 cancel_dir="$(dirname "$req")"
 start_fixture_hold "$cancel_dir/hold-cancel-first"; cancel_first_pid=$fixture_pid; make_hold_fixture "$cancel_dir" cancel-first 91 "$cancel_first_pid" here implement
+: > "$cancel_dir/run-91.check.pending"
+"$F" __auto_check "$cancel_dir" run 91 "$T" > "$T/cancel-check.out" 2>&1 & cancel_check_pid=$!
 rm -f "$T/cancel-lock.ready" "$T/cancel-lock.release" "$T/cancel-claim.result"
 FOREMAN_SELFTEST_LOCK_READY="$T/cancel-lock.ready" FOREMAN_SELFTEST_LOCK_RELEASE="$T/cancel-lock.release" "$F" release 1 --thread cancel-first > "$T/cancel-first.out" 2>&1 & cancel_cli=$!
 for _ in $(seq 1 100); do [ -f "$T/cancel-lock.ready" ] && break; sleep 0.02; done
@@ -974,6 +1000,10 @@ PY2
 sleep 1; cancel_was_blocked=0; kill -0 "$cancel_claim_cli" 2>/dev/null && cancel_was_blocked=1
 : > "$T/cancel-lock.release"; wait "$cancel_claim_cli"; wait "$cancel_cli"; cancel_elapsed=$(( $(date +%s) - cancel_blocked_at ))
 if [ "$cancel_was_blocked" -eq 1 ] && [ "$cancel_elapsed" -ge 1 ] && [ "$(cat "$T/cancel-claim.result")" = True ] && [ -f "$cancel_dir/run-91.cancelled" ] && [ ! -f "$cancel_dir/hold-cancel-first/active.json" ]; then ok "取消先持锁：_claim 真阻塞后返回 None"; else bad "取消先到并发锁协议"; fi
+wait "$cancel_check_pid"; cancel_check_rc=$?
+if [ "$cancel_check_rc" = 0 ] && grep -q '^SKIPPED: 执行体 rc=130$' "$cancel_dir/run-91.check.status" &&
+   [ ! -f "$cancel_dir/run-91.check.pending" ]; then ok "release 正常取消排队轮时自动检查 SKIPPED"
+else bad "release 取消轮的自动检查"; fi
 rm -rf "$cancel_dir/hold-cancel-first"; rm -f "$cancel_dir"/run-91.*
 
 start_fixture_hold "$cancel_dir/hold-claim-first"; claim_first_pid=$fixture_pid; make_hold_fixture "$cancel_dir" claim-first 92 "$claim_first_pid" here implement

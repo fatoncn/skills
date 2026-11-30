@@ -190,7 +190,7 @@ SH
   ledger="$FOREMAN_HOME/projects/gc project/issues/${T##*/}--gc-origin"
   for id in merged active unpushed recent research gh-fail missing race closed dirty protected \
     shared late-shared head-change late-dirty ambiguous reopened recreated manual partial narrow late-ledger zz-following \
-    late-check push-snapshot check-lock held gone late-hold unreadable-hold unreadable-round never internal-error base-fetch-fail \
+    late-check push-snapshot check-lock held gone unknown-owner late-hold unreadable-hold unreadable-round never internal-error base-fetch-fail \
     cancelled engine-down timed-out thread-busy successful-then-down legacy interrupted-dispatch recheck-round; do
     "$F" bootstrap "$id" --pr work --branch "feat/gc-$id" --no-install >/dev/null 2>&1 ||
       { bad "gc bootstrap $id"; return; }
@@ -256,6 +256,7 @@ for d in ledger.iterdir():
         "held": {"run-1.thread": "blocked", "run-1.pr": "previous", "run-1.rc": "0",
                  "run-2.thread": "blocked"},
         "unreadable-round": {"run-1.argv": "", "run-1.pid": "88888803"},
+        "unknown-owner": {"run-1.rc": "0"},
         "gone": {"run-1.argv": "", "run-1.pid": "88888803", "run-1.thread": "exited"},
         "closed": {"run-1.cancelled": "", "run-1.rc": "130"},
         "cancelled": {"run-1.cancelled": "", "run-1.rc": "0"},
@@ -295,11 +296,11 @@ assert os.path.samefile(original, alias) and original != alias
 target.parent.mkdir(parents=True)
 target.write_text(json.dumps({"prs":{"here":{"registered_here":True, "worktree":str(alias)}}}))
 PY
-  mkdir -p "$ledger/held/hold-blocked" "$ledger/gone/hold-exited" "$ledger/gone/hold-invalid" \
+  mkdir -p "$ledger/held/hold-blocked" "$ledger/gone/hold-exited" "$ledger/unknown-owner/hold-invalid" \
     "$ledger/unreadable-hold/hold-blocked"
   printf '88888804' > "$ledger/held/hold-blocked/bridge.pid"
   printf '88888803' > "$ledger/gone/hold-exited/bridge.pid"
-  printf 'not-a-pid' > "$ledger/gone/hold-invalid/bridge.pid"
+  printf 'not-a-pid' > "$ledger/unknown-owner/hold-invalid/bridge.pid"
   printf '88888803' > "$ledger/unreadable-hold/hold-blocked/bridge.pid"
   chmod 000 "$ledger/unreadable-hold/hold-blocked/bridge.pid" "$ledger/unreadable-round/run-1.pid"
   export GC_RACE_LOG="$ledger/race/run-1.jsonl"
@@ -386,6 +387,7 @@ PY
   gc_check "$T/gc-preview" missing '跳过 missing_worktree'
   gc_check "$T/gc-preview" dirty '跳过 dirty'
   gc_check "$T/gc-preview" closed '预览 pr_closed'
+  gc_check "$T/gc-preview" unknown-owner '跳过 pid_unverifiable'
   gc_check "$T/gc-preview" protected '跳过 pid_unverifiable'
   if [ "$(grep -c ' ticket=held .* 跳过 pid_unverifiable$' "$T/gc-preview")" -eq 2 ]; then
     ok "非默认 PR 的 hold 遇到 EPERM，新增未派发轮次后仍保护整个票"
@@ -449,10 +451,12 @@ PY
     ok "项目根校验只用 stdout，Python 导入诊断保留在 stderr"
   else bad "项目根校验误收导入诊断"; fi
 
-  if (cd "$GC_PROJECT" && "$F" status held) > "$T/gc-hold-status" &&
-    ! grep -q 'HOLD.*blocked' "$T/gc-hold-status"; then
-    ok "status 保留上游 hold 判活"
-  else bad "status 的 hold 判活偏离上游" "$(cat "$T/gc-hold-status")"; fi
+  (cd "$GC_PROJECT" && "$F" status held unknown-owner unreadable-hold) > "$T/gc-hold-status" 2>&1
+  if [ "$?" = 1 ] && grep -q '^HOLD .*unreadable-hold.*UNKNOWN' "$T/gc-hold-status" &&
+    grep -q '^HOLD .*unknown-owner.*UNKNOWN' "$T/gc-hold-status" &&
+    ! grep -q '^HOLD   held .*由常驻执行体占着' "$T/gc-hold-status"; then
+    ok "status 点名身份未知的 hold 并排除确定失联的 PID"
+  else bad "status 的三态 hold 列表" "$(cat "$T/gc-hold-status")"; fi
 
   local config="$T/gc-invalid-config.toml" format expected
   for format in 'repos = "invalid"' $'[repos]\nfixture = "invalid"'; do
@@ -608,6 +612,11 @@ PY2
   kill "$reopened_pid" 2>/dev/null || true
   wait "$reopened_pid" 2>/dev/null || true
   gc_check "$T/gc-force" late-check '跳过 recent_activity'
+  if gc_has "$T/gc-force" unknown-owner '跳过 pid_unverifiable' &&
+    [ "$(cat "$ledger/unknown-owner/hold-invalid/bridge.pid")" = not-a-pid ] &&
+    [ -d "$GC_PROJECT/.claude/worktrees/foreman-unknown-owner" ]; then
+    ok "gc 遇到无法核实的所有者保留原账本和 worktree"
+  else bad "gc 强制清理了未知所有者"; fi
   gc_check "$T/gc-force" held '跳过 pid_unverifiable'
   gc_check "$T/gc-force" late-hold '跳过 pid_unverifiable'
   for id in gone cancelled engine-down timed-out thread-busy legacy interrupted-dispatch; do
