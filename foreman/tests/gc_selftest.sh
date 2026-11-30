@@ -556,8 +556,8 @@ PY2
 
   local reopened_hold="$ledger/reopened/hold-reopened-idle" reopened_pid
   mkdir -p "$reopened_hold/queue"
-  sleep 300 &
-  reopened_pid=$!
+  start_fixture_hold "$reopened_hold"
+  reopened_pid=$fixture_pid
   printf '%s\n' "$reopened_pid" > "$reopened_hold/bridge.pid"
   mkdir "$ledger/internal-error/.runs.lock"
   GC_RACE=1 GC_INJECT=1 GC_CHECK_LOG_DIR="$ledger/late-check" GC_SNAPSHOT="$T/gc-snapshot" \

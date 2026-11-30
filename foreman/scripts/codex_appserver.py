@@ -409,6 +409,90 @@ def original_prompt(directory, n, template):
     raise ValueError("原任务书和 run-N.prompt.md 都不可读，不能转引导")
 
 
+def process_argv(pid):
+    """读取参数边界，避免把命令正文或带空格的路径错认成 serve 参数。"""
+    if sys.platform == "darwin":
+        import ctypes as c
+        libc = c.CDLL(None, use_errno=True)
+        mib = (c.c_int * 3)(1, 49, pid)  # CTL_KERN, KERN_PROCARGS2
+        size = c.c_size_t()
+        if libc.sysctl(mib, 3, None, c.byref(size), None, 0):
+            raise OSError(c.get_errno(), "KERN_PROCARGS2")
+        buf = c.create_string_buffer(size.value)
+        if libc.sysctl(mib, 3, buf, c.byref(size), None, 0):
+            raise OSError(c.get_errno(), "KERN_PROCARGS2")
+        data = buf.raw[:size.value]
+        argc = int.from_bytes(data[:4], sys.byteorder)
+        if argc != 4:
+            return []
+        # argc、可执行文件路径、NUL 填充、argv；其后的环境变量不解码。
+        data = data[4:].partition(b"\0")[2].lstrip(b"\0")
+        args = data.split(b"\0", argc)[:argc]
+    else:
+        args = Path(f"/proc/{pid}/cmdline").read_bytes().rstrip(b"\0").split(b"\0")
+    return [os.fsdecode(arg) for arg in args]
+
+
+def hold_pid_matches(directory, pid):
+    if not 0 < pid <= 2**31 - 1:
+        return False
+    try:
+        args = process_argv(pid)
+        return (len(args) == 4 and re.fullmatch(r"python(?:\d+(?:\.\d+)*)?", Path(args[0]).name, re.I)
+                and Path(args[1]).name == "codex_appserver.py" and args[2] == "serve"
+                and os.path.realpath(args[3]) == os.path.realpath(directory))
+    except OSError:
+        return False
+
+
+def signal_hold(directory, pid, sig):
+    """先固定进程身份再读 argv。两步之间旧进程退出时，内核不会把信号交给复用者。"""
+    if sys.platform == "darwin":
+        import ctypes as c
+        libc = c.CDLL(None)
+        libproc = c.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+        task = c.c_uint.in_dll(libc, "mach_task_self_")
+        port, token, count = c.c_uint(), (c.c_uint * 8)(), c.c_uint(8)
+        if libc.task_name_for_pid(task, pid, c.byref(port)):
+            return False
+        try:
+            if libc.task_info(port, 15, c.byref(token), c.byref(count)):  # TASK_AUDIT_TOKEN
+                return False
+            return hold_pid_matches(directory, pid) and libproc.proc_signal_with_audittoken(c.byref(token), sig) == 0
+        finally:
+            libc.mach_port_deallocate(task, port)
+    fd = os.pidfd_open(pid)
+    try:
+        if not hold_pid_matches(directory, pid):
+            return False
+        signal.pidfd_send_signal(fd, sig)
+        return True
+    finally:
+        os.close(fd)
+
+
+def hold_process(directory, expected_pid=None, sig=None):
+    try:
+        pid = int((Path(directory) / "bridge.pid").read_text())
+        if not 0 < pid <= 2**31 - 1 or (expected_pid is not None and int(expected_pid) != pid):
+            return False
+        return hold_pid_matches(directory, pid) if sig is None else signal_hold(directory, pid, sig)
+    except (ValueError, OSError, AttributeError):
+        return False
+
+
+def live_hold_round_pid(prefix, thread):
+    hd = prefix.parent / f"hold-{thread}"
+    # 已入队的请求由当前队列所有者接续。领取时先公布新 pid，再移走请求。
+    pid_file = (hd / "bridge.pid" if (hd / "queue" / (prefix.name + ".request.json")).is_file()
+                else prefix.with_suffix(".pid"))
+    try:
+        pid = int(pid_file.read_text())
+    except (ValueError, OSError):
+        return None
+    return pid if hold_process(hd, pid) else None
+
+
 def enqueue_steer(directory, tname, message):
     """调用者持有 runs_lock；沿用原轮次执行配置，建齐新轮次再发布队列。"""
     directory = Path(directory)
@@ -425,10 +509,18 @@ def enqueue_steer(directory, tname, message):
         other = thread_file.read_text() if thread_file.exists() else Path(prefix).name
         if other == tname:
             continue
-        try:
-            os.kill(int(Path(prefix + ".pid").read_text()), 0)
-        except (OSError, ValueError):
-            continue
+        engine = mark.with_suffix(".engine")
+        if mark.name.startswith("run-") and (not engine.exists() or engine.read_text() == "codex"):
+            if not live_hold_round_pid(mark.with_suffix(""), other):
+                continue
+        else:
+            try:
+                pid = int(mark.with_suffix(".pid").read_text())
+                if pid <= 0:
+                    continue
+                os.kill(pid, 0)
+            except (OSError, ValueError, OverflowError):
+                continue
         raise ValueError(f"PR「{pr}」上线程 '{other}' 仍在跑：同一 PR 同时只准一条线程；引导保留，请等它结束再重发")
     n = max(run_numbers(directory), default=0) + 1
     prefix = directory / f"run-{n}"
@@ -1038,10 +1130,13 @@ class Holder:
             try:
                 with open(path, encoding="utf-8") as fh:
                     req = json.load(fh)
-                cancelled = Path(req["out_rc"]).with_suffix(".cancelled") if req.get("out_rc") else None
-                if cancelled and cancelled.exists():
+                rc = Path(req["out_rc"]) if req.get("out_rc") else None
+                if rc and (rc.exists() or rc.with_suffix(".cancelled").exists()):
                     os.remove(path)
                     return None
+                # 新 bridge 接续遗留队列。移出 queue 之前转换轮次所有者，
+                # 读者从排队态切换到运行态时，两者均已有可核实的进程身份。
+                write_json(Path(req["out_jsonl"]).with_suffix(".pid"), os.getpid())
                 write_json(Path(self.dir) / "active.json",
                            {"run": Path(req["out_jsonl"]).stem, "turnId": None, "state": "claimed"})
                 os.remove(path)
@@ -1216,13 +1311,14 @@ class Holder:
             srv.log_event({"_fleet": "hold_released", "threadId": boot.thread_id})
             srv.close()
         finally:
-            for name in ("bridge.pid", "steer.pid", "active.json", "release"):
+            for name in ("steer.pid", "active.json", "release"):
                 try:
                     os.remove(os.path.join(self.dir, name))
                 except OSError:
                     pass
             with open(os.path.join(self.dir, "hold.rc"), "w", encoding="utf-8") as fh:
                 fh.write(str(rc))
+            Path(pid_path).unlink(missing_ok=True)  # 最后释放身份，续派才能重新占有该目录
         return rc
 
 
@@ -1349,6 +1445,15 @@ def probe(argv: list[str]) -> int:
 
 
 def main(argv: list[str]) -> int:
+    if argv and argv[0] == "round-hold-pid":
+        pid = live_hold_round_pid(Path(argv[1]), argv[2])
+        if pid is None:
+            return 1
+        print(pid)
+        return 0
+    if argv and argv[0] == "hold-process":
+        sig = {"TERM": signal.SIGTERM, "KILL": signal.SIGKILL}[argv[3]] if len(argv) > 3 else None
+        return 0 if hold_process(argv[1], argv[2] if len(argv) > 2 else None, sig) else 1
     if argv and argv[0] == "steer-submit":
         try:
             print(submit_steer(argv[1], argv[2], argv[3], argv[4], int(argv[5]) if argv[5] else None))

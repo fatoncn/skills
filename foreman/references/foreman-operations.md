@@ -103,7 +103,7 @@ foreman run <id> --role research --prompt <research-id.md> --title "…" --writa
 
 - **线程按对象模型走**：`run` 必须给 `--role`，按角色开或续线程。用 `--thread <已有线程>` 续线程或用 `--closeout` 时可省略角色。一票多 PR 时，非默认 PR 的 `run --pr <名>` 会自动用 `<角色>@<pr>`（如 `implement@b`）并行，仍可显式 `--thread` 覆盖。`--role mechanical` 走 `mechanical` 线程，`--role research` 走 `research` 线程（调研，见上），`--role accept` 走 `accept` 线程（验收，见阶段 4）。`--closeout` 默认续目标 PR 最近的 `implement` / `mechanical` 实现线程，显式 `--role` / `--thread` 优先，并把 `../assets/CLOSEOUT.md`「收尾阶段契约」放在 prompt 顶部、探针按收尾白名单判；`--role <角色> --thread <新名>` 另起；显式续已有线程可沿用记录的角色和引擎。同名线程不覆盖，要重开就 `release` 旧的再用 `--role <角色> --thread <新名>` 另起（旧线程的账本保留）；换引擎只能另起线程，它不记得旧线程干过什么，返工上下文要在 prompt 里补。复审每次新开 `review-N`。`threads <id>` 看全表；没有这本账，隔几个小时或换个会话回来就找不到之前的线程。
 - **模型和默认推理档**按角色和引擎从配置读取。单次 `--effort` 可调，`--model` 与指定模型不同时须带 `--model-consent "<用户原话>"`，原话写入轮次记录并在 `report` 显示。升级前启动的 Codex 常驻执行体仍运行旧代码。若要派发偏离指定模型的轮次，先用 `release <id> --thread <名>` 释放对应的旧执行体，新启动的执行体才会按轮传模型。派活后看 `report` 首行的 `model= effort=` 确认，不要等验收才发现。到并发上限脚本拒绝派发，`status` 尾行显示当前在跑数。
-- **线程由常驻执行体占着（写锁）**：第一次 `run` 起一个常驻执行体载入线程并一直持有它的写锁，之后每轮只是往它的队列丢请求（同一线程的轮次排队，`status` 里 `QUEUED`）；桌面端在此期间打不开这条线程，也就不会再出现「already has an active writer」。**编排者明确结束这轮工作时 `release <id>` 释放**，`cleanup` 也会释放；空闲超过 `codex.hold_idle_minutes`（默认 360）自动释放，免得编排者会话没了还永久占着。
+- **线程由常驻执行体占着（写锁）**：第一次 `run` 起一个常驻执行体载入线程并一直持有它的写锁，之后每轮只是往它的队列丢请求（同一线程的轮次排队，`status` 里 `QUEUED`）；桌面端在此期间打不开这条线程，也就不会再出现「already has an active writer」。**编排者明确结束这轮工作时 `release <id>` 释放**，`cleanup` 也会释放；空闲超过 `codex.hold_idle_minutes`（默认 360）自动释放，免得编排者会话没了还永久占着。脚本按 PID、执行命令和 hold 目录核实执行体。失联时未完成轮次显示 `DEAD`，`wait` 返回 1。再次派发会起新执行体，按原顺序接续未领取的请求。已领取且缺完成记录的轮次按失败处理。
 - **并发派活一律 `--detach`**：宿主 shell 有 10 分钟上限，一轮 20～40 分钟正常。前台档只适合几分钟的小活。完整保留 `run` / `review` 的输出，不要接 `head` 等截断命令。后台派发成功须同时看到退出码 0 和末行「已进线程队列」或「已在后台启动」。首行只回显本轮配置。
 - 收敛用 `status` / `wait [<id>...] --timeout <秒> [--progress <秒>]` / `tail <id>`。**推荐在 Monitor 下跑 `wait`**：Monitor 单次最长 30 分钟，`timeout_ms` 拉满至 1800000，`wait --timeout` 不超过 1800 秒；一轮预计超过 30 分钟就至少重挂一次。每收到一条 Monitor 到期通知，先跑一次 `status` 看有没有已结束的线程，再立刻重挂；到期通知不是普通进展行。（cookie 2026-09-28 实测：Monitor 到期会杀掉 wait，只发一条 expired 通知。）靠进展行看进度、终态专用行区分正常完成与异常结束、rc 3 接执行者提问。Bash `run_in_background` 最长 10 分钟，拿不到中途通知时把 `wait --timeout` 设为想看一眼的间隔，rc 2 的进展与事件尾就是这段摘要，看完再续；前台仍只适合几分钟的小活。`--progress` 是唤醒频率，长活调大、短活可调小，异常提示和终态专用行不受它限制，`0` 关闭周期进展。
 - `run --timeout` 按任务书估的人类工作量给足，实现类常见 30～60 分钟，抽样、长测试、收尾等外部结果给更长。进展行的「距时限」供你判断是否提前 `steer` 收尾或接受硬超时，脚本不代劳。派发中断会留下带原因的 CANCELLED 轮次，`wait` 返回 1。`wait` 返回 2 = 仍在跑，3 = 正在提问；`DEAD` 按失败处理，`THREAD_BUSY` 让用户关桌面端再续，急则 release 后换线程补上下文。
@@ -227,7 +227,7 @@ HEAD 已进入 `origin/<base>` 时一律按「无新提交」判断，跳过 PR 
 | `foreman threads <id>` | 这张票下的全部线程（名字 / 引擎 / 角色 / 引擎内引用 / 轮次） |
 | `foreman report <id> [N\|reviewN] [--pr 名]` / `check <id> [--pr 名] [cmd...]` / `diff <id> [--pr 名]` | 验收三件；多 PR 时都可用 `--pr` 定位 |
 | `foreman pr <id> [--pr 名] --title --body-file [--yes]` | push + 建 GitHub PR（`--yes` 执行；不带只打印预览） |
-| `foreman release <id> [--thread 名]` | 释放常驻执行体占着的线程（编排者明确结束这轮工作时；cleanup 也会做） |
+| `foreman release <id> [--thread 名]` | 取消排队轮次并释放已核实身份的执行体。PID 失效或被复用时只清理账本。cleanup 对目标 PR 做相应清理 |
 | `foreman list [--all-projects] [--json]` | 票与线程状态，或每条 PR 登记一项的机器可读索引 |
 | `foreman cleanup <id> [--pr 名] --force` | 清理一个 PR 的 worktree，未提交、未推送或目标 PR 有活跃轮次时拒绝 |
 | `foreman gc [--project 名] [--idle-hours N] [--force]` | 批量预览或回收符合条件的闲置 worktree，详见「批量回收与 worktree 索引」 |

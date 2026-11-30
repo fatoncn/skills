@@ -5,7 +5,14 @@
 set -euo pipefail
 
 # 派发的读者可随时关闭管道。转发失败后继续排空，让写账本的进程跑到交接点。
-case "${1:-}" in run|review) exec > >(cat || :; exec cat >/dev/null) 2> >(cat >&2 || :; exec cat >/dev/null) ;; esac
+forward_dispatch_output() {
+  # 复制 Bash 已打开的管道 fd；受限环境可能禁止按 /dev/fd 路径重新打开它。
+  local out="${1##*/}" err="${2##*/}"
+  exec >&"$out" 2>&"$err"
+}
+case "${1:-}" in
+  run|review) forward_dispatch_output >(cat || :; exec cat >/dev/null) >(cat >&2 || :; exec cat >/dev/null) ;;
+esac
 
 # 经 PATH 上的软链（如 ~/.local/bin/foreman）调用时，逐跳解析到脚本本身再定位 skill 目录；
 # 只解析文件这一层，安装目录本身的软链（~/.claude/skills/foreman）保持原样。
@@ -30,6 +37,7 @@ CODEX_HOME_MODE=""
 GLOBAL_TOML="$FOREMAN_ROOT/config.toml"
 ROLES_DIR="$FOREMAN_ROOT/roles"   # 每个角色一份角色文件（契约），foreman setup 从 assets/roles/ 拷参考角色样例
 REQUIRED_ROLES="implement review mechanical"   # 三个参考角色全必需；再多的自定义可选。收尾不是角色：实现者续线程，见 assets/CLOSEOUT.md
+DISPATCH_REVIEW_WT=""  # 只清本进程为 pi 复审创建的一次性副本
 HOLD_TERM_GRACE=25  # 必须 >= codex_appserver.py INTERRUPT_GRACE(20) + 5，给执行体写 rc/last 的收尾窗口
 
 die() { printf 'foreman: %s\n' "$*" >&2; exit 1; }
@@ -360,7 +368,7 @@ require_required_roles() {
 
 # 本机所有项目里仍在跑的 codex 线程数（run + review）
 active_codex_runs() {
-  local n=0 d f eng seen=""
+  local d f eng pid seen=""
   for d in "$FOREMAN_ROOT"/projects/*/issues/*/*; do
     [ -f "$d/meta.json" ] || continue
     for f in "$d"/run-*.pid "$d"/review-*.pid; do
@@ -370,7 +378,7 @@ active_codex_runs() {
       eng="$(cat "${f%.pid}.engine" 2>/dev/null || echo codex)"
       case "$eng" in codex) ;; *) continue ;; esac
       [ -f "${f%.pid}.rc" ] && continue
-      kill -0 "$(cat "$f")" 2>/dev/null && seen="$seen $(cat "$f")"
+      if pid="$(round_live_pid "${f%.pid}" "$eng")"; then seen="$seen $pid"; fi
     done
   done
   printf '%s' "$(printf '%s
@@ -421,16 +429,17 @@ thread_get() {  # <issue> <线程名> <字段>
 m=json.load(open(sys.argv[1])); t=(m.get("threads") or {}).get(sys.argv[2]) or {}; v=t.get(sys.argv[3],""); print("" if v is None else (",".join(v) if isinstance(v,list) else v))' "$(issue_dir "$1")/meta.json" "$2" "$3"
 }
 thread_set() {  # <issue> <线程名> <字段> <值>   （字段 runs = 追加一轮）
-  python3 -c 'import json,sys,time
+  python3 -c 'import json,os,sys,time
 p,name,field,value=sys.argv[1:5]
-try: m=json.load(open(p))
-except Exception: m={}
+with open(p) as src: m=json.load(src)
 t=m.setdefault("threads",{}).setdefault(name,{"created":time.strftime("%Y-%m-%dT%H:%M:%S%z")})
 if field=="runs":
     runs=t.setdefault("runs",[]); value in runs or runs.append(value)
 else:
     t[field]=value
-json.dump(m,open(p,"w"),indent=2,ensure_ascii=False)' "$(issue_dir "$1")/meta.json" "$2" "$3" "$4"
+tmp=p+".threads.tmp"
+with open(tmp,"w") as dst: json.dump(m,dst,indent=2,ensure_ascii=False)
+os.replace(tmp,p)' "$(issue_dir "$1")/meta.json" "$2" "$3" "$4"
 }
 meta_set() {
   python3 -c 'import json,sys
@@ -812,41 +821,102 @@ lock_runs() {
     while [ ! -f "$FOREMAN_SELFTEST_LOCK_RELEASE" ]; do sleep 0.05; done
   fi
 }
+# status / wait 的首个快照须等已经分配轮号的派发者完成交接或回滚。
+lock_round_snapshot() {
+  [ -f "$1/.runs.lock" ] || return 0
+  exec 9<"$1/.runs.lock"
+  python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_SH)' 9>&9
+}
 unlock_runs() { exec 9>&-; }
 
 hold_start() {  # <hold 目录>，调用者已确认没有活执行体
-  local hd="$1"
+  local hd="$1" pid i
   rm -f "$hd/release" "$hd/hold.rc" "$hd/active.json"
   python3 -c 'import os, sys
 try: os.setsid()
 except OSError: pass
 os.execvp(sys.argv[1], sys.argv[1:])' python3 "$PY_APPSERVER" serve "$hd" </dev/null >"$hd/driver.log" 2>&1 9>&- &
-  printf '%s' "$!" > "$hd/bridge.pid"; disown >/dev/null 2>&1 || true
+  pid=$!
+  printf '%s' "$pid" > "$hd/bridge.pid"
+  disown >/dev/null 2>&1 || true
+  # setsid 包装进程 exec 到 serve 后才算可接单。
+  for i in $(seq 1 100); do
+    hold_alive "$hd" "$pid" && return 0
+    kill -0 "$pid" 2>/dev/null || break
+    sleep .02
+  done
+  die "常驻执行体启动失败，未能核实线程身份（$hd/driver.log）"
 }
 
 hold_dir() { printf '%s/hold-%s' "$1" "$2"; }   # <票目录> <线程名>
-hold_alive() { local pid; pid="$(cat "$1/bridge.pid" 2>/dev/null || true)"; [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; }
-hold_cancel_queued() {  # <票目录> <hold 目录>
-  local dir="$1" hd="$2" q base n
-  lock_runs "$dir"
+hold_alive() { [ -s "$1/bridge.pid" ] && python3 "$PY_APPSERVER" hold-process "$@"; }
+
+round_live_pid() { # 排队轮归当前队列所有者；已领取的轮次须核对领取者。
+  local f="$1" engine="$2" pid hd tn
+  if [[ "${f##*/}" = run-* && "$engine" = codex ]]; then
+    tn="$(cat "$f.thread" 2>/dev/null || echo implement)"; hd="${f%/*}/hold-$tn"
+    [ -s "$f.pid" ] || [ -f "$hd/queue/${f##*/}.request.json" ] || return 1
+    python3 "$PY_APPSERVER" round-hold-pid "$f" "$tn"
+    return
+  else
+    pid="$(cat "$f.pid" 2>/dev/null)" || return 1
+    [[ "$pid" =~ ^[1-9][0-9]*$ ]] && kill -0 "$pid" 2>/dev/null || return 1
+  fi
+  printf '%s' "$pid"
+}
+
+hold_cancel_queued() {  # 持锁。可选 PR 将 cleanup 限于本次清理的登记。
+  local dir="$1" hd="$2" pr="${3:-}" q base n
   for q in "$hd"/queue/run-*.request.json; do
     [ -f "$q" ] || continue
     base="${q##*/}"; n="${base#run-}"; n="${n%.request.json}"
+    [[ "$n" =~ ^[0-9]+$ ]] || continue
+    [ -z "$pr" ] || [ "$(round_pr "$dir" "run-$n")" = "$pr" ] || continue
     rm -f "$q" "$dir/run-$n.pid" "$dir/run-$n.questions.json"
     printf '130' > "$dir/run-$n.rc"
     printf '线程被 release，排队轮次未开跑' > "$dir/run-$n.cancelled"
     echo "  已丢弃 run #$n"
   done
-  unlock_runs
 }
-hold_release_wait() {  # <hold 目录> [秒]
-  local hd="$1" secs="${2:-$HOLD_TERM_GRACE}" pid i
-  hold_alive "$hd" || return 0
-  pid="$(cat "$hd/bridge.pid")"; : > "$hd/release"; kill -TERM "$pid" 2>/dev/null || true
-  for i in $(seq 1 "$secs"); do hold_alive "$hd" || { echo "  已释放线程（$(basename "$hd" | sed 's/^hold-//')，TERM）"; return 0; }; sleep 1; done
-  kill -KILL "$pid" 2>/dev/null || true
-  while hold_alive "$hd"; do sleep 0.1; kill -KILL "$pid" 2>/dev/null || true; done
-  echo "  已释放线程（$(basename "$hd" | sed 's/^hold-//')，TERM 超时后 KILL）"
+hold_forget_lost() {  # 持锁；调用者决定是否保留队列。已领取的请求一律不重放。
+  local hd="$1" pr="${2:-}" dir="${1%/*}" thread="${1##*/hold-}" tf f
+  for tf in "$dir"/run-*.thread; do
+    [ -f "$tf" ] && [ "$(cat "$tf")" = "$thread" ] || continue
+    f="${tf%.thread}"
+    [ -f "$f.pid" ] && [ ! -f "$f.rc" ] && [ ! -f "$hd/queue/${f##*/}.request.json" ] || continue
+    [ "$(cat "$f.engine" 2>/dev/null || echo codex)" = codex ] || continue
+    [ -z "$pr" ] || [ "$(round_pr "$dir" "${f##*/}")" = "$pr" ] || continue
+    printf '常驻执行体失联，未收到轮次完成记录' > "$f.lost"
+    printf '3' > "$f.rc"
+    rm -f "$f.pid" "$f.questions.json"
+  done
+  rm -f "$hd/bridge.pid" "$hd/steer.pid" "$hd/active.json" "$hd/release"
+}
+hold_release_wait() {  # <hold 目录> <目标 pid>；release 标记已在锁内发布。
+  local hd="$1" pid="$2" i
+  if ! python3 "$PY_APPSERVER" hold-process "$hd" "$pid" TERM; then
+    hold_alive "$hd" "$pid" || return 0
+    die "无法安全地向常驻执行体发送 TERM: $hd"
+  fi
+  for i in $(seq 1 "$HOLD_TERM_GRACE"); do
+    hold_alive "$hd" "$pid" || { echo "  已释放线程（${hd##*/hold-}，TERM）"; return 0; }
+    sleep 1
+  done
+  if ! python3 "$PY_APPSERVER" hold-process "$hd" "$pid" KILL; then
+    hold_alive "$hd" "$pid" || return 0
+    die "无法安全地向常驻执行体发送 KILL: $hd"
+  fi
+  while hold_alive "$hd" "$pid"; do sleep .1; done
+  echo "  已释放线程（${hd##*/hold-}，TERM 超时后 KILL）"
+}
+release_locked_hold() { # cleanup/gc 已持锁，确保清理的是发起释放时的所有者。
+  local hd="$1" pid
+  pid="$(cat "$hd/bridge.pid" 2>/dev/null || true)"
+  if hold_alive "$hd" "$pid"; then
+    : > "$hd/release"
+    hold_release_wait "$hd" "$pid"
+  fi
+  hold_forget_lost "$hd"
 }
 hold_dispatch() {  # <issue> <票目录> <n> <线程名> <detach> <timeout>
   local issue="$1" dir="$2" n="$3" tname="$4" detach="$5" timeout="$6"
@@ -870,6 +940,7 @@ bridge.write_json(sys.argv[3], json.load(open(sys.argv[2])))
 PY2
   local bpid=""
   if ! hold_alive "$hd"; then
+    hold_forget_lost "$hd"
     python3 - "$dir/run-$n.request.json" "$hd/hold.json" "$(cfg codex.hold_idle_minutes 360)" <<'PY'
 import json, sys
 src, dst, idle = sys.argv[1:4]; r = json.load(open(src))
@@ -883,7 +954,9 @@ PY
     bpid="$(cat "$hd/bridge.pid")"
     echo "==> 常驻执行体已起：占着线程「${tname}」直到 foreman release / cleanup，或空闲 $(cfg codex.hold_idle_minutes 360) 分钟"
   fi
+  [ ! -f "$hd/release" ] || die "常驻执行体正在释放，请稍后重派"
   [ -n "$bpid" ] || bpid="$(cat "$hd/bridge.pid" 2>/dev/null || true)"
+  hold_alive "$hd" "$bpid" || die "派发期间常驻执行体已失联"
   printf '%s' "$bpid" > "$dir/run-$n.pid"
   finish_dispatch
   unlock_runs
@@ -901,7 +974,15 @@ PY
   fi
   local waited=0
   while [ ! -f "$dir/run-$n.rc" ]; do
-    if ! hold_alive "$hd"; then sleep 1; [ -f "$dir/run-$n.rc" ] || printf '3' > "$dir/run-$n.rc"; break; fi
+    if ! hold_alive "$hd"; then
+      lock_runs "$dir"
+      if [ ! -f "$dir/run-$n.rc" ] && ! hold_alive "$hd"; then
+        rm -f "$hd/queue/run-$n.request.json"
+        printf '常驻执行体失联，未收到轮次完成记录' > "$dir/run-$n.lost"
+        printf '3' > "$dir/run-$n.rc"
+      fi
+      unlock_runs
+    fi
     sleep 1; waited=$((waited+1))
     [ "$waited" -le $((timeout+60)) ] || { printf '143' > "$dir/run-$n.rc"; break; }
   done
@@ -912,12 +993,20 @@ cmd_release() {
   local tname=""; if [ "${1:-}" = "--thread" ]; then tname="$2"; shift 2; fi
   [ -n "$issue" ] || die "用法: foreman release <票 id> [--thread <线程名>]   释放常驻执行体占着的线程（编排者明确结束这轮工作时用；cleanup 也会做）"
   init_repo_context; require_project; require_issue "$issue"
-  local dir hd any=0; dir="$(issue_dir "$issue")"
+  local dir hd pid any=0; dir="$(issue_dir "$issue")"
   for hd in "$dir"/hold-*; do
     [ -d "$hd" ] || continue
     [ -z "$tname" ] || [ "$(basename "$hd")" = "hold-$tname" ] || continue
-    hold_alive "$hd" || continue
-    any=1; hold_cancel_queued "$dir" "$hd"; hold_release_wait "$hd"
+    lock_runs "$dir"
+    hold_cancel_queued "$dir" "$hd"
+    pid="$(cat "$hd/bridge.pid" 2>/dev/null || true)"
+    if ! hold_alive "$hd" "$pid"; then hold_forget_lost "$hd"; unlock_runs; continue; fi
+    any=1; : > "$hd/release"
+    unlock_runs
+    hold_release_wait "$hd" "$pid"
+    lock_runs "$dir"
+    if [ "$(cat "$hd/bridge.pid" 2>/dev/null || true)" = "$pid" ]; then hold_forget_lost "$hd"; fi
+    unlock_runs
   done
   [ "$any" -eq 1 ] || echo "$issue 没有被占着的线程"
 }
@@ -936,6 +1025,7 @@ os.execvp(sys.argv[1], sys.argv[1:])' bash "$SCRIPT_PATH" __exec "$MAIN_REPO" "$
   worker=$!
   printf '%s' "$worker" > "$dir/$kind-$n.pid"
   finish_dispatch
+  if [ "$kind" = run ] && [ "$(cat "$dir/$kind-$n.engine")" = claude ]; then claude_mark_steers_sent; fi
   unlock_runs
   if [ "$detach" -eq 0 ]; then wait "$worker"; return; fi
   disown >/dev/null 2>&1 || true
@@ -1251,6 +1341,7 @@ cmd_run() {
   printf '%s' "$tname" > "$DISPATCH_STEM.thread"
   printf '%s' "$PR_NAME" > "$DISPATCH_STEM.pr"
   printf '%s' "$engine" > "$DISPATCH_STEM.engine"
+  [ "$engine" != claude ] || require_claude_slot
   local orig_prompt; orig_prompt="$(python3 -c 'import os,sys; print(os.path.abspath(sys.argv[1]))' "$prompt_file")"
   if [ "$closeout" -eq 1 ]; then
     # 收尾轮：prompt = 收尾阶段契约（skill 持有，只给实现者）+ 编排者写的收尾任务书
@@ -1356,7 +1447,6 @@ EOF
         "max_turns=@json:$max_turns" "max_budget_usd=@json:$max_budget_usd"
       echo "    cwd=$PROJECT_ROOT  PR=${PR_NAME:-无}  工作目录=${wt:-无}  timeout=${timeout}s"
       stage_call "$dir" run "$n" "$wt" "$timeout" "" claude -- python3 "$PY_CLAUDE" run "$dir/run-$n.request.json"
-      claude_mark_steers_sent
       ;;
     *) die "run: --engine 只能是 codex / pi / claude（收到 '$engine'）" ;;
   esac
@@ -1366,7 +1456,6 @@ EOF
   # 已在跑的 hold 只是追加队列，不新增并发线程。
   case "$engine" in
     codex) hold_alive "$(hold_dir "$dir" "$tname")" || require_concurrency_slot ;;
-    claude) require_claude_slot ;;
   esac
   start_auto_check "$dir" run "$n" "$wt"
   if [ "$engine" = "codex" ]; then
@@ -1454,25 +1543,33 @@ $unclean"
 
 
   lock_runs "$dir"
+  # 先与 run 一样核对 PR 占用，再给独立的复审线程分配轮号。
+  require_pr_idle "$issue" "$PR_NAME" ""
   local last; last="$(latest_n "$dir" run)"
   begin_dispatch "$dir" review
   local n="${DISPATCH_STEM##*-}"
   printf '%s' "$PR_NAME" > "$DISPATCH_STEM.pr"
   printf '%s' "$engine" > "$DISPATCH_STEM.engine"
-  require_pr_idle "$issue" "$PR_NAME" "review-$n"
 
   local inbox
   if [ "$engine" = "codex" ] || [ "$engine" = "claude" ]; then
     inbox="$dir/review-$n-inputs"; rm -rf "$inbox"; mkdir -p "$inbox"
   else
-    local rwt; rwt="$(cfg repo.worktree_root)/$(cfg repo.worktree_prefix '')review-$issue"
-    [ ! -d "$rwt" ] || git -C "$MAIN_REPO" worktree remove --force "$rwt"
+    local root prefix rwt
+    root="$(expand_path_tpl "$(cfg repo.worktree_root '{repo}/.claude/worktrees')")"
+    prefix="$(expand_path_tpl "$(cfg repo.worktree_prefix 'foreman-')")"
+    mkdir -p "$root"
+    # 同票不同 PR 可以同时复审。只领取并清理自己这一轮的一次性副本。
+    DISPATCH_REVIEW_WT="$(mktemp -d "$root/${prefix}review-$issue.XXXXXX")"
+    rwt="$DISPATCH_REVIEW_WT"
     local head; head="$(git -C "$wt" rev-parse HEAD)"
     echo "==> 建一次性复审副本 $rwt @ ${head:0:8}"
     git -C "$MAIN_REPO" worktree add --detach --quiet "$rwt" "$head"
     inbox="$rwt"
-    git -C "$wt" ls-files --others --exclude-standard | while IFS= read -r f; do
-      [ -n "$f" ] || continue; mkdir -p "$rwt/$(dirname "$f")"; cp "$wt/$f" "$rwt/$f"
+    git -C "$wt" ls-files -z --others --exclude-standard | while IFS= read -r -d '' f; do
+      # 嵌套的 git 检出（含复审副本）是目录，只有普通未跟踪文件需要拷贝。
+      [ ! -d "$wt/$f" ] || continue
+      mkdir -p "$rwt/$(dirname "$f")"; cp "$wt/$f" "$rwt/$f"
     done
   fi
 
@@ -1671,6 +1768,7 @@ PY
     require_concurrency_slot
     lock_runs "$dir"
     if ! hold_alive "$hd"; then
+      hold_forget_lost "$hd"
       python3 - "$hd/hold.json" "$(thread_get "$issue" "$tname" ref)" <<'PY2'
 import json,sys
 p,ref=sys.argv[1:]; cfg=json.load(open(p)); cfg["thread_id"]=ref; json.dump(cfg,open(p,"w"),ensure_ascii=False)
@@ -1958,6 +2056,7 @@ os.execvp(sys.argv[1],sys.argv[1:])' bash "$SCRIPT_PATH" __auto_check "$1" "$2" 
 
 cleanup_failed_dispatch() { # <stem>
   local f="$1" q
+  trap '' HUP INT TERM
   [ -n "$f" ] || return 0
   # 持锁派发时，pid 发布即交接；领取方也在同一把锁下取请求。
   [ ! -s "$f.pid" ] && [ ! -s "$f.rc" ] || return 0
@@ -1966,6 +2065,10 @@ cleanup_failed_dispatch() { # <stem>
   printf 'FAILED: 派发失败' > "$f.check.status"
   rm -f "$f.check.pending"
   printf '3' > "$f.rc"  # 已启动的 check worker 读到后自行退出
+  if [ -n "${DISPATCH_REVIEW_WT:-}" ]; then
+    git -C "$MAIN_REPO" worktree remove --force "$DISPATCH_REVIEW_WT" 2>/dev/null ||
+      rmdir "$DISPATCH_REVIEW_WT" 2>/dev/null || echo "!! 一次性复审副本未能删除: $DISPATCH_REVIEW_WT" >&2
+  fi
 }
 
 wait_auto_check() { while [ "$(call_state "$1")" = CHECKING ]; do sleep 1; done; }
@@ -2009,25 +2112,20 @@ print_check_report() {
 # ---------- status / wait / list ----------
 
 call_state() {
-  local f="$1" pid=""
+  local f="$1"
   [ -f "$f.cancelled" ] && { printf 'CANCELLED'; return 0; }
+  [ -f "$f.lost" ] && { printf 'DEAD'; return 0; }
   if [ -f "$f.rc" ]; then
     if [ "$(check_state "$f")" = CHECKING ]; then printf 'CHECKING'; return 0; fi
     case "$(cat "$f.rc")" in 4) printf 'ENGINE_DOWN' ;; 5) printf 'THREAD_BUSY' ;; *) printf 'DONE' ;; esac
     return 0
   fi
-  if [ -f "$f.pid" ]; then
-    if [ "${2:-}" = index ]; then
-      # 让索引复核 .pid 的读取错误，避免单条坏记录终止整个状态批次。
-      pid="$(cat "$f.pid" 2>/dev/null)" || { printf 'DEAD'; return 0; }
-    else
-      pid="$(cat "$f.pid")"
-    fi
-  fi
-  if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
-    local tn hd active; tn="$(cat "$f.thread" 2>/dev/null || true)"; hd="$(dirname "$f")/hold-$tn"
-    if [ -n "$tn" ] && [ -f "$hd/queue/$(basename "$f").request.json" ]; then printf 'QUEUED'; return 0; fi
-    if [ -n "$tn" ] && [ -f "$hd/bridge.pid" ] && [ "$(cat "$hd/bridge.pid" 2>/dev/null)" = "$pid" ]; then
+  local engine tn hd active
+  engine="$(cat "$f.engine" 2>/dev/null || echo codex)"
+  if round_live_pid "$f" "$engine" >/dev/null; then
+    if [[ "${f##*/}" = run-* && "$engine" = codex ]]; then
+      tn="$(cat "$f.thread" 2>/dev/null || echo implement)"; hd="${f%/*}/hold-$tn"
+      if [ -f "$hd/queue/${f##*/}.request.json" ]; then printf 'QUEUED'; return 0; fi
       active="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("run", ""))' "$hd/active.json" 2>/dev/null || true)"
       if [ -n "$active" ] && [ "$active" != "$(basename "$f")" ]; then
         local active_n current_n; active_n="${active#*-}"; current_n="${f##*-}"
@@ -2047,8 +2145,10 @@ call_state() {
     if [ -f "$f.questions.json" ]; then printf 'WAITING'; else printf 'RUNNING'; fi
     return 0
   fi
+  if [ -f "$f.rc" ] || [ -f "$f.cancelled" ]; then call_state "$f"; return; fi
   if [ -f "$f.argv" ]; then printf 'DEAD'; return 0; fi
   if [ -f "$f.jsonl" ]; then printf 'PAST'; return 0; fi
+  if [ -f "$f.request.json" ]; then printf 'DEAD'; return 0; fi
   printf 'NONE'
 }
 timeout_state_report() { # <票目录> <kind> <n>；只在硬超时 rc=143 后合成现场
@@ -2099,7 +2199,7 @@ PY2
 latest_n() {
   python3 - "$1" "$2" <<'PY2'
 import pathlib, re, sys
-pattern = re.compile(re.escape(sys.argv[2]) + r"-(\d+)\.(?:argv|jsonl|cancelled)$")
+pattern = re.compile(re.escape(sys.argv[2]) + r"-(\d+)\.(?:argv|jsonl|cancelled|request\.json)$")
 print(max((int(m[1]) for p in pathlib.Path(sys.argv[1]).iterdir() if (m := pattern.fullmatch(p.name))), default=0))
 PY2
 }
@@ -2148,8 +2248,9 @@ round_pr() { # <票目录> <run-N|review-N>
   if [ -s "$1/$2.pr" ]; then cat "$1/$2.pr"; else default_pr_of_dir "$1"; fi
 }
 hold_active_run() { # <票目录> <hold 目录>；兼容没有 active.json 的旧执行体
+  hold_alive "$2" || return 0
   python3 - "$1" "$2" <<'PY2'
-import json,os,pathlib,re,sys
+import json,pathlib,re,sys
 d,hd=map(pathlib.Path,sys.argv[1:]); active=hd/"active.json"
 try:
     run=json.load(open(active)).get("run","")
@@ -2157,8 +2258,6 @@ try:
 except (OSError,ValueError): pass
 try: bridge=int((hd/"bridge.pid").read_text())
 except (OSError,ValueError): raise SystemExit
-try: os.kill(bridge,0)
-except OSError: raise SystemExit
 thread=hd.name[5:]; found=[]
 for tf in d.glob("run-*.thread"):
     m=re.fullmatch(r"run-(\d+)\.thread",tf.name)
@@ -2176,6 +2275,7 @@ cleanup_require_pr_idle() { # <票目录> <PR>；调用者已持 runs lock
   local dir="$1" pr="$2" mode="${3:-}" p="" stem="" st="" seen=""
   for p in "$dir"/run-*.* "$dir"/review-*.*; do
     [ -f "$p" ] || continue; stem="${p%.*}"
+    [[ "${stem##*/}" =~ ^(run|review)-[0-9]+$ ]] || continue
     case " $seen " in *" ${stem} "*) continue ;; esac; seen="$seen $stem"
     [ "$(round_pr "$dir" "${stem##*/}")" = "$pr" ] || continue; st="$(call_state "$stem")"
     case "$st" in RUNNING|WAITING|QUEUED|CHECKING) cleanup_reject "$mode" active "PR「${pr}」还有轮次在跑 / 排队（${stem##*/}: ${st}），先 foreman release 释放线程再 cleanup" ;; esac
@@ -2185,11 +2285,19 @@ cleanup_require_pr_idle() { # <票目录> <PR>；调用者已持 runs lock
 cleanup_release_idle_holds() { # <票目录> <PR>；调用者已持 runs lock
   local dir="$1" pr="$2" hd="" ht="" active="" q=""
   for hd in "$dir"/hold-*; do
-    [ -d "$hd" ] && hold_alive "$hd" || continue; ht="${hd##*/hold-}"
+    [ -d "$hd" ] || continue
+    if ! hold_alive "$hd"; then
+      hold_cancel_queued "$dir" "$hd" "$pr"
+      hold_forget_lost "$hd" "$pr"
+      continue
+    fi
+    ht="${hd##*/hold-}"
     active="$(hold_active_run "$dir" "$hd")"
     if [ -z "$active" ]; then
       q="$(find "$hd/queue" -type f -name 'run-*.request.json' -print -quit 2>/dev/null || true)"
-      if [ -z "$q" ] && [ "$(thread_last_pr "$dir" "$ht")" = "$pr" ]; then hold_release_wait "$hd"; fi
+      if [ -z "$q" ] && [ "$(thread_last_pr "$dir" "$ht")" = "$pr" ]; then
+        release_locked_hold "$hd"
+      fi
     fi
   done
   return 0
@@ -2214,7 +2322,12 @@ for p in d.iterdir():
     m=re.match(r"^(run|review)-(\d+)\.",p.name)
     if not m: continue
     kind,n=m[1],int(m[2]); stem=f"{kind}-{n}"; tf=d/(stem+".thread")
-    key=tf.read_text().strip() if tf.is_file() else (stem if kind=="review" else "implement")
+    if kind == "review":
+        # 复审每次新开线程，同一 PR 的重派会取代此前失败的复审。
+        pf=d/(stem+".pr")
+        key=(kind,pf.read_text().strip() if pf.is_file() else "")
+    else:
+        key=(kind,tf.read_text().strip() if tf.is_file() else "implement")
     calls.setdefault(key,{})[(kind,n)]=(d/(stem+".cancelled")).is_file()
 for items in calls.values():
     live=[(n,kind) for (kind,n),cancelled in items.items() if not cancelled]
@@ -2266,6 +2379,7 @@ EOF
   printf '%-16s %-9s %-6s %-10s %-8s %-8s %s\n' "票" "轮次" "引擎" "角色" "状态" "check" "用时 / 详情"
   local any=0
   for id in ${ids[@]+"${ids[@]}"}; do
+    lock_round_snapshot "$(issue_dir "$id")"
     for kind in run review; do
       n="$(latest_n "$(issue_dir "$id")" "$kind")"; [ "$n" -gt 0 ] || continue
       f="$(issue_dir "$id")/$kind-$n"; st="$(call_state "$f")"
@@ -2285,6 +2399,7 @@ EOF
         *)               printf '%-16s %-9s %-6s %-10s %-8s %-8s %s\n' "$id" "$kind#$n" "$eng" "$role" "$st" "$check" "$(elapsed_of "$f")" ;;
       esac
     done
+    unlock_runs
     local steer_file steer_thread steer_count
     for steer_file in "$(issue_dir "$id")"/hold-*/steer/claude-*.json; do
       [ -f "$steer_file" ] || continue
@@ -2327,7 +2442,7 @@ cmd_wait() {
   init_repo_context; require_project
   local timeout=300 interval=20 progress=300 report=1 ids=() targets=()
   local id="" kind="" n="" f="" st="" t="" i="" rc="" reason="" left=0 still=0 normal=0 abnormal=0 waited=0 waiting=0 waiting_count=0 timed_out=0 progress_dir="" cycle_out="" cycle_term=""
-  local failed_dispatch=0 previous_states=() terminal_printed=() final_states=()
+  local dispatch_failure=0 previous_states=() terminal_printed=() final_states=()
   local waiting_id="" waiting_thread="" waiting_summary=""
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -2347,10 +2462,11 @@ EOF
   fi
   for id in ${ids[@]+"${ids[@]}"}; do
     require_issue "$id"
+    lock_round_snapshot "$(issue_dir "$id")"
     while IFS='|' read -r kind n; do
       [ -n "$kind" ] || continue
       f="$(issue_dir "$id")/$kind-$n"; st="$(call_state "$f")"
-      case "$st" in RUNNING|QUEUED|WAITING|CHECKING|CANCELLED)
+      case "$st" in RUNNING|QUEUED|WAITING|CHECKING|CANCELLED|DEAD)
         targets[${#targets[@]}]="$id|$kind|$n"
         previous_states[${#previous_states[@]}]="$st"
         terminal_printed[${#terminal_printed[@]}]=0
@@ -2358,6 +2474,7 @@ EOF
     done <<EOF
 $(latest_calls_by_thread "$(issue_dir "$id")")
 EOF
+    unlock_runs
   done
   if [ ${#targets[@]} -eq 0 ]; then echo "没有正在运行的会话（用 status 看最近一轮的结果）"; return 0; fi
   progress_dir="$(mktemp -d)"
@@ -2382,7 +2499,10 @@ EOF
       fi
       previous_states[$i]="$st"
       case "$st" in RUNNING|QUEUED|WAITING|CHECKING) left=$((left+1)) ;; esac
-      if [ "$st" = CANCELLED ] && [ "$(cat "$f.rc" 2>/dev/null)" = 3 ]; then failed_dispatch=1; fi
+      case "$st" in
+        DEAD) dispatch_failure=1 ;;
+        CANCELLED) [ "$(cat "$f.rc" 2>/dev/null)" != 3 ] || dispatch_failure=1 ;;
+      esac
       if [ "$st" = "WAITING" ] && [ "$waiting" -eq 0 ]; then
         waiting_id="$id"
         waiting_thread="$(cat "$f.thread" 2>/dev/null || echo '?')"
@@ -2392,7 +2512,7 @@ EOF
     done
     [ ! -s "$cycle_out" ] || cat "$cycle_out"
     [ ! -s "$cycle_term" ] || cat "$cycle_term"
-    [ "$failed_dispatch" -eq 0 ] && [ "$waiting" -eq 0 ] || break
+    [ "$dispatch_failure" -eq 0 ] && [ "$waiting" -eq 0 ] || break
     [ "$left" -eq 0 ] && break
     sleep "$interval"; waited=$((waited + interval))
   done
@@ -2414,12 +2534,14 @@ EOF
     id="${t%%|*}"; kind="$(printf '%s' "$t" | cut -d'|' -f2)"; n="${t##*|}"
     f="$(issue_dir "$id")/$kind-$n"; st="${final_states[$i]}"
     case "$st" in
-      CANCELLED) echo "== $id $kind#$n CANCELLED：$(cat "$f.cancelled")"; abnormal=$((abnormal+1)) ;;
+      CANCELLED)
+        [ "$(cat "$f.rc" 2>/dev/null)" != 3 ] || dispatch_failure=1
+        echo "== $id $kind#$n CANCELLED：$(cat "$f.cancelled")"; abnormal=$((abnormal+1)) ;;
       DONE)
         rc="$(cat "$f.rc")"
         if [ "$rc" != 0 ]; then reason="$(wait_rc_reason "$rc")"; echo "== $id $kind#$n 结束 rc=$rc${reason:+ $reason} 用时 $(elapsed_of "$f")"; abnormal=$((abnormal+1)); fi ;;
       ENGINE_DOWN) echo "== $id $kind#$n ENGINE_DOWN：执行器暂时不可用（404 / 5xx / 额度 / 登录），foreman report $id 看原始报错；告知用户，不要自行排障"; abnormal=$((abnormal+1)) ;;
-      THREAD_BUSY|DEAD) echo "== $id $kind#$n ${st}（进程消失但没有完成标记，按失败处理）"; abnormal=$((abnormal+1)) ;;
+      THREAD_BUSY|DEAD) [ "$st" != DEAD ] || dispatch_failure=1; echo "== $id $kind#$n ${st}（进程消失但没有完成标记，按失败处理）"; abnormal=$((abnormal+1)) ;;
     esac
   done
   echo "== ✅ 正常完成 =="
@@ -2460,7 +2582,7 @@ EOF
     done
   fi
   rm -rf "$progress_dir"
-  [ "$failed_dispatch" -eq 0 ] || return 1
+  [ "$dispatch_failure" -eq 0 ] || return 1
   [ "$waiting" -eq 0 ] || return 3
   [ "$still" -eq 0 ] || return 2
   return 0
@@ -2632,7 +2754,7 @@ cleanup_apply() { # 调用者已持 runs lock，并完成 worktree 检查
     local hd
     for hd in "$dir"/hold-*; do
       [ -d "$hd" ] && hold_alive "$hd" || continue
-      hold_release_wait "$hd"
+      release_locked_hold "$hd"
     done
     rm -rf -- "$dir" || die "cleanup: 删除非 git 票账本失败: $dir"
     unlock_runs; echo "已清理非 git 票 ${issue}（账本已删除）"; return 0
