@@ -4,6 +4,9 @@
 # 默认执行器是 codex（app-server 协议）；claude 为 Claude Code CLI 非交互引擎；pi 可选。
 set -euo pipefail
 
+# 派发的读者可随时关闭管道。转发失败后继续排空，让写账本的进程跑到交接点。
+case "${1:-}" in run|review) exec > >(cat || :; exec cat >/dev/null) 2> >(cat >&2 || :; exec cat >/dev/null) ;; esac
+
 # 经 PATH 上的软链（如 ~/.local/bin/foreman）调用时，逐跳解析到脚本本身再定位 skill 目录；
 # 只解析文件这一层，安装目录本身的软链（~/.claude/skills/foreman）保持原样。
 _foreman_self="${BASH_SOURCE[0]}"
@@ -733,6 +736,21 @@ watchdog() {
 }
 mark_dispatched() { [ -s "$1.started" ] || date +%s > "$1.started"; }
 # 一次调用的全部输入先落盘，后台执行体只认这些文件。文件族: <kind>-<n>.{argv,cwd,timeout,rmwt,engine,started,pid,rc,jsonl,stderr}
+begin_dispatch() { # 调用者持轮次锁。轮号一经分配，EXIT 即能留下终态。
+  local previous
+  previous="$(latest_n "$1" "$2")"
+  DISPATCH_STEM=""
+  trap 'cleanup_failed_dispatch "$DISPATCH_STEM"' EXIT
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  DISPATCH_STEM="$1/$2-$((previous + 1))"
+}
+finish_dispatch() {
+  DISPATCH_STEM=""
+  trap - EXIT HUP INT TERM
+}
+
 stage_call() {
   local dir="$1" kind="$2" n="$3" cwd="$4" timeout="$5" rmwt="$6" engine="$7"; shift 7
   [ "${1:-}" = "--" ] && shift
@@ -748,6 +766,9 @@ stage_call() {
 exec_call() {
   local dir="$1" kind="$2" n="$3"
   local f="$dir/$kind-$n"
+  lock_runs "$dir"
+  [ "$(cat "$f.pid" 2>/dev/null)" = "$$" ] || exit 1
+  unlock_runs
   [ -f "$f.argv" ] || die "没有 $kind-$n 的调用记录: $f.argv"
   local cwd timeout rmwt engine
   cwd="$(cat "$f.cwd")"; timeout="$(cat "$f.timeout")"; rmwt="$(cat "$f.rmwt" 2>/dev/null || true)"
@@ -765,7 +786,6 @@ exec_call() {
   fi
   pid=$!
   printf '%s' "$pid" > "$f.pid"
-  [ -n "${DISPATCH_STEM:-}" ] && DISPATCHED=1
   watchdog "$pid" "$timeout" >/dev/null 2>&1 &
   wd=$!
   wait "$pid" || rc=$?
@@ -865,7 +885,7 @@ PY
   fi
   [ -n "$bpid" ] || bpid="$(cat "$hd/bridge.pid" 2>/dev/null || true)"
   printf '%s' "$bpid" > "$dir/run-$n.pid"
-  [ -n "${DISPATCH_STEM:-}" ] && DISPATCHED=1
+  finish_dispatch
   unlock_runs
   if [ -n "$active_n" ]; then
     echo "线程「${tname}」正在跑 run #${active_n}，这一轮 run #${n} 排队；要立刻纠偏：foreman steer ${issue} --from-queue ${n} --thread ${tname}"
@@ -874,9 +894,9 @@ PY
     fi
   fi
   if [ "$detach" -eq 1 ]; then
-    echo "==> run #$n 已进线程队列（$dir/run-$n.jsonl 持续写入）"
     echo "    进度: foreman status $issue   /   foreman tail $issue"
     echo "    收敛: foreman wait $issue --timeout 300"
+    echo "==> run #$n 已进线程队列（$dir/run-$n.jsonl 持续写入）"
     return 0
   fi
   local waited=0
@@ -904,19 +924,24 @@ cmd_release() {
 
 launch_call() {
   local issue="$1" dir="$2" kind="$3" n="$4" detach="$5"
-  if [ "$detach" -eq 0 ]; then exec_call "$dir" "$kind" "$n"; return 0; fi
-  # 宿主 shell 有超时上限且命令返回后可能收掉进程组，后台档必须 setsid 脱离；macOS 没有 setsid(1)，借 python3。
-  python3 -c 'import os, sys
-try: os.setsid()
-except OSError: pass
-os.execvp(sys.argv[1], sys.argv[1:])' bash "$SCRIPT_PATH" __exec "$MAIN_REPO" "$dir" "$kind" "$n" </dev/null >/dev/null 2>&1 &
-  printf '%s' "$!" > "$dir/$kind-$n.pid"
-  [ -n "${DISPATCH_STEM:-}" ] && DISPATCHED=1
+  local worker
   mark_dispatched "$dir/$kind-$n"
+  if [ "$detach" -eq 1 ]; then
+    python3 -c 'import os, sys
+os.setsid()
+os.execvp(sys.argv[1], sys.argv[1:])' bash "$SCRIPT_PATH" __exec "$MAIN_REPO" "$dir" "$kind" "$n" </dev/null >/dev/null 2>&1 9>&- &
+  else
+    bash "$SCRIPT_PATH" __exec "$MAIN_REPO" "$dir" "$kind" "$n" 9>&- &
+  fi
+  worker=$!
+  printf '%s' "$worker" > "$dir/$kind-$n.pid"
+  finish_dispatch
+  unlock_runs
+  if [ "$detach" -eq 0 ]; then wait "$worker"; return; fi
   disown >/dev/null 2>&1 || true
-  echo "==> $kind #$n 已在后台启动（$dir/$kind-$n.jsonl 持续写入）"
   echo "    进度: foreman status $issue   /   foreman tail $issue"
   echo "    收敛: foreman wait $issue --timeout 300"
+  echo "==> $kind #$n 已在后台启动（$dir/$kind-$n.jsonl 持续写入）"
 }
 
 # ---------- 组装 codex 请求 ----------
@@ -1200,7 +1225,6 @@ cmd_run() {
     [ -n "$effort" ] || effort="$claude_effort"
     case "$model" in sonnet|fable|opus|best|haiku|claude-*) ;; *) die "run: Claude --model 只接受 sonnet / fable / opus / best / haiku 或 claude- 开头的完整模型 id（收到 '$model'）" ;; esac
     case "$effort" in low|medium|high|xhigh|max) ;; *) die "run: Claude --effort 只接受 low / medium / high / xhigh / max（收到 '$effort'）" ;; esac
-    require_claude_slot
     [ -n "$max_turns" ] || max_turns="$(cfg claude.max_turns 80)"
     [ -n "$max_budget_usd" ] || max_budget_usd="$(cfg claude.max_budget_usd 5)"
     case "$max_turns" in ''|*[!0-9]*|0) die "run: --max-turns 必须是正整数" ;; esac
@@ -1218,7 +1242,15 @@ cmd_run() {
     esac
   fi
 
-  local n; n=$(( $(latest_n "$dir" run) + 1 ))
+  local report_marker=""
+  if [ "$closeout" -eq 1 ]; then report_marker="$(report_marker_from_file "$ASSETS_DIR/CLOSEOUT.md")"; fi
+  [ -n "$report_marker" ] || report_marker="$(report_marker_from_file "$(role_prompt_file "$rf_role")")"
+  [ -n "$report_marker" ] || die "角色 ${rf_role} 的输出格式段没有二级标题，无法生成报告标记"
+  begin_dispatch "$dir" run
+  local n="${DISPATCH_STEM##*-}"
+  printf '%s' "$tname" > "$DISPATCH_STEM.thread"
+  printf '%s' "$PR_NAME" > "$DISPATCH_STEM.pr"
+  printf '%s' "$engine" > "$DISPATCH_STEM.engine"
   local orig_prompt; orig_prompt="$(python3 -c 'import os,sys; print(os.path.abspath(sys.argv[1]))' "$prompt_file")"
   if [ "$closeout" -eq 1 ]; then
     # 收尾轮：prompt = 收尾阶段契约（skill 持有，只给实现者）+ 编排者写的收尾任务书
@@ -1234,15 +1266,10 @@ cmd_run() {
   POSITION_MAX_TURNS="$max_turns"; POSITION_MAX_BUDGET_USD="$max_budget_usd"
   prepend_position "$prompt_file"
   POSITION_WRITABLE=""; POSITION_TIMEOUT=""; POSITION_ENGINE=""; POSITION_MAX_TURNS=""; POSITION_MAX_BUDGET_USD=""
-  local report_marker
-  if [ "$closeout" -eq 1 ]; then report_marker="$(report_marker_from_file "$ASSETS_DIR/CLOSEOUT.md")"; fi
-  [ -n "$report_marker" ] || report_marker="$(report_marker_from_file "$(role_prompt_file "$rf_role")")"
-  [ -n "$report_marker" ] || die "角色 ${rf_role} 的输出格式段没有二级标题，无法生成报告标记"
   # run-N.role 给 summarize 选探针放行表：收尾轮写 closeout（阶段标记，放行对自己 PR 的 push / gh 写），其它写角色名
   if [ "$closeout" -eq 1 ]; then printf 'closeout' > "$dir/run-$n.role"; else printf '%s' "$role" > "$dir/run-$n.role"; fi
   if [ "$full_access" -eq 1 ]; then printf '%s' "$full_access_reason" > "$dir/run-$n.full-access"; else rm -f "$dir/run-$n.full-access"; fi
   record_model_consent "$dir/run-$n" "$model_consent"
-  printf '%s' "$tname" > "$dir/run-$n.thread"
   thread_set "$issue" "$tname" engine "$engine"; thread_set "$issue" "$tname" role "$role"; thread_set "$issue" "$tname" kind run; thread_set "$issue" "$tname" runs "run-$n"
   # 只看不改的角色：起跑前记一份 worktree 的 git status，report 时比对。事件流里的 fileChange 只有 apply_patch 才有，
   # 执行者用 heredoc / 脚本写文件探针看不见，所以这道用 git 事实兜底。
@@ -1283,7 +1310,6 @@ cmd_run() {
         "meta_path=$dir/meta.json" "meta_thread_key=threads.$tname.ref" \
         "questions_path=$dir/run-$n.questions.json" "answer_path=$dir/run-$n.answer.json" \
         "question_timeout=@json:$qtimeout"
-      printf '%s' "$PR_NAME" > "$dir/run-$n.pr"
       echo "    cwd=$PROJECT_ROOT  PR=${PR_NAME:-无}  工作目录=${wt:-无}  timeout=${timeout}s  CODEX_HOME=$run_home"
       stage_call "$dir" run "$n" "$wt" "$timeout" "" codex -- python3 "$PY_APPSERVER" run "$dir/run-$n.request.json"
       ;;
@@ -1303,7 +1329,6 @@ EOF
       fi
       [ -z "$model" ] || set -- "$@" --model "$model"
       [ -z "$thinking" ] || set -- "$@" --thinking "$thinking"
-      printf '%s' "$PR_NAME" > "$dir/run-$n.pr"
       echo "==> pi run #$n  issue=$issue  role=$role  cwd=$PROJECT_ROOT  工作目录=${wt:-无}  timeout=${timeout}s"
       stage_call "$dir" run "$n" "$wt" "$timeout" "" pi -- "$@" "$(cat "$prompt_file")"
       ;;
@@ -1329,7 +1354,6 @@ EOF
         "jsonl_path=$dir/run-$n.jsonl" "stderr_path=$dir/run-$n.stderr" "last_path=$dir/run-$n.last.md" "claude_json_path=$dir/run-$n.claude.json" \
         "thread_title=$thread_name" "meta_path=$dir/meta.json" \
         "max_turns=@json:$max_turns" "max_budget_usd=@json:$max_budget_usd"
-      printf '%s' "$PR_NAME" > "$dir/run-$n.pr"
       echo "    cwd=$PROJECT_ROOT  PR=${PR_NAME:-无}  工作目录=${wt:-无}  timeout=${timeout}s"
       stage_call "$dir" run "$n" "$wt" "$timeout" "" claude -- python3 "$PY_CLAUDE" run "$dir/run-$n.request.json"
       claude_mark_steers_sent
@@ -1342,17 +1366,14 @@ EOF
   # 已在跑的 hold 只是追加队列，不新增并发线程。
   case "$engine" in
     codex) hold_alive "$(hold_dir "$dir" "$tname")" || require_concurrency_slot ;;
+    claude) require_claude_slot ;;
   esac
-  DISPATCH_STEM="$dir/run-$n"; DISPATCHED=0
-  trap '[ "${DISPATCHED:-1}" -eq 1 ] || cleanup_failed_dispatch "${DISPATCH_STEM:-}"' EXIT
   start_auto_check "$dir" run "$n" "$wt"
   if [ "$engine" = "codex" ]; then
     hold_dispatch "$issue" "$dir" "$n" "$tname" "$detach" "$timeout"
   else
-    unlock_runs
     launch_call "$issue" "$dir" run "$n" "$detach"
   fi
-  DISPATCHED=1; DISPATCH_STEM=""; trap - EXIT
   if [ "$detach" -eq 0 ]; then
     wait_auto_check "$dir/run-$n"
     local rc; rc="$(cat "$dir/run-$n.rc" 2>/dev/null || echo '?')"
@@ -1434,7 +1455,10 @@ $unclean"
 
   lock_runs "$dir"
   local last; last="$(latest_n "$dir" run)"
-  local n; n=$(( $(latest_n "$dir" review) + 1 ))
+  begin_dispatch "$dir" review
+  local n="${DISPATCH_STEM##*-}"
+  printf '%s' "$PR_NAME" > "$DISPATCH_STEM.pr"
+  printf '%s' "$engine" > "$DISPATCH_STEM.engine"
   require_pr_idle "$issue" "$PR_NAME" "review-$n"
 
   local inbox
@@ -1454,7 +1478,7 @@ $unclean"
 
   git -C "$wt" rev-parse --verify -q "origin/$base" >/dev/null || die "review: 基线 origin/${base} 在本地不存在，先 git -C '$wt' fetch origin ${base}"
   git -C "$wt" diff "origin/$base"...HEAD > "$inbox/REVIEW_DIFF.patch"
-  if [ "$last" -gt 0 ]; then cp "$dir/run-$last.prompt.md" "$inbox/REVIEW_BRIEF.md"; else echo "(没有留存任务书)" > "$inbox/REVIEW_BRIEF.md"; fi
+  if [ -f "$dir/run-$last.prompt.md" ]; then cp "$dir/run-$last.prompt.md" "$inbox/REVIEW_BRIEF.md"; else echo "(没有留存任务书)" > "$inbox/REVIEW_BRIEF.md"; fi
   if [ -f "$dir/run-$last.report.md" ]; then cp "$dir/run-$last.report.md" "$inbox/REVIEW_REPORT.md"
   elif [ -s "$dir/run-$last.last.md" ]; then cp "$dir/run-$last.last.md" "$inbox/REVIEW_REPORT.md"
   elif [ -f "$dir/run-$last.jsonl" ]; then python3 "$PY_SUMMARIZE" --final "$dir/run-$last.jsonl" > "$inbox/REVIEW_REPORT.md"
@@ -1462,7 +1486,7 @@ $unclean"
 
   echo "==> $engine 复审 #$n  model=$model effort=$effort  diff=$(wc -l < "$inbox/REVIEW_DIFF.patch") 行"
   record_model_consent "$dir/review-$n" "$model_consent"
-  printf 'review' > "$dir/review-$n.role"; printf '%s' "$PR_NAME" > "$dir/review-$n.pr"
+  printf 'review' > "$dir/review-$n.role"
   if [ -n "$out" ]; then printf '%s' "$out" > "$dir/review-$n.out"; else rm -f "$dir/review-$n.out"; fi
   [ "$IN_GIT" -eq 1 ] && git -C "$wt" status --porcelain > "$dir/review-$n.wt-before" 2>/dev/null || true
 
@@ -1556,7 +1580,6 @@ EOF
   fi
 
   case "$engine" in codex) require_concurrency_slot ;; claude) require_claude_slot ;; esac
-  unlock_runs
   launch_call "$issue" "$dir" review "$n" "$detach"
   if [ "$detach" -eq 0 ]; then
     local rc; rc="$(cat "$dir/review-$n.rc" 2>/dev/null || echo '?')"
@@ -1912,6 +1935,7 @@ auto_check_wait() { # <dir> <kind> <n> <worktree>
     [ "${FOREMAN_SELFTEST:-}" = 1 ] && [ -z "$rc" ] && : > "$f.check.empty-rc-seen"
     case "$rc" in ''|*[!0-9]*) sleep 1 ;; *) break ;; esac
   done
+  if [ -f "$f.cancelled" ]; then return 0; fi
   if [ "$rc" != 0 ]; then printf 'SKIPPED: 执行体 rc=%s' "$rc" > "$f.check.status"; rm -f "$f.check.pending"; return 0; fi
   : > "$f.check.started"
   while IFS= read -r line; do [ -n "$line" ] && cmds[${#cmds[@]}]="$line"; done < "$f.check.commands"
@@ -1933,25 +1957,15 @@ os.execvp(sys.argv[1],sys.argv[1:])' bash "$SCRIPT_PATH" __auto_check "$1" "$2" 
 }
 
 cleanup_failed_dispatch() { # <stem>
-  local f="$1" pid i dir base active q claimed=0
+  local f="$1" q
   [ -n "$f" ] || return 0
-  dir="$(dirname "$f")"; base="${f##*/}"
-  [ -f "$f.pid" ] && claimed=1
-  for active in "$dir"/hold-*/active.json; do
-    [ -f "$active" ] || continue
-    grep -q '"run"[[:space:]]*:[[:space:]]*"'"$base"'"' "$active" && claimed=1
-  done
-  [ "$claimed" -eq 0 ] || return 0
-  for q in "$dir"/hold-*/queue/"$base.request.json"; do [ -f "$q" ] && rm -f "$q"; done
-  pid="$(cat "$f.check.pid" 2>/dev/null || true)"
-  case "$pid" in ''|*[!0-9]*) ;; *)
-    kill -TERM "$pid" 2>/dev/null || true
-    for i in $(seq 1 20); do kill -0 "$pid" 2>/dev/null || break; sleep .05; done
-    kill -KILL "$pid" 2>/dev/null || true
-  ;; esac
-  rm -f "$f.check.pid" "$f.check.pending"
+  # 持锁派发时，pid 发布即交接；领取方也在同一把锁下取请求。
+  [ ! -s "$f.pid" ] && [ ! -s "$f.rc" ] || return 0
+  for q in "${f%/*}"/hold-*/queue/"${f##*/}.request.json"; do [ ! -f "$q" ] || rm -f "$q"; done
+  printf '派发中断，执行体未开跑' > "$f.cancelled"
   printf 'FAILED: 派发失败' > "$f.check.status"
-  printf '派发失败，队列请求未被领取，已撤回' > "$f.cancelled"
+  rm -f "$f.check.pending"
+  printf '3' > "$f.rc"  # 已启动的 check worker 读到后自行退出
 }
 
 wait_auto_check() { while [ "$(call_state "$1")" = CHECKING ]; do sleep 1; done; }
@@ -2085,7 +2099,7 @@ PY2
 latest_n() {
   python3 - "$1" "$2" <<'PY2'
 import pathlib, re, sys
-pattern = re.compile(re.escape(sys.argv[2]) + r"-(\d+)\.(?:argv|jsonl)$")
+pattern = re.compile(re.escape(sys.argv[2]) + r"-(\d+)\.(?:argv|jsonl|cancelled)$")
 print(max((int(m[1]) for p in pathlib.Path(sys.argv[1]).iterdir() if (m := pattern.fullmatch(p.name))), default=0))
 PY2
 }
@@ -2207,7 +2221,7 @@ for items in calls.values():
     cancelled=[(n,kind) for (kind,n),is_cancelled in items.items() if is_cancelled]
     if live:
         n,kind=max(live); print(f"{kind}|{n}")
-    if cancelled:
+    if cancelled and (not live or max(cancelled) > max(live)):
         n,kind=max(cancelled); print(f"{kind}|{n}")
 PY2
 }
@@ -2313,7 +2327,7 @@ cmd_wait() {
   init_repo_context; require_project
   local timeout=300 interval=20 progress=300 report=1 ids=() targets=()
   local id="" kind="" n="" f="" st="" t="" i="" rc="" reason="" left=0 still=0 normal=0 abnormal=0 waited=0 waiting=0 waiting_count=0 timed_out=0 progress_dir="" cycle_out="" cycle_term=""
-  local previous_states=() terminal_printed=() final_states=()
+  local failed_dispatch=0 previous_states=() terminal_printed=() final_states=()
   local waiting_id="" waiting_thread="" waiting_summary=""
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -2368,6 +2382,7 @@ EOF
       fi
       previous_states[$i]="$st"
       case "$st" in RUNNING|QUEUED|WAITING|CHECKING) left=$((left+1)) ;; esac
+      if [ "$st" = CANCELLED ] && [ "$(cat "$f.rc" 2>/dev/null)" = 3 ]; then failed_dispatch=1; fi
       if [ "$st" = "WAITING" ] && [ "$waiting" -eq 0 ]; then
         waiting_id="$id"
         waiting_thread="$(cat "$f.thread" 2>/dev/null || echo '?')"
@@ -2377,7 +2392,7 @@ EOF
     done
     [ ! -s "$cycle_out" ] || cat "$cycle_out"
     [ ! -s "$cycle_term" ] || cat "$cycle_term"
-    [ "$waiting" -eq 0 ] || break
+    [ "$failed_dispatch" -eq 0 ] && [ "$waiting" -eq 0 ] || break
     [ "$left" -eq 0 ] && break
     sleep "$interval"; waited=$((waited + interval))
   done
@@ -2445,6 +2460,7 @@ EOF
     done
   fi
   rm -rf "$progress_dir"
+  [ "$failed_dispatch" -eq 0 ] || return 1
   [ "$waiting" -eq 0 ] || return 3
   [ "$still" -eq 0 ] || return 2
   return 0

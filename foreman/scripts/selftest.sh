@@ -229,6 +229,8 @@ expect_grep "here 登记为 PR「here」" "PR「here」" "$F" here 1
 expect_grep "无可续接 turn 时 steer 被拒" "用 run 起新一轮" "$F" steer 1 "纠偏"
 expect_grep "confirm 前 run 被拒" "确认" "$F" run 1 --role implement --prompt "$T/brief.md"
 expect_rc   "setup --confirm" 0 "$F" setup --confirm
+source "$SKILL_DIR/tests/dispatch_selftest.sh"
+dispatch_selftest
 printf '# 缺报告标记\n\n## 输出格式（强制）\n\n正文里没有二级标题。\n' > "$T/role-without-report-marker.md"
 cp "$FOREMAN_HOME/roles/implement.md" "$T/implement-role.saved.md"
 cp "$T/role-without-report-marker.md" "$FOREMAN_HOME/roles/implement.md"
@@ -1071,6 +1073,7 @@ FOREMAN_SELFTEST=1 "$F" __start_auto_check "$auto" run 13 "$T/proj/app"
 for _ in $(seq 1 100); do [ -f "$auto/run-13.check.pid" ] && break; sleep .02; done
 run13_pid="$(cat "$auto/run-13.check.pid")"
 ( exec 9>"$auto/.runs.lock"; python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX)' 9>&9; FOREMAN_SELFTEST=1 "$F" __cleanup_failed_dispatch "$auto/run-13" )
+for _ in $(seq 1 100); do kill -0 "$run13_pid" 2>/dev/null || break; sleep .05; done
 if ! kill -0 "$run13_pid" 2>/dev/null && [ ! -f "$auto/run-13.check.pending" ] && [ ! -f "$auto/hold-dispatch/queue/run-13.request.json" ] && [ -f "$auto/run-13.cancelled" ] && grep -q '^FAILED: 派发失败$' "$auto/run-13.check.status"; then ok "派发失败撤回未领取队列并写终态"; else bad "派发失败清理残留"; fi
 printf queued > "$auto/hold-dispatch/queue/run-14.request.json"; printf 999999 > "$auto/run-14.pid"
 ( exec 9>"$auto/.runs.lock"; python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX)' 9>&9; FOREMAN_SELFTEST=1 "$F" __cleanup_failed_dispatch "$auto/run-14" )
