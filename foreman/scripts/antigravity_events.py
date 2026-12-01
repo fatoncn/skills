@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 
 EVENT_KINDS = {"init", "step_update", "result"}
-WRITE_TOOLS = {"write_file", "write_to_file", "replace_file_content", "multi_replace_file_content", "sed_file"}
+WRITE_TOOLS = {"write_file", "edit_file", "write_to_file", "replace_file_content", "multi_replace_file_content", "sed_file"}
 
 
 def _text(value, limit=600):

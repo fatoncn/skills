@@ -315,6 +315,13 @@ def selftest() -> int:
         assert "会话累计" in out and "!FULL" in out and "测试用同意原话" in out
         assert "正常收尾" in out and "软拒绝" not in out, out
 
+    @case("summarize_edit_file_counts_as_write")
+    def _(root):
+        c = Case(root, "edit-file")
+        assert c.run() == 0
+        out = summarize(c)
+        assert "尝试写入的文件" in out and "/WORKDIR/calc.py" in out and "/WORKDIR/test_calc.py" in out and "files=2" in out, out
+
     @case("summarize_soft_denied")
     def _(root):
         c = Case(root, "soft-denied")

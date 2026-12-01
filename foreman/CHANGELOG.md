@@ -10,6 +10,7 @@
 - 摘要器：`scripts/antigravity_events.py` 解析 agy 的 jsonl（init / step_update / result）；最后一条消息、会话累计用量、`denied_actions` 软拒绝横幅、`run_command` 命令进入禁用命令探针、写文件工具路径列为「尝试写入」。`summarize.py` 的引擎识别认 antigravity，`list` 图例 `g = antigravity`。
 - 文档：编排指导角色表加「推荐引擎」「反重力档」两列；操作手册新增 antigravity 一节（用法与已知限制）；project-config 补配置键。
 - 自测：新增 `tests/antigravity_replay.py`（假 agy + 桥回放）、`tests/antigravity_selftest.sh`、`tests/fixtures/antigravity/`（本机探针的脱敏样本）；selftest 把假 agy 软链到 PATH 最前，自测不会调用真 agy。
+- 真 agy 冒烟后补：`edit_file` 计入「尝试写入」；antigravity 并发预检挪到 `begin_dispatch` 之前（被拒不留 CANCELLED 轮次）；操作手册写清 `release` 无效、用 `kill -TERM <status 里的 pid>` 提前停（rc 143）。
 - 依据：cookie 2026-12-01 要把反重力接成第四个引擎、「接受完全权限运行」；行为依据为本机对 agy 1.5.20 的实测记录。
 
 ## 1.5.44 — 2026-12-01

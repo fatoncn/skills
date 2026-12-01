@@ -1405,13 +1405,13 @@ cmd_run() {
   if [ "$closeout" -eq 1 ]; then report_marker="$(report_marker_from_file "$ASSETS_DIR/CLOSEOUT.md")"; fi
   [ -n "$report_marker" ] || report_marker="$(report_marker_from_file "$(role_prompt_file "$rf_role")")"
   [ -n "$report_marker" ] || die "角色 ${rf_role} 的输出格式段没有二级标题，无法生成报告标记"
+  [ "$engine" != antigravity ] || require_antigravity_slot   # 先于 begin_dispatch：被拒时不分配轮号、不在票上留 CANCELLED 轮次（真正的互斥在桥里的全机锁）
   begin_dispatch "$dir" run
   local n="${DISPATCH_STEM##*-}"
   printf '%s' "$tname" > "$DISPATCH_STEM.thread"
   printf '%s' "$PR_NAME" > "$DISPATCH_STEM.pr"
   printf '%s' "$engine" > "$DISPATCH_STEM.engine"
   [ "$engine" != claude ] || require_claude_slot
-  [ "$engine" != antigravity ] || require_antigravity_slot
   local orig_prompt; orig_prompt="$(python3 -c 'import os,sys; print(os.path.abspath(sys.argv[1]))' "$prompt_file")"
   if [ "$closeout" -eq 1 ]; then
     # 收尾轮：prompt = 收尾阶段契约（skill 持有，只给实现者）+ 编排者写的收尾任务书

@@ -74,7 +74,11 @@ PY2
   # ---- 预检：整机已有 antigravity 轮次在跑 ----
   sleep 60 & pid=$!
   printf '%s' "$pid" > "$steer_dir/run-97.pid"; printf 'antigravity' > "$steer_dir/run-97.engine"
+  local files_before status_before; files_before="$(ls "$steer_dir" | grep -E '^run-[0-9]+\.' | sort | tr '\n' ' ')"; status_before="$("$F" status 1 2>&1 | grep -E '^1 +(run|review)#' | head -1 | awk '{print $2}')"
   expect_grep "整机已有 antigravity 轮次时预检拒绝" "最多 1 个 antigravity" "${run_agy[@]}" --thread agy-busy --full-access "测试同意" --title busy
+  if [ "$files_before" = "$(ls "$steer_dir" | grep -E '^run-[0-9]+\.' | sort | tr '\n' ' ')" ] && [ "$status_before" = "$("$F" status 1 2>&1 | grep -E '^1 +(run|review)#' | head -1 | awk '{print $2}')" ]; then
+    ok "并发预检被拒不分配轮号：票目录无新增 run-N 文件，status 最近一轮不变"
+  else bad "并发预检被拒后票上留下了轮次"; fi
   kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; rm -f "$steer_dir"/run-97.*
 
   if printf '%s\n' "$doctor_nogit_out" | grep -q -- '--- antigravity' && printf '%s\n' "$doctor_nogit_out" | grep -q 'agy fake-1.0'; then

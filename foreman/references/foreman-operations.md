@@ -216,9 +216,16 @@ Google Antigravity 官方 CLI `agy` 的接入，试点范围只有实现角色�
 - 成功只看 agy 的 `result` 事件：`status == SUCCESS`、无 `denied_actions`、`conversation_id` 与 `response` 非空，**不看 agy 退出码**。rc 映射：0 成功；1 agy 跑了但失败（含软拒绝、print_timeout、被中断、无 result）；3 未开跑（锁 / 进程 / 同意 / 空 conversation_id / 续跑返回的 id 与请求不一致）；6 最后一条消息缺报告标记（与 claude 一致）；143 被 foreman 超时或终止（桥收到 SIGTERM / SIGHUP 后向 agy 进程组发 SIGTERM，宽限期后 SIGKILL；foreman 超时或终止时不留孤儿）。antigravity 轮次一律用 `--detach` 派发。
 - 续跑：线程 id 就是 `conversation_id`，下一轮自动带 `--conversation`；`usage` / `num_turns` 是整段会话的累计值，报告里标「会话累计」。每轮都会重新带上角色文件与批次背景（agy 没有 system prompt 参数，拼在 prompt 前面）。
 
+**怎么提前停一轮**
+
+- `foreman release` 对 antigravity 轮次**无效**（它只处理 codex 的常驻执行体，会输出「没有被占着的线程」，agy 照跑），与 claude 引擎一致，没有新命令。
+- 要提前停：`foreman status` 里 RUNNING 行末尾的 `pid` 就是桥进程（`antigravity.py`），对它 `kill -TERM <pid>`。用假 agy 核实过：桥向 agy 进程组发 SIGTERM（含 agy 起的子命令），宽限期后仍不退才 SIGKILL，轮次以 rc 143 收尾，agy 与子进程都清干净。
+- 停下后 `status` 显示 `DONE rc=143`（`wait` 提示「超时或中断」），`last.md` 写明被终止，线程 id 已记，下一轮可续跑。
+- `--timeout` 是兜底（到点由看门狗发同样的 SIGTERM）：派发时按任务量给紧一点，不要用默认 1800 秒。
+
 **已知限制**
 
-- 无工作目录隔离；agy 完全权限，本轮越界只能靠 `report` 事后探针（写文件工具的路径、`run_command` 命令行）和 git 核对。
+- 无工作目录隔离；agy 完全权限，本轮越界只能靠 `report` 事后探针（写文件工具（`write_file` / `edit_file` 等）的路径、`run_command` 命令行）和 git 核对。
 - 工作区 `AGENTS.md` 和全局 skills 自动加载，每轮固定约 1.5 万输入 token 的开销；关不掉。
 - 会话文件累积在 `~/.gemini/antigravity-cli/`，foreman 不清理。CLI 日志含账号邮箱，foreman 不拷贝。
 - 不支持 steer 和提问桥；需要澄清的写进交付报告。
