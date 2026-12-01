@@ -210,18 +210,24 @@ Google Antigravity 官方 CLI `agy` 的接入，试点范围只有实现角色�
 **怎么用**
 
 - 只接 `implement`，只在显式 `foreman run <id> --role implement --engine antigravity --prompt f` 时使用（或续已有的 antigravity 线程）；角色配置和默认引擎不会选中它。`review`、其他角色、`steer`、`--effort` / `--thinking` / `--max-turns` / `--max-budget-usd` / `--writable` 一律明确拒绝。
-- 模型来自 `[roles.implement.antigravity] model`（默认 `gemini-4-neon-high`，档位写在模型名里，所以没有 `--effort`）；`--model` 偏离要 `--model-consent`，和其他引擎一致。
+- 模型来自 `[roles.implement.antigravity] model`（默认 `gemini-4-neon-high`，模型名的 `-low` / `-medium` / `-high` / `-xhigh` 后缀就是默认推理档）；`--model` 偏离要 `--model-consent`，和其他引擎一致。**推理档**：`run --effort low|medium|high|xhigh`（缺省取 `[roles.implement.antigravity] effort`）把后缀换成新档位，如 `gemini-4-neon-high` + `--effort xhigh` → `gemini-4-neon-xhigh`；agy 的 `--model` 带后缀时再传 `--effort` 会冲突，所以桥只传换好的模型名。模型名不带后缀、档位不在四档内时在派发前明确报错；只改档位不需要 `--model-consent`。本账号 `agy models` 已核实 neon 四档都存在，别的模型族没有的档位由 agy 自己报 invalid model（rc 1）。
 - **无沙箱，必须有用户同意原话**：agy 没法把写入限制在工作目录内。二选一：本次 `run --full-access "<原话>"`，或本机 `[engines.antigravity] full_access_consent = "<原话>"`。`[roles.implement].full_access = true` 不算（它只对 codex 生效）。同意原话写进 `run-N.full-access`，`status` 显示 `!FULL`，`report` 横幅展示原话。仓库模板不预置同意。
-- **整机同一时间最多 1 个 agy**：已知 bug google-antigravity/antigravity-cli#1884，并发启动 `agy -p` 会接管别的进程正在跑的会话、失控扣额度。桥起跑前拿 `$FOREMAN_HOME/antigravity.lock`（拿不到直接失败，不排队），再查本机有没有别的 agy CLI 进程（`ps` 的可执行文件路径含 `/antigravity-cli/`，只认可执行文件、不认命令行里提到该路径；用户自己开的交互式 agy 也算），有就拒绝并提示先关掉。`run` 另有一道友好预检（`status` 末行显示 antigravity 并发 / 上限 1）。
-- 成功只看 agy 的 `result` 事件：`status == SUCCESS`、无 `denied_actions`、`conversation_id` 与 `response` 非空，**不看 agy 退出码**。rc 映射：0 成功；1 agy 跑了但失败（含软拒绝、print_timeout、被中断、无 result）；3 未开跑（锁 / 进程 / 同意 / 空 conversation_id / 续跑返回的 id 与请求不一致）；6 最后一条消息缺报告标记（与 claude 一致）；143 被 foreman 超时或终止（桥收到 SIGTERM / SIGHUP 后向 agy 进程组发 SIGTERM，宽限期后 SIGKILL；foreman 超时或终止时不留孤儿）。antigravity 轮次一律用 `--detach` 派发。
+- **并发：最多 N 个，启动串行、运行并发**。`[engines.antigravity] concurrency` 取 1-3（缺省 1；实测只覆盖到 3，超过直接报错）。已知 bug google-antigravity/antigravity-cli#1884：agy 启动时会恢复别的会话，并发启动 `agy -p` 可能接管别的进程正在跑的会话、失控扣额度。桥的做法：
+  - **槽位**：`$FOREMAN_HOME/antigravity.slot.<i>` 加 flock(LOCK_NB)，逐个尝试，都占满就判 rc 3「并发已满」（不排队）；槽位文件登记桥 pid 和 agy pid，持有者已死的槽位不算占用（flock 随进程释放，登记按过期处理）。
+  - **启动锁** `$FOREMAN_HOME/antigravity.launch.lock`（带上限的阻塞锁）：持有到 init 事件出现、agy 退出或最多 15 秒。锁内先查有没有**外来 agy 进程**（`ps` 的可执行文件路径含 `/antigravity-cli/`，只认可执行文件、不认命令行里提到该路径；不在任何有效槽位登记里、祖先也不在登记里的才算外来，用户自己开的交互式 agy 就是），有就拒绝（rc 3）并提示先关掉；再启动 agy、**立刻**把 agy pid 登记进本槽位。这样同秒启动、日志撞名（`cli-<秒>.log`）和 #1956 的竞争都被串行化挡掉。
+  - `run` 另有一道友好预检（`status` 末行显示 antigravity 并发 / 上限 N），被拒时不分配轮号。
+  - **残留风险**：foreman 轮次运行期间，**不要自己启动 agy**（#1884 原帖那种形态：交互式 agy 在跑时再起 `agy -p`，或反过来）。foreman 只能在派发时拦住先开着的 agy，拦不住后开的。并发刷新 token 时还可能删掉 Keychain 里的凭据（#1959、#2030），表现为被登出，重新登录即可。并发实测样本小，`status` / report 里留意会话 id 不一致、轮数或用量异常放大。
+- **失败自动重试**：只在本次尝试**还没出现 init 事件**时、只对瞬时原因重试——`Eligibility check failed`（含 5xx、EOF）、空 conversation id、`initialized by another opener`。最多重试 2 次，间隔 30 秒、60 秒；等待期间只占槽位、不占启动锁，SIGTERM 能打断（rc 143、不再重试）；每次重试重新拿启动锁、重查外来进程，续跑的重试带同一个 `--conversation`。**不重试**：认证失败、额度用尽、无效模型 / 档位、软拒绝、已经开跑之后的任何失败。事件流里每次尝试留 `_foreman` 的 `attempt` / `retry` 记录，被重试掉的那次失败不计入报告阻塞项；不用 `AGY_ERROR` 的 `retryable` 决定是否重试（#1018：额度用尽时它也是 true）。
+- **rc 4（引擎不可用）**：认证失败、额度用尽、瞬时原因重试用尽。`status` 显示 ENGINE_DOWN，`report` 顶部出 `ENGINE_DOWN` 横幅。认证失败有部分实测样本（空 profile 下 `Authentication required` / `authentication timed out`，和真实 token 过期可能不同）；无终端时 agy 会在 `Authentication required` 之后干等 60 秒，桥见到这行就立即结束 agy 进程组、不再空等。额度用尽按文档和 issue 里的文本判（`RESOURCE_EXHAUSTED` / `Individual quota reached` / `credits balance is too low`），**未实测**，命中不了的照旧判 rc 1。
+- 成功只看 agy 的 `result` 事件：`status == SUCCESS`、无 `denied_actions`、`conversation_id` 与 `response` 非空，**不看 agy 退出码**。rc 映射：0 成功；1 agy 跑了但失败（含软拒绝、print_timeout、被中断、无 result）；3 未开跑（锁 / 进程 / 同意 / 空 conversation_id / 续跑返回的 id 与请求不一致）；6 最后一条消息缺报告标记（与 claude 一致）；143 被 foreman 超时或终止（桥收到 SIGTERM / SIGHUP 后向 agy 进程组发 SIGTERM，宽限期后 SIGKILL；foreman 超时或终止时不留孤儿）。antigravity 轮次一律用 `--detach` 派发；rc 4 = 引擎不可用（认证 / 额度 / 瞬时失败重试用尽）。
 - 续跑：线程 id 就是 `conversation_id`，下一轮自动带 `--conversation`；`usage` / `num_turns` 是整段会话的累计值，报告里标「会话累计」。每轮都会重新带上角色文件与批次背景（agy 没有 system prompt 参数，拼在 prompt 前面）。
 
 **怎么提前停一轮**
 
-- `foreman release` 对 antigravity 轮次**无效**（它只处理 codex 的常驻执行体，会输出「没有被占着的线程」，agy 照跑），与 claude 引擎一致，没有新命令。
-- 要提前停：`foreman status` 里 RUNNING 行末尾的 `pid` 就是桥进程（`antigravity.py`），对它 `kill -TERM <pid>`。用假 agy 核实过：桥向 agy 进程组发 SIGTERM（含 agy 起的子命令），宽限期后仍不退才 SIGKILL，轮次以 rc 143 收尾，agy 与子进程都清干净。
-- 停下后 `status` 显示 `DONE rc=143`（`wait` 提示「超时或中断」），`last.md` 写明被终止，线程 id 已记，下一轮可续跑。
+- `foreman release <票> [--thread <名>]` 能停在跑的 antigravity 轮次：核实 `run-N.pid` 确是跑这份 `run-N.request.json` 的桥（`antigravity.py run <request>`，防 pid 复用误杀）后发 SIGTERM，桥走自己的清理——向 agy 进程组发 SIGTERM（含 agy 起的子命令），宽限期后仍不退才 SIGKILL，轮次以 rc 143 收尾，agy 与子进程都清干净。核实不通过（pid 已被别的进程复用）就不发信号。
+- 停下后 `status` 显示 `DONE rc=143`（`wait` 提示「超时或中断」），`last.md` 写明被终止，线程 id 已记，下一轮可续跑。（claude 引擎的 release 仍无效，不在此列。）
 - `--timeout` 是兜底（到点由看门狗发同样的 SIGTERM）：派发时按任务量给紧一点，不要用默认 1800 秒。
+- 派发契约：位置块写明**不改写 git 历史**（不用 `reset --hard` / `push -f` / `rebase -i`，撤销已提交的改动用 `git revert`）——第二轮实测里 agent 收到改口径后自己执行了 `git reset --hard HEAD~1`。
 
 **已知限制**
 
@@ -231,8 +237,8 @@ Google Antigravity 官方 CLI `agy` 的接入，试点范围只有实现角色�
 - 不支持 steer 和提问桥；需要澄清的写进交付报告。
 - headless 下需要审批的动作会被软拒绝，**整轮被取消**（agy 仍退出 0、response 为空）；report 横幅会标出，之后的 tool DONE 事件不代表已执行。
 - 只检测 Homebrew 安装路径的 agy 进程（`/antigravity-cli/`）；其他安装方式的 agy 不会被识别。
-- 桥被 SIGKILL 时 agy 可能残留（不是孤儿清理的保证范围），下一轮会被存活进程检查拦住，不会并发。
-- 失败细分比 claude 粗：没有 rc 4（额度、认证失效），因为这类情况的 agy 输出还没实测过；agy 根本没起轮次时，也记成 rc 1。
+- 桥被 SIGKILL 时 agy 可能残留（不是孤儿清理的保证范围）：它不在任何有效槽位登记里，下一轮会被外来进程检查拦住。
+- 失败细分：额度用尽的判定只按文档文本，未实测；agy 根本没起轮次、又不属于上面的瞬时 / 认证 / 额度原因时，仍记成 rc 1。
 - 如果 init 事件已经带了会话 id，但 result 里的 `conversation_id` 为空，线程 id 已经写入，而这一轮判为失败。
 - antigravity 线程不做 `--closeout`（完全权限、无审批层，不做 push 和开 PR）：用 `--closeout --engine codex --thread <新线程名>` 收尾，或由编排者手动收尾。
 

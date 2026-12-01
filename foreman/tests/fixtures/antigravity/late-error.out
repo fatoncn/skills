@@ -1,0 +1,3 @@
+{"event": "init", "conversation_id": "00000000-0000-4000-8000-0000000000aa", "init": {"model": "gemini-4-neon-high", "cwd": "/WORKDIR", "tools": ["write_file"], "permission_mode": "request-review"}}
+{"event": "step_update", "step_update": {"conversation_id": "00000000-0000-4000-8000-0000000000aa", "step_index": 1, "state": "DONE", "step_type": "agent_response", "text_delta": "开始\n"}}
+{"event": "result", "result": {"conversation_id": "00000000-0000-4000-8000-0000000000aa", "status": "ERROR", "response": "", "error": "stream failed: 500 Internal Server Error", "duration_seconds": 3.0, "num_turns": 1, "usage": {"input_tokens": 5, "output_tokens": 1, "thinking_tokens": 0, "cache_read_tokens": 0, "total_tokens": 6}, "finished_reason": "error"}}

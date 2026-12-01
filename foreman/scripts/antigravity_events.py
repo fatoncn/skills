@@ -52,17 +52,30 @@ def scan_antigravity(events, state, probe_forbidden, role=None):
     role = role or marker.get("role")
     meta = state["antigravity_meta"]
     seen_tools, texts, order, response = set(), {}, [], None
+    attempt_errors = 0  # 本次尝试开始时 state["errors"] 的长度；被自动重试掉的尝试，它的失败不算阻塞
 
     for event in events:
         fm = event.get("_foreman")
         if isinstance(fm, dict):
-            if fm.get("type") == "turn_summary":
+            if fm.get("type") == "attempt":
+                attempt_errors = len(state["errors"])
+            elif fm.get("type") == "retry":
+                del state["errors"][attempt_errors:]
+                response, state["settled"] = None, False
+                meta.setdefault("retries", []).append(fm)
+            elif fm.get("type") == "turn_summary":
                 meta["turn_summary"] = fm
                 state["status"] = fm.get("subtype") or state.get("status")
                 state["id"] = fm.get("conversation_id") or state.get("id")
                 if fm.get("rc") not in (0, None):
                     state["errors"].append(f"foreman 判定失败 rc={fm.get('rc')} {fm.get('subtype') or ''}: "
                                            + _text(fm.get("terminal_reason") or "—", 800))
+                if fm.get("rc") == 4:  # 引擎不可用（认证 / 额度 / 瞬时失败重试用尽），横幅同 claude / codex
+                    state["engine_down"] = "antigravity 不可用（" + _text(fm.get("terminal_reason") or "—", 300) + "）"
+                    state["notices"].insert(0, "⛔ ENGINE_DOWN " + state["engine_down"] + "：告知用户该执行器暂时不可用；不要自行重试或换账号")
+                elif fm.get("retries"):
+                    state["notices"].append(f"agy 启动期瞬时失败，已自动重试 {len(fm['retries'])} 次："
+                                            + "；".join(_text(r, 120) for r in fm["retries"]))
             continue
         kind = event.get("event")
         if kind == "init":
@@ -131,6 +144,10 @@ def event_rows(events):
         if isinstance(fm, dict):
             if fm.get("type") == "turn_summary":
                 rows.append(f"[turn_summary] rc={fm.get('rc')} subtype={fm.get('subtype')} terminal={fm.get('terminal_reason') or '—'}")
+            elif fm.get("type") == "attempt" and fm.get("attempt", 1) > 1:
+                rows.append(f"[attempt {fm.get('attempt')}]")
+            elif fm.get("type") == "retry":
+                rows.append(f"[retry] attempt={fm.get('attempt')} wait={fm.get('wait_s')}s reason={_text(fm.get('reason') or '—', 160)}")
             continue
         kind = event.get("event")
         if kind == "init":

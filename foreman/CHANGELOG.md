@@ -1,5 +1,17 @@
 # foreman 版本记录
 
+## 1.5.46 — 2026-12-01
+
+反重力引擎阶段 1（方案和两轮真 agy 实测见批次 antigravity-engine-20261201 的 PLAN-patches.md；叠在 1.5.45 / PR #42 之上）。
+
+- 并发上限可配：`[engines.antigravity] concurrency` 取 1-3（仓库模板和缺省 1；超过 3 明确报错，实测只覆盖到 3）。`run` 预检、`status` 末行、`doctor` 都按这个上限。桥的全机锁 `antigravity.lock` 换成 N 个槽位 `$FOREMAN_HOME/antigravity.slot.<i>`（flock LOCK_NB 逐个尝试，占满判 rc 3「并发已满」；槽位文件登记桥 pid 和 agy pid，持有者已死的内容按过期处理），另加启动锁 `antigravity.launch.lock`：持有到 init 事件、agy 退出或最多 15 秒，锁内查外来 agy 进程（存活的 agy CLI 进程里，pid 和祖先都不在有效槽位登记里的）、启动 agy、立刻登记 pid——启动串行、运行并发，避开同秒启动、日志撞名和 #1956 的竞争。文档写明残留风险：轮次运行期间别自己启动 agy（#1884 原帖形态，foreman 只能在派发时拦住先开着的）。
+- 失败自动重试：只在本次尝试还没出现 init 事件时，只重试瞬时原因（`Eligibility check failed` 含 5xx / EOF、空 conversation id、`initialized by another opener`），最多 2 次、间隔 30 / 60 秒；等待只占槽位不占启动锁，SIGTERM 能打断（rc 143，不再重试）；每次重试重新拿启动锁、重查外来进程；续跑重试带同一个 `--conversation`。认证失败、额度用尽、无效模型、软拒绝、init 之后的失败一律不重试。事件流每次尝试留 `_foreman` `attempt` / `retry` 记录；摘要器以 retry 为界，被重试掉的失败不再计入阻塞项（`tail` 显示 `[attempt n]` / `[retry]`）。
+- 失败细分 rc 4（引擎不可用）：认证失败、额度用尽（只按文档 / issue 文本判，未实测）、瞬时原因重试用尽；`report` 出 `ENGINE_DOWN` 横幅和阻塞项，`status` 显示 ENGINE_DOWN。认证失败快速失败：无终端时 agy 打出 `Authentication required` 后会干等 60 秒，桥见到这行立即结束 agy 进程组。不用 `AGY_ERROR` 的 `retryable` 决定重试（#1018：额度用尽时它也是 true）。夹具用 Q1c / smoke B 的真实输出，OAuth URL 换占位符。
+- 推理档：`run --effort low|medium|high|xhigh`（缺省取 `[roles.<角色>.antigravity] effort`）把模型名的档位后缀换成新档位（`gemini-4-neon-high` + `--effort xhigh` → `gemini-4-neon-xhigh`），桥仍只传 `--model`（agy 的 `--model` 带后缀再传 `--effort` 会冲突）；模型名不带后缀、档位非法在 `begin_dispatch` 之前报错；只改档位不需要 `--model-consent`。`--effort` 移出反重力的拒绝列表。
+- `foreman release` 能停反重力轮次：核实 `run-N.pid` 是跑这份 request 的桥（argv 身份，防 pid 复用误杀）后发 SIGTERM，走桥的清理（整组结束，rc 143）；新增内部子命令 `antigravity.py verify <request> <pid> [TERM]`。claude 引擎不变。
+- 派发契约：反重力的位置块加一句「不改写 git 历史（不用 `reset --hard` / `push -f` / `rebase -i`），撤销已提交的改动用 `git revert`」（第二轮实测里 agent 自己执行了 `git reset --hard HEAD~1`）。
+- 自测：假 agy 新增 seq 场景（按调用次数回放不同场景）、启动计时、auth 干等、exec 成独特路径 sleep 等；新增夹具 `eligibility-500` / `auth-required` / `late-error`；覆盖槽位 N=1 / N=3、第 N+1 个被拒不分配轮号、外来进程拒绝、已登记不算外来、过期槽位复用、启动锁串行、重试 / 认证快速失败 / init 后失败不重试 / 等待期 SIGTERM、推理档映射与报错、`release` 停轮次。
+
 ## 1.5.45 — 2026-12-01
 
 - 新增 antigravity（反重力官方 CLI `agy`）beta 引擎，第四个引擎；试点只接实现角色，必须显式 `run --role implement --engine antigravity`。`review`、其他角色、`steer`、`--effort` / `--thinking` / `--max-turns` / `--max-budget-usd` / `--writable` 一律明确拒绝，不做提问桥。

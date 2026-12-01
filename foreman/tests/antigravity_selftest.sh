@@ -21,7 +21,7 @@ p = pathlib.Path(sys.argv[1]); p.write_text(p.read_text().replace("[roles.implem
 PY2
   expect_grep "[roles.implement].full_access = true 不能满足 antigravity 的同意" "必须有用户同意原话" "${run_agy[@]}" --thread agy-rolefull --title rolefull
   cp "$T/config.before-antigravity.toml" "$cfg"
-  expect_grep "antigravity 配 --effort 被拒" "不接 --effort" "${run_agy[@]}" --thread agy-effort --effort high --full-access "测试同意" --title effort
+  expect_grep "antigravity 配 --thinking 被拒" "不接 --thinking" "${run_agy[@]}" --thread agy-think --thinking high --full-access "测试同意" --title think
   expect_grep "antigravity 配 --question-timeout 被拒" "--question-timeout" "${run_agy[@]}" --thread agy-qt --question-timeout 5 --full-access "测试同意" --title qt
   expect_grep "antigravity 配非 implement 角色被拒" "只接 implement" "${agy_env[@]}" "$F" run 1 --role mechanical --engine antigravity --thread agy-mech --prompt "$T/brief.md" --full-access "测试同意" --no-check
   expect_grep "review 配 antigravity 被拒" "只接实现角色" "$F" review 1 --engine antigravity
@@ -47,9 +47,12 @@ stem = d / f"run-{n}"
 assert meta["engine"] == "antigravity" and meta["ref"] and meta["role"] == "implement"
 assert (stem.with_suffix(".full-access")).read_text() == "测试用同意原话"
 req = json.load(open(str(stem) + ".request.json"))
-assert req["model"] == "gemini-4-neon-high" and req["user_explicitly_approved_full_access"] is True and req.get("effort") is None
-assert "本轮完全权限无沙箱" in open(str(stem) + ".prompt.md").read().split("\n---")[0]  # 位置块 cwd 是工作树
-assert req["lock_path"].endswith("/antigravity.lock") and req["conversation_id"] is None
+assert req["model"] == "gemini-4-neon-high" and req["user_explicitly_approved_full_access"] is True and not req.get("effort")
+position = open(str(stem) + ".prompt.md").read().split("\n---")[0]
+assert "本轮完全权限无沙箱" in position  # 位置块 cwd 是工作树
+assert "git revert" in position and "reset --hard" in position and "不改写 git 历史" in position  # 派发契约：不改写历史
+assert req["slot_prefix"].endswith("/antigravity.slot") and req["launch_lock_path"].endswith("/antigravity.launch.lock")
+assert req["concurrency"] == 1 and req["conversation_id"] is None
 PY2
   expect_grep "status 显示 antigravity 轮次与 !FULL" "agy-ok!FULL" "$F" status 1
   expect_grep "status 末尾列出 antigravity 并发池" "antigravity: 0 / 上限 1" "$F" status 1
@@ -71,7 +74,33 @@ PY2
   expect_grep "本机配置的同意原话进 report 横幅" "用户同意原话: 本机配置同意原话" "$F" report 1
   cp "$T/config.before-antigravity.toml" "$cfg"
 
-  # ---- 预检：整机已有 antigravity 轮次在跑 ----
+  # ---- 推理档：--effort / 角色配置 effort 换模型名的档位后缀 ----
+  local files_eff; files_eff="$(ls "$steer_dir" | grep -E '^run-[0-9]+\.' | sort | tr '\n' ' ')"
+  expect_grep "antigravity --effort 档位非法被拒" "只接受 low / medium / high / xhigh" "${run_agy[@]}" --thread agy-eff0 --effort max --full-access "测试同意" --title eff0
+  expect_grep "antigravity --effort 配无后缀的模型被拒" "不带档位后缀" "${run_agy[@]}" --thread agy-eff1 --model gemini-4-neon --model-consent "测试" --effort high --full-access "测试同意" --title eff1
+  [ "$files_eff" = "$(ls "$steer_dir" | grep -E '^run-[0-9]+\.' | sort | tr '\n' ' ')" ] && ok "档位报错发生在 begin_dispatch 之前：不分配轮号" || bad "档位报错后票上留下了轮次"
+  "${agy_env[@]}" "$F" run 1 --role implement --engine antigravity --thread agy-eff2 --prompt "$T/brief.md" --effort xhigh --full-access "测试同意" --title eff2 --no-check --timeout 60 > "$T/agy-eff2.out" 2>&1
+  if python3 - "$T/agy.argv" "$steer_dir" <<'PY2'
+import json, pathlib, sys
+argv = open(sys.argv[1], "rb").read().split(b"\0")[:-1]
+assert argv[argv.index(b"--model") + 1] == b"gemini-4-neon-xhigh" and b"--effort" not in argv, argv  # 换后缀，不传 --effort（会与 --model 冲突）
+d = pathlib.Path(sys.argv[2]); n = max(int(p.name[4:-len(".request.json")]) for p in d.glob("run-*.request.json"))
+req = json.load(open(d / f"run-{n}.request.json")); assert req["model"] == "gemini-4-neon-xhigh" and req["effort"] == "xhigh"
+PY2
+  then ok "antigravity --effort xhigh：模型名 gemini-4-neon-high → gemini-4-neon-xhigh，无需 --model-consent"; else bad "antigravity --effort 映射" "$(tail -2 "$T/agy-eff2.out")"; fi
+  python3 - "$cfg" <<'PY2'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1]); p.write_text(p.read_text().replace('model = "gemini-4-neon-high"\n', 'model = "gemini-4-neon-high"\neffort = "low"\n', 1))
+PY2
+  "${agy_env[@]}" "$F" run 1 --role implement --engine antigravity --thread agy-eff3 --prompt "$T/brief.md" --full-access "测试同意" --title eff3 --no-check --timeout 60 > "$T/agy-eff3.out" 2>&1
+  python3 - "$T/agy.argv" <<'PY2' && ok "角色配置 [roles.implement.antigravity] effort 生效（-low）" || bad "角色配置 effort"
+import sys
+argv = open(sys.argv[1], "rb").read().split(b"\0")[:-1]
+assert argv[argv.index(b"--model") + 1] == b"gemini-4-neon-low", argv
+PY2
+  cp "$T/config.before-antigravity.toml" "$cfg"
+
+  # ---- 预检：antigravity 并发上限（[engines.antigravity] concurrency，缺省 1，最多 3）----
   sleep 60 & pid=$!
   printf '%s' "$pid" > "$steer_dir/run-97.pid"; printf 'antigravity' > "$steer_dir/run-97.engine"
   local files_before status_before; files_before="$(ls "$steer_dir" | grep -E '^run-[0-9]+\.' | sort | tr '\n' ' ')"; status_before="$("$F" status 1 2>&1 | grep -E '^1 +(run|review)#' | head -1 | awk '{print $2}')"
@@ -80,6 +109,44 @@ PY2
     ok "并发预检被拒不分配轮号：票目录无新增 run-N 文件，status 最近一轮不变"
   else bad "并发预检被拒后票上留下了轮次"; fi
   kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; rm -f "$steer_dir"/run-97.*
+
+  # N=3：两个在跑时第 3 个放行，三个在跑时第 4 个被拒且不分配轮号；超过 3 的配置明确报错
+  python3 - "$cfg" <<'PY2'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1]); p.write_text(p.read_text().replace("[engines.antigravity]\n", "[engines.antigravity]\nconcurrency = 3\n", 1))
+PY2
+  local sleepers=() i
+  for i in 95 96; do sleep 60 & sleepers+=($!); printf '%s' "$!" > "$steer_dir/run-$i.pid"; printf 'antigravity' > "$steer_dir/run-$i.engine"; done
+  expect_grep "status 末行显示 antigravity 上限 3" "antigravity: 2 / 上限 3" "$F" status 1
+  "${agy_env[@]}" "$F" run 1 --role implement --engine antigravity --thread agy-n3a --prompt "$T/brief.md" --full-access "测试同意" --title n3a --no-check --timeout 60 > "$T/agy-n3a.out" 2>&1
+  grep -q "最多 3 个" "$T/agy-n3a.out" && bad "N=3 时两个在跑，第 3 个被拒了" || ok "N=3：已有 2 个在跑时第 3 个放行"
+  sleep 60 & sleepers+=($!); printf '%s' "$!" > "$steer_dir/run-97.pid"; printf 'antigravity' > "$steer_dir/run-97.engine"
+  files_before="$(ls "$steer_dir" | grep -E '^run-[0-9]+\.' | sort | tr '\n' ' ')"
+  expect_grep "N=3：三个在跑时第 4 个被拒" "最多 3 个 antigravity" "${run_agy[@]}" --thread agy-n3b --full-access "测试同意" --title n3b
+  [ "$files_before" = "$(ls "$steer_dir" | grep -E '^run-[0-9]+\.' | sort | tr '\n' ' ')" ] && ok "N=3 被拒同样不分配轮号" || bad "N=3 被拒后票上留下了轮次"
+  kill "${sleepers[@]}" 2>/dev/null; wait "${sleepers[@]}" 2>/dev/null; rm -f "$steer_dir"/run-9[567].*
+  python3 - "$cfg" <<'PY2'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1]); p.write_text(p.read_text().replace("[engines.antigravity]\nconcurrency = 3\n", "[engines.antigravity]\nconcurrency = 4\n", 1))
+PY2
+  expect_grep "concurrency > 3 派发时明确报错" "只能是 1-3" "${run_agy[@]}" --thread agy-n4 --full-access "测试同意" --title n4
+  expect_grep "concurrency > 3 时 status 不崩，提示非法" "只能是 1-3" "$F" status 1
+  cp "$T/config.before-antigravity.toml" "$cfg"
+
+  # ---- release 能停反重力轮次 ----
+  rm -f "$T/agy-rel.pids"
+  "${agy_env[@]}" AGY_REPLAY_SCENARIO=hang AGY_REPLAY_PIDS="$T/agy-rel.pids" "$F" run 1 --role implement --engine antigravity --thread agy-rel --prompt "$T/brief.md" \
+    --full-access "测试同意" --title rel --no-check --timeout 120 --detach > "$T/agy-rel.out" 2>&1
+  for i in $(seq 1 100); do [ -f "$T/agy-rel.pids" ] && [ "$(wc -w < "$T/agy-rel.pids")" -ge 2 ] && break; sleep 0.1; done
+  local rel_n rel_agy rel_child; read -r rel_agy rel_child < "$T/agy-rel.pids"
+  rel_n="$(ls "$steer_dir" | sed -n 's/^run-\([0-9]*\)\.engine$/\1/p' | sort -n | tail -1)"
+  sleep 60 & pid=$!; printf '%s' "$pid" > "$steer_dir/run-98.pid"; printf 'antigravity' > "$steer_dir/run-98.engine"; printf 'agy-rel' > "$steer_dir/run-98.thread"
+  expect_grep "release 停反重力轮次" "已停止 antigravity 轮次" "$F" release 1 --thread agy-rel
+  if [ "$(cat "$steer_dir/run-$rel_n.rc" 2>/dev/null)" = 143 ] && ! kill -0 "$rel_agy" 2>/dev/null && ! kill -0 "$rel_child" 2>/dev/null; then
+    ok "release 后轮次 rc 143，假 agy 及其子进程无残留"
+  else bad "release 后轮次状态" "rc=$(cat "$steer_dir/run-$rel_n.rc" 2>/dev/null) agy=$rel_agy child=$rel_child"; fi
+  if kill -0 "$pid" 2>/dev/null; then ok "release 核实身份：pid 文件指向别的进程时不发信号"; else bad "release 误杀了身份不符的进程"; fi
+  kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; rm -f "$steer_dir"/run-98.*
 
   if printf '%s\n' "$doctor_nogit_out" | grep -q -- '--- antigravity' && printf '%s\n' "$doctor_nogit_out" | grep -q 'agy fake-1.0'; then
     ok "doctor 有 antigravity 小节且走假 agy"

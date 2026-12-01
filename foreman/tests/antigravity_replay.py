@@ -39,8 +39,34 @@ def fake_agy(argv: list[str]) -> int:
     if os.environ.get("AGY_REPLAY_ARGV"):
         pathlib.Path(os.environ["AGY_REPLAY_ARGV"]).write_bytes(b"".join(os.fsencode(a) + b"\0" for a in argv))
         pathlib.Path(os.environ["AGY_REPLAY_ARGV"] + ".cwd").write_text(os.getcwd())
+        with open(os.environ["AGY_REPLAY_ARGV"] + ".log", "a", encoding="utf-8") as fh:  # 每次调用一行，重试时能看到每次的 argv
+            fh.write(json.dumps(argv[argv.index("--model"):], ensure_ascii=False) + "\n")
+    if os.environ.get("AGY_REPLAY_STARTS"):  # 启动时刻，断言启动锁把启动串行化
+        with open(os.environ["AGY_REPLAY_STARTS"], "a", encoding="utf-8") as fh:
+            fh.write(f"{time.time()}\n")
+    n = 0  # 第几次调用（0 起）；没给 AGY_REPLAY_COUNT 就不计数
+    if os.environ.get("AGY_REPLAY_COUNT"):
+        count_file = pathlib.Path(os.environ["AGY_REPLAY_COUNT"])
+        n = int(count_file.read_text()) if count_file.exists() else 0
+        count_file.write_text(str(n + 1))
+    sleep_bin = os.environ.get("AGY_REPLAY_SLEEP_BIN", "sleep")  # 自测给它一个独特路径名的 sleep，进程模式才不会撞上别的 sleep
+    if scenario.startswith("seq:"):  # seq:a,b,c：第 n 次调用回放第 n 个场景，超出取最后一个
+        names = scenario[4:].split(",")
+        scenario = names[min(n, len(names) - 1)]
+    if scenario == "slow_init":  # init 前先拖一会儿：占着启动锁的时间
+        time.sleep(float(os.environ.get("AGY_REPLAY_DELAY", "1")))
+        scenario = "success"
+    if scenario == "auth_hang":  # Q1c：无终端时打出 Authentication required 后干等，直到被杀
+        sys.stderr.write("".join((FIXTURES / "auth-required.err").read_text(encoding="utf-8").splitlines(True)[:3]))
+        sys.stderr.flush()
+        time.sleep(30)
+        return 1
+    if scenario == "hang_exec_sleep":  # agy 进程本身就是匹配进程模式的 sleep
+        print(json.dumps({"event": "init", "conversation_id": "", "init": {"model": "x"}}), flush=True)
+        pathlib.Path(os.environ["AGY_REPLAY_PIDS"]).write_text(f"{os.getpid()} 0")
+        os.execv(sleep_bin, [sleep_bin, "60"])
     if scenario in {"hang", "hang_ignore_term"}:
-        child = subprocess.Popen(["sleep", "60"])  # 同进程组的子进程，模拟 agy 起的命令
+        child = subprocess.Popen([sleep_bin, "60"])  # 同进程组的子进程，模拟 agy 起的命令
         pathlib.Path(os.environ["AGY_REPLAY_PIDS"]).write_text(f"{os.getpid()} {child.pid}")
         print(json.dumps({"event": "init", "conversation_id": "", "init": {"model": "x"}}), flush=True)
         if scenario == "hang_ignore_term":
@@ -77,7 +103,8 @@ class Case:
     """一轮桥运行的临时现场。"""
 
     def __init__(self, root: pathlib.Path, scenario: str, *, conversation: str | None = None, consent: bool = True,
-                 pattern: str = NO_MATCH, grace: str = "5", marker: str = ""):
+                 pattern: str = NO_MATCH, grace: str = "5", marker: str = "", locks: pathlib.Path | None = None,
+                 concurrency: int = 1, waits: str = "0.3,0.3", extra_env: dict | None = None):
         self.root = root
         self.work = root / "wt"
         self.work.mkdir()
@@ -85,19 +112,22 @@ class Case:
         (root / "dev.md").write_text("# 角色契约\n")
         (root / "meta.json").write_text("{}")
         self.stem = root / "run-1"
-        self.lock = root / "antigravity.lock"
+        self.locks = locks or root  # 槽位和启动锁所在目录；多个桥共用同一个目录就是同一台机器
+        self.slot_prefix = self.locks / "antigravity.slot"
         self.argv_file = root / "agy.argv"
         self.pids_file = root / "agy.pids"
         req = {"thread": "implement", "role": "implement", "model": "gemini-4-neon-high", "prompt_path": str(root / "brief.md"),
                "dev_instructions_path": str(root / "dev.md"), "cwd": str(root), "work_dir": str(self.work),
                "conversation_id": conversation, "report_marker": marker, "user_explicitly_approved_full_access": consent,
-               "full_access_reason": "测试用同意原话" if consent else "", "lock_path": str(self.lock),
+               "full_access_reason": "测试用同意原话" if consent else "", "slot_prefix": str(self.slot_prefix),
+               "launch_lock_path": str(self.locks / "antigravity.launch.lock"), "concurrency": concurrency,
                "jsonl_path": str(root / "run-1.jsonl"), "stderr_path": str(root / "run-1.stderr"),
                "last_path": str(root / "run-1.last.md"), "meta_path": str(root / "meta.json")}
         (root / "run-1.request.json").write_text(json.dumps(req))
         self.env = dict(os.environ, FOREMAN_SELFTEST="1", FOREMAN_AGY_BIN=str(HERE), AGY_REPLAY_SCENARIO=scenario,
                         AGY_REPLAY_ARGV=str(self.argv_file), AGY_REPLAY_PIDS=str(self.pids_file),
-                        FOREMAN_AGY_PROCESS_PATTERN=pattern, FOREMAN_AGY_INTERRUPT_GRACE=grace)
+                        FOREMAN_AGY_PROCESS_PATTERN=pattern, FOREMAN_AGY_INTERRUPT_GRACE=grace, FOREMAN_AGY_RETRY_WAITS=waits,
+                        AGY_REPLAY_COUNT=str(root / "agy.count"), AGY_REPLAY_STARTS=str(root / "agy.starts"), **(extra_env or {}))
 
     def start(self) -> subprocess.Popen:
         return subprocess.Popen([sys.executable, str(BRIDGE), "run", str(self.root / "run-1.request.json")], env=self.env,
@@ -115,6 +145,18 @@ class Case:
     @property
     def summary(self) -> dict:
         return self.events[-1]["_foreman"]
+
+    @property
+    def calls(self) -> int:
+        return int((self.root / "agy.count").read_text()) if (self.root / "agy.count").exists() else 0
+
+    def wait_pids(self) -> tuple[int, int]:
+        for _ in range(100):
+            if self.pids_file.exists() and self.pids_file.read_text().count(" "):
+                break
+            time.sleep(0.1)
+        a, b = (int(x) for x in self.pids_file.read_text().split())
+        return a, b
 
     @property
     def last(self) -> str:
@@ -144,6 +186,13 @@ def selftest() -> int:
             return fn
         return deco
 
+    def marker_sleep(root: pathlib.Path) -> tuple[str, str]:
+        """独特路径名的 sleep（符号链接）：(进程模式, 可执行路径)。进程模式只会匹配本用例起的进程。"""
+        token = f"AGYMARK{os.getpid()}x{abs(hash(str(root))) % 10**8}"
+        path = root / f"{token}-sleep"
+        path.symlink_to("/bin/sleep")
+        return token, str(path)
+
     def fixture_conv(name: str) -> str:
         for event in read_events(FIXTURES / f"{name}.out"):
             if event.get("conversation_id"):
@@ -165,8 +214,9 @@ def selftest() -> int:
         assert marker["engine"] == "antigravity" and marker["full_access_reason"] == "测试用同意原话"
         # stdout 原样落盘：fixture 的每一行都在 jsonl 里
         assert (FIXTURES / "success.out").read_text() in (root / "run-1.jsonl").read_text()
-        fd = os.open(c.lock, os.O_RDWR)
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)  # 轮次结束后锁已释放
+        fd = os.open(f"{c.slot_prefix}.0", os.O_RDWR)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)  # 轮次结束后槽位已释放，登记已清空
+        assert os.read(fd, 100) == b""
         os.close(fd)
 
     @case("soft_denied")
@@ -213,26 +263,148 @@ def selftest() -> int:
         c = Case(root, "success", consent=False)
         assert c.run() == 3 and not c.argv_file.exists() and "同意原话" in c.last
 
-    @case("machine_lock_busy")
+    @case("slots_n1_second_bridge_refused")
     def _(root):
-        c = Case(root, "success")
-        fd = os.open(c.lock, os.O_RDWR | os.O_CREAT)
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        (root / "a").mkdir()
+        a = Case(root / "a", "hang_ignore_term", grace="1", locks=root)
+        proc = a.start()
         try:
-            assert c.run() == 3 and not c.argv_file.exists() and "全机锁" in c.last
+            a.wait_pids()
+            (root / "b").mkdir()
+            b = Case(root / "b", "success", locks=root, concurrency=1)
+            assert b.run() == 3 and not b.argv_file.exists() and "并发已满" in b.last, b.last
+            assert b.summary["subtype"] == "launch_error"
         finally:
-            os.close(fd)
+            proc.send_signal(signal.SIGTERM)
+            proc.wait(timeout=30)
+
+    @case("slots_n3_three_run_fourth_refused_and_slot_reused")
+    def _(root):
+        bridges = []
+        try:
+            for name in "abc":
+                (root / name).mkdir()
+                c = Case(root / name, "hang", locks=root, concurrency=3)
+                bridges.append((c, c.start()))
+                c.wait_pids()
+            (root / "d").mkdir()
+            d = Case(root / "d", "success", locks=root, concurrency=3)
+            assert d.run() == 3 and "并发已满" in d.last and not d.argv_file.exists()
+            c0, p0 = bridges[0]
+            p0.send_signal(signal.SIGTERM)
+            p0.wait(timeout=30)
+            (root / "e").mkdir()
+            assert Case(root / "e", "success", locks=root, concurrency=3).run() == 0  # 腾出的槽位可复用
+        finally:
+            for _, proc in bridges:
+                if proc.poll() is None:
+                    proc.send_signal(signal.SIGTERM)
+                    proc.wait(timeout=30)
+
+    @case("concurrency_above_3_rejected")
+    def _(root):
+        c = Case(root, "success", concurrency=4)
+        assert c.run() == 3 and not c.argv_file.exists() and "1-3" in c.last
+
+    @case("registered_agy_is_not_foreign")
+    def _(root):
+        # A 的 agy 进程本身（exec 成独特名字的 sleep）匹配进程模式，但已登记在槽位里：B 不能把它当外来进程
+        token, sleeper = marker_sleep(root)
+        env = {"AGY_REPLAY_SLEEP_BIN": sleeper}
+        (root / "a").mkdir()
+        a = Case(root / "a", "hang_exec_sleep", locks=root, concurrency=3, pattern=token, extra_env=env)
+        proc = a.start()
+        foreign = None
+        try:
+            a.wait_pids()
+            time.sleep(0.3)
+            (root / "b").mkdir()
+            assert Case(root / "b", "success", locks=root, concurrency=3, pattern=token).run() == 0
+            foreign = subprocess.Popen([sleeper, "60"])  # 没登记的才是外来的
+            (root / "c").mkdir()
+            c = Case(root / "c", "success", locks=root, concurrency=3, pattern=token)
+            assert c.run() == 3 and "1884" in c.last and not c.argv_file.exists()
+        finally:
+            if foreign:
+                foreign.kill()
+                foreign.wait()
+            proc.send_signal(signal.SIGTERM)
+            proc.wait(timeout=30)
+
+    @case("registered_agy_children_are_not_foreign")
+    def _(root):
+        # hang 场景的 agy 起了一个 sleep 子进程：子孙进程跟着登记的 agy 走，不算外来
+        token, sleeper = marker_sleep(root)
+        (root / "a").mkdir()
+        a = Case(root / "a", "hang", locks=root, concurrency=3, pattern=token, extra_env={"AGY_REPLAY_SLEEP_BIN": sleeper})
+        proc = a.start()
+        try:
+            a.wait_pids()
+            (root / "b").mkdir()
+            assert Case(root / "b", "success", locks=root, concurrency=3, pattern=token).run() == 0
+        finally:
+            proc.send_signal(signal.SIGTERM)
+            proc.wait(timeout=30)
+
+    @case("stale_slot_is_reusable_and_its_registration_ignored")
+    def _(root):
+        token, sleeper = marker_sleep(root)
+        dead = subprocess.Popen(["true"])
+        dead.wait()
+        foreign = subprocess.Popen([sleeper, "60"])
+        try:
+            (root / "antigravity.slot.0").write_text(json.dumps({"bridge_pid": dead.pid, "agy_pid": foreign.pid}))
+            c = Case(root, "success", locks=root, concurrency=1, pattern=token)
+            # 持有者已死：槽位 0 能取到；它登记的 agy pid 不算数，所以这个存活的进程仍是外来进程
+            assert c.run() == 3 and "1884" in c.last, c.last
+        finally:
+            foreign.kill()
+            foreign.wait()
+        root2 = root / "again"
+        root2.mkdir()
+        assert Case(root2, "success", locks=root, concurrency=1, pattern=token).run() == 0
+
+    @case("launch_lock_serializes_agy_starts")
+    def _(root):
+        procs, cases = [], []
+        for name in "ab":
+            (root / name).mkdir()
+            cases.append(Case(root / name, "slow_init", locks=root, concurrency=3, extra_env={"AGY_REPLAY_DELAY": "1"}))
+        for c in cases:
+            procs.append(c.start())
+        for proc in procs:
+            proc.communicate(timeout=60)
+        assert [p.returncode for p in procs] == [0, 0]
+        starts = sorted(float((c.root / "agy.starts").read_text().split()[0]) for c in cases)
+        assert starts[1] - starts[0] >= 0.9, starts  # 第二个 agy 要等第一个出 init（约 1 秒）才起
+
+    @case("launch_lock_released_at_init_not_at_exit")
+    def _(root):
+        (root / "a").mkdir()
+        a = Case(root / "a", "hang", locks=root, concurrency=3)  # 打出 init 后一直跑
+        proc = a.start()
+        try:
+            a.wait_pids()
+            (root / "b").mkdir()
+            started = time.monotonic()
+            assert Case(root / "b", "success", locks=root, concurrency=3).run() == 0
+            assert time.monotonic() - started < 10  # A 还在跑，B 没被启动锁堵住
+        finally:
+            proc.send_signal(signal.SIGTERM)
+            proc.wait(timeout=30)
 
     @case("live_agy_process_refused")
     def _(root):
-        other = subprocess.Popen(["sleep", "60"])  # ps comm 是 "sleep"：用匹配 comm 的模式模拟存活 agy
+        token, sleeper = marker_sleep(root)
+        other = subprocess.Popen([sleeper, "60"])  # ps comm 是这个独特路径：用匹配 comm 的模式模拟存活 agy
         try:
-            c = Case(root, "success", pattern=r"(^|/)sleep$")
+            c = Case(root, "success", pattern=token)
             assert c.run() == 3 and not c.argv_file.exists()
             assert "1884" in c.last
-            fd = os.open(c.lock, os.O_RDWR)
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)  # 拒绝后锁也已释放
-            os.close(fd)
+            for path in (f"{c.slot_prefix}.0", str(c.locks / "antigravity.launch.lock")):
+                fd = os.open(path, os.O_RDWR)
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)  # 拒绝后槽位和启动锁也已释放
+                os.close(fd)
         finally:
             other.kill()
             other.wait()
@@ -242,11 +414,12 @@ def selftest() -> int:
         sys.path.insert(0, str(BRIDGE.parent))
         import antigravity
         real = antigravity.subprocess.run
-        ps = "11 /opt/homebrew/Caskroom/antigravity-cli/1.5.20,1/antigravity\n22 /Applications/Antigravity.app/Contents/MacOS/Electron\n33 sleep\n"
+        ps = "11 1 /opt/homebrew/Caskroom/antigravity-cli/1.5.20,1/antigravity\n22 1 /Applications/Antigravity.app/Contents/MacOS/Electron\n33 1 sleep\n"
         antigravity.subprocess.run = lambda *a, **k: subprocess.CompletedProcess(a, 0, ps, "")
         try:
             os.environ.pop("FOREMAN_AGY_PROCESS_PATTERN", None)
             assert [x.split()[0] for x in antigravity.live_agy_processes()] == ["11"]
+            assert antigravity.live_agy_processes({11}) == []  # 已登记的不算外来
         finally:
             antigravity.subprocess.run = real
 
@@ -267,6 +440,156 @@ def selftest() -> int:
         root2 = root / "ok"
         root2.mkdir()
         assert Case(root2, "success", marker="PROBE-MARK").run() == 0  # 有一行恰好等于标记
+
+    def summarize(c: Case, *extra: str) -> str:
+        r = subprocess.run([sys.executable, "-B", str(BRIDGE.parent / "summarize.py"), *extra, str(root_jsonl(c)),
+                            str(c.root / "run-1.stderr"), str(c.root / "run-1.last.md")], capture_output=True, text=True)
+        assert r.returncode == 0, r.stderr
+        return r.stdout
+
+    def root_jsonl(c: Case) -> pathlib.Path:
+        return c.root / "run-1.jsonl"
+
+    def wait_retry(root: pathlib.Path) -> None:
+        for _ in range(100):
+            if (root / "run-1.jsonl").exists() and '"retry"' in (root / "run-1.jsonl").read_text():
+                return
+            time.sleep(0.1)
+        raise AssertionError("没等到 retry 事件")
+
+    @case("retry_eligibility_500_then_success")
+    def _(root):
+        c = Case(root, "seq:eligibility-500,success")  # 第 1 次照 smoke/B：eligibility 500，没有 init
+        assert c.run() == 0 and c.calls == 2 and c.summary["rc"] == 0
+        assert c.summary["attempts"] == 2 and len(c.summary["retries"]) == 1 and "500" in c.summary["retries"][0]
+        types = [e["_foreman"].get("type") for e in c.events if "_foreman" in e]
+        assert types.count("attempt") == 2 and types.count("retry") == 1, types
+        assert "OK" in c.last and c.thread_ref == fixture_conv("success")
+        out = summarize(c)  # 报告不因为被重试掉的第一次失败标阻塞
+        assert "需要人工" not in out and "模型侧 / 协议错误" not in out and "已自动重试 1 次" in out, out
+        assert "[retry] attempt=1" in subprocess.run([sys.executable, "-B", str(BRIDGE.parent / "summarize.py"), "--tail", str(root_jsonl(c)), "20"],
+                                                     capture_output=True, text=True).stdout
+        assert "--- attempt 2 ---" in (root / "run-1.stderr").read_text()
+
+    @case("retry_resume_uses_same_conversation")
+    def _(root):
+        conv = fixture_conv("resume")
+        c = Case(root, "seq:eligibility-500,resume", conversation=conv)
+        assert c.run() == 0 and c.calls == 2
+        calls = [json.loads(x) for x in (root / "agy.argv.log").read_text().splitlines()]
+        assert len(calls) == 2 and all(x[-2:] == ["--conversation", conv] for x in calls), calls
+
+    @case("retry_exhausted_is_rc4")
+    def _(root):
+        c = Case(root, "seq:eligibility-500")
+        assert c.run() == 4 and c.calls == 3  # 1 次 + 重试 2 次
+        assert c.summary["subtype"] == "engine_down" and c.summary["engine_down_kind"] == "transient"
+        assert "已自动重试 2 次" in c.last and "Eligibility check failed" in c.last
+        out = summarize(c)
+        assert "ENGINE_DOWN" in out and "执行器不可用" in out, out
+
+    @case("auth_required_not_retried_rc4")
+    def _(root):
+        c = Case(root, "auth-required")  # Q1c 夹具：agy 自己跑完，result.error 是 authentication failed or timed out
+        assert c.run() == 4 and c.calls == 1
+        assert c.summary["engine_down_kind"] == "auth" and "认证失败" in c.last
+        assert "oauth.example.invalid" not in c.last  # 原因只取命中的那一行，不带 OAuth 链接
+
+    @case("auth_required_fails_fast")
+    def _(root):
+        c = Case(root, "auth_hang")  # 真 agy 此时会干等 60 秒；桥见到 Authentication required 就整组结束
+        started = time.monotonic()
+        assert c.run() == 4
+        assert time.monotonic() - started < 10 and c.calls == 1
+        assert c.summary["engine_down_kind"] == "auth" and "Authentication required" in c.last
+
+    @case("quota_exhausted_rc4_not_retried")
+    def _(root):
+        out = {"event": "result", "result": {"conversation_id": "", "status": "ERROR", "response": "", "finished_reason": "error", "num_turns": 0,
+               "error": "API error (attempt 3): RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 2h39m52s."}}
+        fx = FIXTURES / "quota-tmp"
+        c = Case(root, "quota-tmp")
+        try:
+            fx.with_suffix(".out").write_text(json.dumps(out) + "\n")
+            fx.with_suffix(".err").write_text("")
+            fx.with_suffix(".exit").write_text("3")
+            assert c.run() == 4 and c.calls == 1 and c.summary["engine_down_kind"] == "quota"
+        finally:
+            for ext in (".out", ".err", ".exit"):
+                fx.with_suffix(ext).unlink(missing_ok=True)
+
+    @case("failure_after_init_not_retried")
+    def _(root):
+        c = Case(root, "seq:late-error,success")  # init 之后才 500：不重试
+        assert c.run() == 1 and c.calls == 1 and c.summary["attempts"] == 1 and c.summary["retries"] == []
+        assert c.summary["subtype"] == "error"
+
+    @case("soft_denied_and_invalid_model_not_retried")
+    def _(root):
+        c = Case(root, "seq:soft-denied,success")
+        assert c.run() == 1 and c.calls == 1
+        (root / "m").mkdir()
+        m = Case(root / "m", "seq:error-exit1,success")  # invalid model selection
+        assert m.run() == 1 and m.calls == 1
+
+    @case("sigterm_during_retry_wait_is_143_no_more_attempts")
+    def _(root):
+        c = Case(root, "seq:eligibility-500", waits="20,20")
+        proc = c.start()
+        wait_retry(root)
+        started = time.monotonic()
+        proc.send_signal(signal.SIGTERM)  # 只发给本用例自己起的桥
+        proc.wait(timeout=30)
+        assert time.monotonic() - started < 3 and proc.returncode == 143, proc.returncode
+        assert c.calls == 1 and c.summary["subtype"] == "interrupted"
+        # 等待期间只占槽位、不占启动锁：别的桥此时能起跑
+        # （桥已退出，这里只核对它没留下残余锁）
+        fd = os.open(str(c.locks / "antigravity.launch.lock"), os.O_RDWR)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        os.close(fd)
+
+    @case("retry_wait_holds_slot_not_launch_lock")
+    def _(root):
+        (root / "a").mkdir()
+        a = Case(root / "a", "seq:eligibility-500", locks=root, concurrency=3, waits="20,20")
+        proc = a.start()
+        try:
+            wait_retry(root / "a")
+            fd = os.open(str(root / "antigravity.launch.lock"), os.O_RDWR)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)  # 启动锁此刻是空的
+            os.close(fd)
+            fd = os.open(f"{root}/antigravity.slot.0", os.O_RDWR)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                raise AssertionError("重试等待期间槽位应仍被占用")
+            except BlockingIOError:
+                pass
+            finally:
+                os.close(fd)
+        finally:
+            proc.send_signal(signal.SIGTERM)
+            proc.wait(timeout=30)
+
+    @case("verify_identifies_bridge_before_term")
+    def _(root):
+        c = Case(root, "hang", grace="5")
+        proc = c.start()
+        try:
+            agy_pid, child_pid = c.wait_pids()
+            req = str(root / "run-1.request.json")
+            def verify(pid, *extra):
+                return subprocess.run([sys.executable, str(BRIDGE), "verify", req, str(pid), *extra], capture_output=True).returncode
+            assert verify(proc.pid) == 0  # 只核实不发信号
+            assert verify(agy_pid) == 1 and verify(os.getpid()) == 1  # 别的进程（包括 agy 自己）不算
+            assert proc.poll() is None
+            assert verify(proc.pid, "TERM") == 0
+            proc.wait(timeout=30)
+            assert proc.returncode == 143 and not alive(agy_pid) and not alive(child_pid)
+            assert verify(proc.pid) == 1  # 已退出
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
 
     def term_case(scenario: str, grace: str):
         def body(root):
@@ -296,15 +619,6 @@ def selftest() -> int:
                     if alive(pid):
                         os.kill(pid, signal.SIGKILL)
         return body
-
-    def summarize(c: Case, *extra: str) -> str:
-        r = subprocess.run([sys.executable, "-B", str(BRIDGE.parent / "summarize.py"), *extra, str(root_jsonl(c)),
-                            str(c.root / "run-1.stderr"), str(c.root / "run-1.last.md")], capture_output=True, text=True)
-        assert r.returncode == 0, r.stderr
-        return r.stdout
-
-    def root_jsonl(c: Case) -> pathlib.Path:
-        return c.root / "run-1.jsonl"
 
     @case("summarize_success")
     def _(root):

@@ -4,8 +4,9 @@
 每轮一个 ``agy -p`` 进程；stdout 的 NDJSON 原样写入 jsonl，首尾补 foreman 账本事件。
 agy 的退出码不透传：成功只看 result 事件，再按 claude 桥的 rc 语义映射
 （0 成功 / 1 agy 跑了但失败 / 3 未开跑 / 143 被 foreman 终止）。
-整机同一时间只允许一个 agy（#1884：并发启动会接管别的进程正在跑的会话）：
-起跑前拿全机 flock，再查本机有没有别的 agy CLI 进程。
+并发：全机最多 N 个槽位（flock，N 由 request.concurrency 给，1-3）；启动串行（启动锁，持有到 init 事件或最多 15 秒）、运行并发。
+#1884：并发启动会接管别的进程正在跑的会话，所以启动锁内先查有没有外来 agy（不在任何槽位登记里的存活 agy CLI 进程）。
+失败：只在本次尝试没出现 init 事件时、只对瞬时原因重试（最多 2 次，间隔 30 / 60 秒）；认证失败、额度用尽、重试用尽判 rc 4。
 """
 from __future__ import annotations
 
@@ -27,6 +28,16 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from antigravity_events import denied_summary  # noqa: E402
 
 INTERRUPT_GRACE = 20
+SLOT_MAX = 3  # 实测只覆盖到 3 个并发 agy -p
+LAUNCH_WAIT = 15  # 启动锁持有上限：等 init 事件的最长时间
+LAUNCH_LOCK_CAP = 120  # 排队等启动锁的上限
+RETRY_WAITS = (30, 60)
+AUTH_FAST_RX = re.compile(r"Authentication required")  # 无终端时 agy 打出它后会干等 60 秒才报超时
+AUTH_RX = re.compile(r"Authentication required|authentication (?:timed out|failed)|Please sign in|UNAUTHENTICATED", re.I)
+# 额度用尽：只按文档 / issue 文本判，未实测（1.5.20）。不看 AGY_ERROR 的 retryable：额度用尽时它也是 true（#1018）
+QUOTA_RX = re.compile(r"RESOURCE_EXHAUSTED|Individual quota reached|credits balance is too low", re.I)
+TRANSIENT_RX = re.compile(r"Eligibility check failed|initialized by another opener|empty conversation id|unexpected EOF|\bEOF\b"
+                          r"|\b5\d\d (?:Internal Server Error|Bad Gateway|Service Unavailable|Gateway Timeout)|code 5\d\d", re.I)
 # Homebrew cask 的 agy 进程命令行含 /antigravity-cli/ 路径段；桌面版是 /Applications/Antigravity.app，不含。
 PROCESS_PATTERN = "/antigravity-cli/"
 SELFTEST = os.environ.get("FOREMAN_SELFTEST") == "1"
@@ -72,29 +83,145 @@ def update_thread_ref(meta_path: pathlib.Path, thread: str, conversation_id: str
     write_json(meta_path, meta)
 
 
-def take_machine_lock(path: str) -> int | None:
-    """整机 agy 锁；持有到 fd 关闭（桌面进程退出也会释放）。拿不到返回 None，不排队。"""
-    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+def pid_alive(pid: object) -> bool:
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        os.close(fd)
-        return None
-    return fd
+        os.kill(int(pid), 0)
+        return True
+    except (ProcessLookupError, ValueError, TypeError):
+        return False
+    except PermissionError:
+        return True
 
 
-def live_agy_processes() -> list[str]:
-    """本机存活的 agy CLI 进程（含用户自己开的）。查不出来就抛异常，由调用方按未开跑处理。"""
+def take_slot(prefix: str, limit: int) -> int | None:
+    """逐个尝试 <prefix>.<i> 的 flock(LOCK_NB)；持有到 fd 关闭（进程退出也会释放）。都占满返回 None，不排队。"""
+    for i in range(limit):
+        fd = os.open(f"{prefix}.{i}", os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            os.close(fd)
+            continue
+        return fd
+    return None
+
+
+def write_slot(fd: int, **info: object) -> None:
+    os.ftruncate(fd, 0)
+    os.pwrite(fd, json.dumps(info).encode(), 0)
+
+
+def registered_agy_pids(prefix: str) -> set[int]:
+    """槽位文件里登记的 agy pid；登记它的桥已死的槽位（flock 已随进程释放）内容按过期处理。"""
+    pids: set[int] = set()
+    for i in range(SLOT_MAX):
+        try:
+            info = json.loads(pathlib.Path(f"{prefix}.{i}").read_text())
+            if pid_alive(info["bridge_pid"]) and isinstance(info.get("agy_pid"), int):
+                pids.add(info["agy_pid"])
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+    return pids
+
+
+def take_launch_lock(path: str, stop: threading.Event) -> int | None:
+    """启动锁（阻塞式 flock，带上限）：用轮询实现，SIGTERM 能打断。超时或被打断返回 None。"""
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    end = time.monotonic() + LAUNCH_LOCK_CAP
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fd
+        except OSError:
+            if stop.is_set() or time.monotonic() > end:
+                os.close(fd)
+                return None
+            time.sleep(0.1)
+
+
+def live_agy_processes(registered: set[int] | frozenset = frozenset()) -> list[str]:
+    """本机存活的外来 agy CLI 进程（含用户自己开的）：pid 不在槽位登记里、祖先也不在登记里。查不出来就抛异常，由调用方按未开跑处理。"""
     pattern = os.environ.get("FOREMAN_AGY_PROCESS_PATTERN") if SELFTEST else None
     rx = re.compile(pattern or PROCESS_PATTERN)
     # 只认可执行文件路径（comm），不认整条命令行：别的进程只是在参数里提到这个路径不算 agy
-    out = subprocess.run(["ps", "-axo", "pid=,comm="], capture_output=True, text=True, timeout=10, check=True).stdout
-    found = []
+    out = subprocess.run(["ps", "-axo", "pid=,ppid=,comm="], capture_output=True, text=True, timeout=10, check=True).stdout
+    parent, found = {}, []
     for line in out.splitlines():
-        pid, _, command = line.strip().partition(" ")
-        if pid.isdigit() and int(pid) != os.getpid() and rx.search(command):
-            found.append(f"{pid} {command[:120]}")
-    return found
+        fields = line.split(None, 2)
+        if len(fields) == 3 and fields[0].isdigit() and fields[1].isdigit():
+            parent[int(fields[0])] = int(fields[1])
+            if int(fields[0]) != os.getpid() and rx.search(fields[2]):
+                found.append((int(fields[0]), fields[2]))
+
+    def registered_lineage(pid: int) -> bool:
+        for _ in range(64):
+            if pid in registered:
+                return True
+            pid = parent.get(pid, 0)
+            if pid <= 1:
+                return False
+        return False
+
+    return [f"{pid} {comm[:120]}" for pid, comm in found if not registered_lineage(pid)]
+
+
+def first_line(text: str, rx: re.Pattern) -> str:
+    match = rx.search(text)
+    if not match:
+        return ""
+    start = text.rfind("\n", 0, match.start()) + 1
+    end = text.find("\n", match.end())
+    return text[start:end if end >= 0 else len(text)].strip()[:300]
+
+
+def engine_failure(res: dict | None, stderr: str, init_seen: bool, auth_killed: bool) -> tuple[str, str]:
+    """(kind, 原文一行)。kind: auth / quota / transient / ""。transient 只在本次尝试还没出现 init 事件时成立。"""
+    if auth_killed:
+        return "auth", first_line(stderr, AUTH_FAST_RX)
+    if res is not None and res.get("status") == "SUCCESS":
+        if not init_seen and not res.get("conversation_id") and not res.get("denied_actions"):
+            return "transient", "空 conversation id"
+        return "", ""
+    text = f"{(res or {}).get('error') or ''}\n{stderr}"
+    for kind, rx in (("auth", AUTH_RX), ("quota", QUOTA_RX)):
+        if rx.search(text):
+            return kind, first_line(text, rx)
+    if not init_seen and TRANSIENT_RX.search(text):
+        return "transient", first_line(text, TRANSIENT_RX)
+    return "", ""
+
+
+def bridge_matches(request_path: str, pid: int) -> bool:
+    """pid 是不是在跑这份 request 的桥。False = 进程不在或不是；查询本身失败抛异常，由调用者保留账本。"""
+    from codex_appserver import process_argv, process_uid
+    try:
+        args = process_argv(pid)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        os.getpgid(pid)  # 进程不在就抛 ProcessLookupError → 下面按不匹配处理
+        uid = process_uid(pid)
+        if uid is not None and uid != os.getuid():
+            return False
+        raise
+    return (len(args) == 4 and bool(re.fullmatch(r"python(?:\d+(?:\.\d+)*)?", pathlib.Path(args[0]).name, re.I))
+            and pathlib.Path(args[1]).name == "antigravity.py" and args[2] == "run"
+            and os.path.realpath(args[3]) == os.path.realpath(request_path))
+
+
+def verify_and_term(request_path: str, pid: int, send: bool) -> int:
+    """0 = 匹配（send 时已发 SIGTERM）；1 = 不匹配或已退出；2 = 无法核实。供 foreman release 用。"""
+    try:
+        if not bridge_matches(request_path, pid):
+            return 1
+        if send:
+            os.kill(pid, signal.SIGTERM)
+        return 0
+    except ProcessLookupError:
+        return 1
+    except (OSError, ValueError) as exc:
+        print(f"foreman: 无法核实 antigravity 桥身份（pid {pid}）：{exc}", file=sys.stderr)
+        return 2
 
 
 def classify(res: dict | None, expected: str | None, marker: str = "") -> tuple[int, str, str]:
@@ -128,11 +255,16 @@ def run_bridge(request_path: pathlib.Path) -> int:
     raw_rc, interrupted = None, False
     proc: subprocess.Popen | None = None
     proc_lock, finished, hard_stop = threading.Lock(), threading.Event(), []
-    lock_fd = stderr_fh = None
+    launch_guard, term_event, auth_killed = threading.Lock(), threading.Event(), threading.Event()
+    slot_fd = launch_fd = stderr_fh = None
     result_event = None
     init_conv = ""
+    attempts, retries, down_kind = 0, [], ""
     grace = float(os.environ.get("FOREMAN_AGY_INTERRUPT_GRACE", INTERRUPT_GRACE)) if SELFTEST else INTERRUPT_GRACE
+    launch_wait = float(os.environ.get("FOREMAN_AGY_LAUNCH_WAIT", LAUNCH_WAIT)) if SELFTEST else LAUNCH_WAIT
+    waits = [float(x) for x in os.environ["FOREMAN_AGY_RETRY_WAITS"].split(",")] if SELFTEST and os.environ.get("FOREMAN_AGY_RETRY_WAITS") else list(RETRY_WAITS)
     expected = req.get("conversation_id") or None
+    slot_prefix = str(req.get("slot_prefix") or "")
 
     def kill_group(sig: int) -> None:
         with proc_lock:
@@ -155,11 +287,104 @@ def run_bridge(request_path: pathlib.Path) -> int:
     def on_term(_sig, _frame):
         nonlocal interrupted
         interrupted = True
+        term_event.set()
         if proc_lock.acquire(blocking=False):  # Popen 原子段持锁时只留标记，出锁后由主线程补发
             try:
                 term_group()
             finally:
                 proc_lock.release()
+
+    def release_launch() -> None:  # 幂等；init 事件、15 秒定时器、进程退出、异常收尾都会调
+        nonlocal launch_fd
+        with launch_guard:
+            if launch_fd is not None:
+                os.close(launch_fd)
+                launch_fd = None
+
+    def stderr_since(offset: int) -> str:
+        with stderr_path.open("rb") as fh:
+            fh.seek(offset)
+            return fh.read().decode("utf-8", errors="replace")
+
+    def watch_auth(p: subprocess.Popen, offset: int) -> None:
+        while p.poll() is None:
+            if AUTH_FAST_RX.search(stderr_since(offset)):
+                auth_killed.set()
+                with proc_lock:
+                    term_group()
+                return
+            time.sleep(0.2)
+
+    def attempt_once(n: int, argv: list[str]) -> tuple[bool, str]:
+        """起一次 agy 并读到它退出。返回 (出现过 init 事件, 本次尝试的 stderr)。拒绝起跑抛 RuntimeError。"""
+        nonlocal proc, raw_rc, result_event, launch_fd, init_conv
+        result_event, init_seen = None, False
+        auth_killed.clear()
+        if n > 1:
+            stderr_fh.write(f"\n--- attempt {n} ---\n".encode())
+            stderr_fh.flush()
+        offset = stderr_path.stat().st_size
+        launch_fd = take_launch_lock(req["launch_lock_path"], term_event)
+        if launch_fd is None:
+            if interrupted:
+                raise InterruptedError
+            raise RuntimeError(f"等启动锁超过 {LAUNCH_LOCK_CAP} 秒（别的轮次启动卡住了？）")
+        try:
+            if interrupted:
+                raise InterruptedError
+            try:
+                others = live_agy_processes(registered_agy_pids(slot_prefix))
+            except Exception as exc:
+                raise RuntimeError(f"无法检查本机 agy 进程（{exc}），按未开跑处理")
+            if others:
+                raise RuntimeError("本机有外来 agy CLI 进程（可能是你自己开的交互式 agy）：请先关掉再派。原因：agy 已知 bug #1884，"
+                                   "并发启动 `agy -p` 会接管别的进程正在跑的会话、失控扣额度。进程：" + "; ".join(others[:3]))
+            try:
+                with proc_lock:
+                    if interrupted:
+                        raise InterruptedError
+                    proc = subprocess.Popen(argv, cwd=req["work_dir"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                            stderr=stderr_fh, start_new_session=True, bufsize=0)
+            except OSError as exc:
+                raise RuntimeError(f"agy 启动失败: {exc}")
+            write_slot(slot_fd, bridge_pid=os.getpid(), agy_pid=proc.pid)  # 立刻登记，别的桥的外来检查才认得它
+            timer = threading.Timer(launch_wait, release_launch)
+            timer.daemon = True
+            timer.start()
+            threading.Thread(target=watch_auth, args=(proc, offset), daemon=True).start()
+            if interrupted:
+                with proc_lock:
+                    term_group()
+            assert proc.stdout
+            for raw in iter(proc.stdout.readline, b""):
+                with jsonl.open("ab") as fh:
+                    fh.write(raw)
+                try:
+                    event = json.loads(raw)
+                except (json.JSONDecodeError, UnicodeDecodeError):
+                    continue
+                if not isinstance(event, dict):
+                    continue
+                if event.get("event") == "init":
+                    init_seen = True
+                    release_launch()
+                    if event.get("conversation_id") and not init_conv:
+                        init_conv = event["conversation_id"]
+                        if (not expected or init_conv == expected) and req.get("meta_path"):
+                            update_thread_ref(pathlib.Path(req["meta_path"]), str(req["thread"]), init_conv)
+                elif event.get("event") == "step_update":
+                    init_seen = True
+                elif event.get("event") == "result":
+                    result_event = event
+            try:
+                raw_rc = proc.wait(timeout=grace + 2 if hard_stop else 5)
+            except subprocess.TimeoutExpired:
+                kill_group(signal.SIGKILL)
+                raw_rc = proc.wait()
+            timer.cancel()
+        finally:
+            release_launch()
+        return init_seen, stderr_since(offset)
 
     old_term = signal.signal(signal.SIGTERM, on_term)  # 在创建任何轮次文件前安装
     old_hup = signal.signal(signal.SIGHUP, on_term)  # 终端 / 会话挂断同样按终止处理
@@ -182,19 +407,15 @@ def run_bridge(request_path: pathlib.Path) -> int:
         if not req.get("work_dir"):
             reason = "antigravity 必须在 PR 工作树里跑（本轮没有工作目录）"
             raise RuntimeError(reason)
-        lock_fd = take_machine_lock(req["lock_path"])
-        if lock_fd is None:
-            reason = "整机已有一个 antigravity 轮次在跑（全机锁被占用，不排队）；等它结束再派"
+        limit = int(req.get("concurrency") or 1)
+        if not 1 <= limit <= SLOT_MAX:
+            reason = f"antigravity 并发上限只能是 1-{SLOT_MAX}（收到 {limit}；实测只覆盖到 {SLOT_MAX}）"
             raise RuntimeError(reason)
-        try:
-            others = live_agy_processes()
-        except Exception as exc:
-            reason = f"无法检查本机 agy 进程（{exc}），按未开跑处理"
+        slot_fd = take_slot(slot_prefix, limit)
+        if slot_fd is None:
+            reason = f"antigravity 并发已满（{limit} 个槽位都被占用，不排队）；等别的轮次结束再派"
             raise RuntimeError(reason)
-        if others:
-            reason = ("本机有存活的 agy CLI 进程（可能是你自己开的交互式 agy）：请先关掉再派。原因：agy 已知 bug #1884，"
-                      "并发启动 `agy -p` 会接管别的进程正在跑的会话、失控扣额度。进程：" + "; ".join(others[:3]))
-            raise RuntimeError(reason)
+        write_slot(slot_fd, bridge_pid=os.getpid(), agy_pid=None)
         if interrupted:
             raise InterruptedError
 
@@ -207,47 +428,38 @@ def run_bridge(request_path: pathlib.Path) -> int:
         argv = [agy, "-p", prompt, "--output-format", "stream-json", "--model", str(req["model"])]
         if expected:
             argv += ["--conversation", expected]
-        stderr_fh = stderr_path.open("wb")
-        try:
-            with proc_lock:
-                if interrupted:
+        stderr_fh = stderr_path.open("ab")
+        stderr_fh.truncate(0)
+        while True:
+            attempts += 1
+            foreman_event(jsonl, {"type": "attempt", "attempt": attempts, "conversation_id": expected, "started_at": now_iso()})
+            init_seen, stderr_text = attempt_once(attempts, argv)
+            res = (result_event or {}).get("result")
+            res = res if isinstance(res, dict) else None
+            kind, why = engine_failure(res, stderr_text, init_seen, auth_killed.is_set())
+            if kind == "transient" and not interrupted and len(retries) < len(waits):
+                wait_s = waits[len(retries)]
+                retries.append(why)
+                foreman_event(jsonl, {"type": "retry", "attempt": attempts, "reason": why, "raw_rc": raw_rc, "wait_s": wait_s})
+                with proc_lock:
+                    proc = None  # 上一个 agy 已退出；等待期间只占槽位，不占启动锁，SIGTERM 不再往旧进程组发
+                if term_event.wait(wait_s) or interrupted:  # 可被 SIGTERM 打断
                     raise InterruptedError
-                proc = subprocess.Popen(argv, cwd=req["work_dir"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                        stderr=stderr_fh, start_new_session=True, bufsize=0)
-        except OSError as exc:
-            reason = f"agy 启动失败: {exc}"
-            raise RuntimeError(reason)
-        if interrupted:
-            with proc_lock:
-                term_group()
-        assert proc.stdout
-        for raw in iter(proc.stdout.readline, b""):
-            with jsonl.open("ab") as fh:
-                fh.write(raw)
-            try:
-                event = json.loads(raw)
-            except (json.JSONDecodeError, UnicodeDecodeError):
                 continue
-            if not isinstance(event, dict):
-                continue
-            if event.get("event") == "init" and event.get("conversation_id") and not init_conv:
-                init_conv = event["conversation_id"]
-                if (not expected or init_conv == expected) and req.get("meta_path"):
-                    update_thread_ref(pathlib.Path(req["meta_path"]), str(req["thread"]), init_conv)
-            elif event.get("event") == "result":
-                result_event = event
-        try:
-            raw_rc = proc.wait(timeout=grace + 2 if hard_stop else 5)
-        except subprocess.TimeoutExpired:
-            kill_group(signal.SIGKILL)
-            raw_rc = proc.wait()
-        res = (result_event or {}).get("result")
-        final_rc, subtype, reason = classify(res if isinstance(res, dict) else None, expected, str(req.get("report_marker") or "").strip())
-        if final_rc == 1 and subtype == "no_result":
-            tail = stderr_path.read_text(encoding="utf-8", errors="replace").strip()[-600:]
-            reason += f"（agy 退出码 {raw_rc}；stderr 尾部：{tail or '空'}）"
+            break
+        if kind:
+            down_kind = kind
+            label = {"auth": "认证失败", "quota": "额度用尽（按文档文本判定，未实测）",
+                     "transient": f"启动期瞬时失败，已自动重试 {len(retries)} 次仍失败"}[kind]
+            final_rc, subtype, reason = 4, "engine_down", f"{label}：{why}"
+        else:
+            final_rc, subtype, reason = classify(res, expected, str(req.get("report_marker") or "").strip())
+            if final_rc == 1 and subtype == "no_result":
+                reason += f"（agy 退出码 {raw_rc}；stderr 尾部：{stderr_text.strip()[-600:] or '空'}）"
     except InterruptedError:
         pass
+    except RuntimeError as exc:  # 拒绝起跑 / 启动失败：消息本身就是原因
+        reason = reason or str(exc)
     except Exception as exc:
         reason = reason or f"antigravity 桥异常: {exc}"
     finally:
@@ -262,10 +474,12 @@ def run_bridge(request_path: pathlib.Path) -> int:
         finished.set()
         signal.signal(signal.SIGTERM, old_term)
         signal.signal(signal.SIGHUP, old_hup)
+        release_launch()
         if stderr_fh is not None:
             stderr_fh.close()
-        if lock_fd is not None:
-            os.close(lock_fd)  # agy 已退出才放锁
+        if slot_fd is not None:
+            os.ftruncate(slot_fd, 0)  # 清掉登记；agy 已退出才放槽位
+            os.close(slot_fd)
         if interrupted:
             final_rc, subtype, reason = 143, "interrupted", "收到超时或终止信号"
         res = (result_event or {}).get("result") or {}
@@ -277,14 +491,17 @@ def run_bridge(request_path: pathlib.Path) -> int:
         foreman_event(jsonl, {"type": "turn_summary", "rc": final_rc, "raw_rc": raw_rc, "subtype": subtype,
                               "terminal_reason": reason, "conversation_id": res.get("conversation_id") or None,
                               "usage": res.get("usage") or {}, "usage_basis": "session_cumulative",
-                              "num_turns": res.get("num_turns"), "ended_at": now_iso()})
+                              "num_turns": res.get("num_turns"), "attempts": attempts, "retries": retries,
+                              "engine_down_kind": down_kind or None, "ended_at": now_iso()})
         pathlib.Path(str(stem) + ".rc").write_text(str(final_rc), encoding="utf-8")
     return final_rc
 
 
 def main() -> int:
+    if len(sys.argv) in (4, 5) and sys.argv[1] == "verify" and sys.argv[2:4] and sys.argv[3].isdigit():
+        return verify_and_term(sys.argv[2], int(sys.argv[3]), send=sys.argv[4:] == ["TERM"])
     if len(sys.argv) != 3 or sys.argv[1] != "run":
-        print("用法: antigravity.py run <request.json>", file=sys.stderr)
+        print("用法: antigravity.py run <request.json> | verify <request.json> <pid> [TERM]", file=sys.stderr)
         return 2
     return run_bridge(pathlib.Path(sys.argv[2]))
 

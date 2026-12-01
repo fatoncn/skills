@@ -167,7 +167,10 @@ concurrency = 20
 concurrency = 3
 
 [engines.antigravity]
-# 反重力 agy（beta）：只接 implement 角色，必须 run --engine antigravity 显式指定；整机同一时间最多 1 个 agy（含你自己开的）。
+# 反重力 agy（beta）：只接 implement 角色，必须 run --engine antigravity 显式指定。
+# concurrency：本机同时跑的 agy 轮次数，1-3（缺省 1；实测只覆盖到 3，超过直接报错）。启动串行、运行并发。
+# 残留风险：foreman 轮次运行期间不要自己启动 agy（#1884 原帖那种形态）——foreman 只能在派发时拦住先开着的 agy，拦不住后开的。
+# concurrency = 1
 # agy 无法把写入限制在工作目录内，每轮都是完全权限：必须有用户同意原话，二选一——
 #   本次 run --full-access "<原话>"；或在这里写本机同意（用户明确同意后才写，值是原话；[roles.implement].full_access 不算数）。
 # full_access_consent = "<用户原话>"
@@ -193,8 +196,9 @@ model = "claude-sonnet-5-5"
 effort = "medium"
 
 [roles.implement.antigravity]
-# 档位写在 slug 里，没有 effort（agy 的 --model 与 --effort 冲突）
+# model 的档位后缀（-low / -medium / -high / -xhigh）是默认档；run --effort 或这里的 effort 会换掉后缀（模型名必须带后缀）
 model = "gemini-4-neon-high"
+# effort = "high"
 
 [roles.review]
 # 对抗性复审：只看 diff，挑破坏项目约定 / 仓库约定 / 最佳实践的地方，只提意见编排者拍板；foreman review 用，只读沙箱。硬规矩：复审永远开新线程，绝不沿用实现的会话
@@ -413,7 +417,12 @@ active_claude_runs() {
   printf '%s' "$(printf '%s
 ' $seen | sort -u | grep -c .)"
 }
-active_antigravity_runs() {  # 本机所有项目里仍在跑的 antigravity 轮次（整机上限固定 1）
+antigravity_concurrency_limit() {  # [engines.antigravity] concurrency：1-3，缺省 1；非法直接 die
+  local l; l="$(antigravity_cfg concurrency)"; [ -n "$l" ] || l=1
+  [[ "$l" =~ ^[1-3]$ ]] || die "[engines.antigravity] concurrency 只能是 1-3（收到 '${l}'）：实测只覆盖到 3 个并发 agy -p"
+  printf '%s' "$l"
+}
+active_antigravity_runs() {  # 本机所有项目里仍在跑的 antigravity 轮次
   local d f seen=""
   for d in "$FOREMAN_ROOT"/projects/*/issues/*/*; do
     [ -f "$d/meta.json" ] || continue
@@ -442,9 +451,9 @@ require_claude_slot() {
   fi
 }
 
-require_antigravity_slot() {  # 友好预检；真正的保证是桥里的全机锁
-  local running; running="$(active_antigravity_runs)"
-  [ "$running" -lt 1 ] || die "整机同一时间最多 1 个 antigravity 轮次：已有 $running 个在跑（所有项目合计）。先 foreman wait 等它结束（agy 已知 bug #1884：并发启动会接管别的会话）"
+require_antigravity_slot() {  # 友好预检；真正的保证是桥里的槽位锁
+  local running limit; limit="$(antigravity_concurrency_limit)"; running="$(active_antigravity_runs)"
+  [ "$running" -lt "$limit" ] || die "整机同一时间最多 ${limit} 个 antigravity 轮次：已有 $running 个在跑（所有项目合计）。先 foreman wait 等一个结束，或改 [engines.antigravity] concurrency（上限 3；agy 已知 bug #1884：并发启动会接管别的会话）"
 }
 
 issue_dir() { printf '%s/%s' "$ISSUES_DIR" "$1"; }
@@ -1038,7 +1047,7 @@ PY
 cmd_release() {
   local issue="$1"; shift || true
   local tname=""; if [ "${1:-}" = "--thread" ]; then tname="$2"; shift 2; fi
-  [ -n "$issue" ] || die "用法: foreman release <票 id> [--thread <线程名>]   释放常驻执行体占着的线程（编排者明确结束这轮工作时用；cleanup 也会做）"
+  [ -n "$issue" ] || die "用法: foreman release <票 id> [--thread <线程名>]   释放常驻执行体占着的线程，并停掉在跑的 antigravity 轮次（编排者明确结束这轮工作时用；cleanup 也会做）"
   init_repo_context; require_project; require_issue "$issue"
   local dir hd pid any=0; dir="$(issue_dir "$issue")"
   for hd in "$dir"/hold-*; do
@@ -1055,7 +1064,30 @@ cmd_release() {
     if ! hold_alive "$hd"; then hold_forget_lost "$hd"; fi
     unlock_runs
   done
+  release_antigravity_runs "$dir" "$tname" && any=1
   [ "$any" -eq 1 ] || echo "$issue 没有被占着的线程"
+}
+# 停仍在跑的 antigravity 轮次：核实 pid 确是这份 request 的桥才发 SIGTERM，桥走自己的清理（整组结束，rc 143）。有停到返回 0。
+release_antigravity_runs() {  # <票目录> [线程名]
+  local dir="$1" tname="${2:-}" pf f pid rc=1 i
+  for pf in "$dir"/run-*.pid; do
+    [ -f "$pf" ] || continue
+    [[ "${pf##*/}" =~ ^run-[0-9]+\.pid$ ]] || continue
+    f="${pf%.pid}"
+    [ "$(cat "$f.engine" 2>/dev/null || true)" = "antigravity" ] && [ ! -f "$f.rc" ] || continue
+    [ -z "$tname" ] || [ "$(cat "$f.thread" 2>/dev/null || true)" = "$tname" ] || continue
+    pid="$(cat "$pf" 2>/dev/null || true)"; [[ "$pid" =~ ^[1-9][0-9]*$ ]] || continue
+    lock_runs "$dir"
+    if python3 "$PY_ANTIGRAVITY" verify "$f.request.json" "$pid" TERM; then
+      unlock_runs; rc=0
+      for i in $(seq 1 "$HOLD_TERM_GRACE"); do [ -f "$f.rc" ] || kill -0 "$pid" 2>/dev/null || break; sleep 1; done
+      if [ -f "$f.rc" ] || ! kill -0 "$pid" 2>/dev/null; then echo "  已停止 antigravity 轮次（${f##*/}，TERM → rc $(cat "$f.rc" 2>/dev/null || echo '?')）"
+      else echo "  已向 antigravity 轮次（${f##*/}）发 TERM，但 ${HOLD_TERM_GRACE} 秒内还没退出；桥自己会在宽限期后 SIGKILL agy，稍后看 foreman status"; fi
+    else
+      unlock_runs
+    fi
+  done
+  return $rc
 }
 
 launch_call() {
@@ -1092,7 +1124,7 @@ POSITION_MAX_TURNS=""
 POSITION_MAX_BUDGET_USD=""
 position_block() {
   echo "# 本轮位置（foreman 生成，以此为准；规矩见角色文件）"; echo
-  if [ "$POSITION_ENGINE" = "antigravity" ]; then echo "- cwd：\`${PR_WT}\`（工作目录；本轮完全权限无沙箱，只改这里，不要写进项目根或主检出）"
+  if [ "$POSITION_ENGINE" = "antigravity" ]; then echo "- cwd：\`${PR_WT}\`（工作目录；本轮完全权限无沙箱，只改这里，不要写进项目根或主检出；不改写 git 历史：不用 \`reset --hard\`、\`push -f\`、\`rebase -i\`，要撤销已提交的改动用 \`git revert\`）"
   else echo "- cwd：\`${PROJECT_ROOT}\`（项目根）"; fi
   if command -v rg >/dev/null 2>&1; then echo "- 执行环境：rg: 有"
   else echo "- 执行环境：rg: 无（用 git grep）"; fi
@@ -1357,7 +1389,7 @@ cmd_run() {
   if [ "$engine" = "antigravity" ]; then
     [ -n "$engine_arg" ] || [ "$rec_engine" = "antigravity" ] || die "run: antigravity 是 beta 引擎，必须显式 --engine antigravity（不会从角色配置或默认引擎里选中）"
     [ "$role" = "implement" ] || die "run: antigravity beta 只接 implement 角色（收到 role=${role}）"
-    [ -z "$effort$thinking$max_turns$max_budget_usd$qtimeout" ] || die "run: antigravity 不接 --effort / --thinking / --max-turns / --max-budget-usd / --question-timeout（档位写在模型名里，agy 的 --effort 与 --model 冲突）"
+    [ -z "$thinking$max_turns$max_budget_usd$qtimeout" ] || die "run: antigravity 不接 --thinking / --max-turns / --max-budget-usd / --question-timeout（推理档用 --effort low|medium|high|xhigh，换模型名后缀）"
     [ "$closeout" -eq 0 ] || die "run: antigravity（beta）线程不做收尾（完全权限、无审批层，不做 push 和开 PR）：用 --closeout --engine codex --thread <新线程名> 收尾，或由编排者手动收尾"
     [ -z "$writable" ] || die "run: antigravity 没有工作目录隔离，--writable 没有意义"
     [ -n "$wt" ] || die "run: antigravity 必须在 PR 工作树里跑（本轮没有工作目录；先 bootstrap / here）"
@@ -1379,6 +1411,14 @@ cmd_run() {
     python3 -c 'import sys; assert float(sys.argv[1]) > 0' "$max_budget_usd" 2>/dev/null || die "run: --max-budget-usd 必须是正数"
   elif [ "$engine" = "antigravity" ]; then
     [ -n "$model" ] || die "角色 ${role} 没有 antigravity 档位，在 [roles.${role}.antigravity] 配 model"
+    # 推理档 = 模型名的档位后缀：--effort（缺省 [roles.<角色>.antigravity] effort）换掉后缀。agy 的 --model 与 --effort 冲突，所以不传 --effort。
+    # 换后缀不是换模型，不需要 --model-consent（上面的同意检查比的是换之前的名字）。必须在 begin_dispatch 之前报错。
+    [ -n "$effort" ] || effort="$(role_cfg "$role" antigravity.effort)"
+    if [ -n "$effort" ]; then
+      case "$effort" in low|medium|high|xhigh) ;; *) die "run: antigravity --effort 只接受 low / medium / high / xhigh（收到 '$effort'）" ;; esac
+      [[ "$model" =~ -(low|medium|high|xhigh)$ ]] || die "run: antigravity 模型 '${model}' 不带档位后缀（-low / -medium / -high / -xhigh），无法套用 --effort ${effort}；把 [roles.${role}.antigravity] model 配成带后缀的 slug"
+      model="${model%-*}-${effort}"
+    fi
     # agy 无法限制在工作目录内：必须有用户同意原话（run --full-access，或本机 [engines.antigravity] full_access_consent）。
     # [roles.implement].full_access 只对 codex 生效，不算数。
     if [ "$full_access" -eq 0 ]; then
@@ -1525,13 +1565,14 @@ EOF
       thread="$(thread_get "$issue" "$tname" ref)"
       if [ -n "$thread" ]; then thread_json="$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$thread")"; else thread_json=null; fi
       local how="新开"; [ -z "$thread" ] || how="续 ${thread:0:8}…"
-      echo "==> antigravity run #$n  issue=$issue  线程=$tname role=$role$([ "$closeout" -eq 1 ] && echo '(收尾)')  ${how}  model=$model  !!完全权限（无沙箱）"
+      echo "==> antigravity run #$n  issue=$issue  线程=$tname role=$role$([ "$closeout" -eq 1 ] && echo '(收尾)')  ${how}  model=$model${effort:+ effort=$effort}  !!完全权限（无沙箱）"
       write_request "$dir/run-$n.request.json" \
-        "issue=$issue" "thread=$tname" "role=$role" "model=$model" \
+        "issue=$issue" "thread=$tname" "role=$role" "model=$model" "effort=$effort" \
         "prompt_path=$prompt_file" "dev_instructions_path=$dir/run-$n.dev.md" \
         "cwd=$PROJECT_ROOT" "work_dir=$wt" "conversation_id=@json:$thread_json" "timeout=@json:$timeout" \
         "user_explicitly_approved_full_access=@json:true" "full_access_reason=$full_access_reason" \
-        "closeout=@json:$([ "$closeout" -eq 1 ] && echo true || echo false)" "report_marker=$report_marker" "lock_path=$FOREMAN_ROOT/antigravity.lock" "agy_bin=$(antigravity_cfg bin)" \
+        "closeout=@json:$([ "$closeout" -eq 1 ] && echo true || echo false)" "report_marker=$report_marker" \
+        "slot_prefix=$FOREMAN_ROOT/antigravity.slot" "launch_lock_path=$FOREMAN_ROOT/antigravity.launch.lock" "concurrency=@json:$(antigravity_concurrency_limit)" "agy_bin=$(antigravity_cfg bin)" \
         "jsonl_path=$dir/run-$n.jsonl" "stderr_path=$dir/run-$n.stderr" "last_path=$dir/run-$n.last.md" "meta_path=$dir/meta.json"
       echo "    cwd=$wt  PR=${PR_NAME:-无}  timeout=${timeout}s"
       stage_call "$dir" run "$n" "$wt" "$timeout" "" antigravity -- python3 "$PY_ANTIGRAVITY" run "$dir/run-$n.request.json"
@@ -2516,7 +2557,7 @@ EOF
   [ "$any" -eq 1 ] || echo "（没有本机制下的会话记录；历史轮次用 list 看）"
   echo "状态: RUNNING 在跑（主用时从本轮派发、即 request 写入账本起算，QUEUED→RUNNING 不归零）| WAITING 执行者在等编排者回答（foreman questions / answer）| CHECKING 自动 check 中 | DONE 结束（看 rc）| QUEUED 在常驻执行体队列里等上一轮 | ENGINE_DOWN 执行器不可用（404 / 5xx / 额度 / 登录）→ 告知用户 | THREAD_BUSY 线程被桌面端占着 → 关掉再续，急就 release 后 run --role <角色> --thread <新名> 另起 | DEAD 进程消失且无完成标记=按失败处理"
   local hd hid; for hd in "$ISSUES_DIR"/*/hold-*; do [ -e "$hd/bridge.pid" ] && hold_alive "$hd" || continue; hid="$(basename "$(dirname "$hd")")"; echo "HOLD   $hid  线程「$(basename "$hd" | sed 's/^hold-//')」由常驻执行体占着（pid $(cat "$hd/bridge.pid" 2>/dev/null || echo '?')；桌面端此时打不开它；foreman release $hid 释放）"; done
-  echo "本机 codex 线程在跑: $(active_codex_runs) / 上限 $(concurrency_limit) | claude: $(active_claude_runs) / 上限 $(claude_concurrency_limit) | antigravity: $(active_antigravity_runs) / 上限 1"
+  echo "本机 codex 线程在跑: $(active_codex_runs) / 上限 $(concurrency_limit) | claude: $(active_claude_runs) / 上限 $(claude_concurrency_limit) | antigravity: $(active_antigravity_runs) / 上限 $(antigravity_concurrency_limit 2>&1 | tail -1)"
 }
 
 wait_rc_reason() {
@@ -3171,7 +3212,8 @@ doctor_antigravity() {  # 随 doctor_claude 一起打印；agy 不会被执行�
   if [ -n "$(antigravity_cfg full_access_consent)" ]; then echo "  [OK]  已配置 full_access_consent（本机同意）"
   else echo "  [--]  未配置 full_access_consent（每次 run 需带 --full-access \"<原话>\"）"; fi
   [ -n "$(role_cfg implement antigravity.model)" ] && echo "  [OK]  [roles.implement.antigravity] 已配 model" || echo "  [!!]  缺 [roles.implement.antigravity] model"
-  echo "  并发池: $(active_antigravity_runs) / 上限 1"
+  local lim; if lim="$(antigravity_concurrency_limit 2>&1)"; then echo "  并发池: $(active_antigravity_runs) / 上限 ${lim}（[engines.antigravity] concurrency，1-3）"
+  else echo "  [!!]  ${lim#foreman: }"; fi
 }
 
 doctor_claude() (
@@ -3330,7 +3372,7 @@ foreman <command>            执行器: codex（默认，app-server）| claude�
                            写码角色 rc=0 后自动 detached 跑 check；--no-check 只跳过本轮
                            codex 与 claude 使用独立并发池；claude 档位来自 [roles.<名>.claude]，池上限来自 [engines.claude] concurrency（默认 3）
                            antigravity（beta）：只接 implement、必须显式 --engine antigravity；无沙箱，需 --full-access "<原话>" 或本机 [engines.antigravity] full_access_consent；
-                           整机同一时间最多 1 个 agy（含你自己开的）；不接 --effort / steer / review
+                           并发上限 [engines.antigravity] concurrency（1-3，缺省 1；轮次运行期间别自己开 agy）；--effort 换模型名档位后缀；不接 steer / review；release 能停
   review <id> [--prompt REVIEW.md] [--out 报告文件] [--title <内容>] [--engine codex|claude|pi] [--model m] [--model-consent "<原话>"] [--effort e] [--detach] [--timeout 1800]
                            对抗性复审：只读沙箱、新线程（ephemeral）、就地审，挑破坏项目 / 仓库约定与最佳实践的地方，只提意见编排者拍板；--prompt 给需求口径；pi 档一次性副本
   steer <id> [--thread <名>] (<文本> | --file <f> | --from-queue N)
