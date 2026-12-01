@@ -93,6 +93,30 @@ bad()  { fails+=("$1"); echo "  [!!]  $1${2:+ —— $2}"; }
 expect_grep() { local name="$1" pat="$2"; shift 2; local out; out="$("$@" 2>&1)"; if printf '%s' "$out" | grep -q -- "$pat"; then ok "$name"; else bad "$name" "没找到「${pat}」；输出尾行: $(printf '%s' "$out" | tail -1 | cut -c1-120)"; fi; }
 expect_no_grep() { local name="$1" pat="$2"; shift 2; local out rc; out="$("$@" 2>&1)"; rc=$?; if [ "$rc" -eq 0 ] && ! printf '%s' "$out" | grep -q -- "$pat"; then ok "$name"; else bad "$name" "rc=${rc}，不应出现「${pat}」"; fi; }
 expect_rc()   { local name="$1" want="$2"; shift 2; "$@" >/dev/null 2>&1; local rc=$?; if [ "$rc" = "$want" ]; then ok "$name"; else bad "$name" "rc=${rc}，期望 ${want}"; fi; }
+# 只模拟进程行为，argv 与真实 bridge 相同；每条线程独占一个进程。
+cat > "$T/codex_appserver.py" <<'PY'
+import os, signal, sys, time
+from pathlib import Path
+if os.environ.get("FIXTURE_IGNORE_TERM") == "1":
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+pid_path = Path(sys.argv[2]) / "bridge.pid"
+tmp = pid_path.with_suffix(f".{os.getpid()}.tmp")
+tmp.write_text(str(os.getpid()))
+tmp.replace(pid_path)
+time.sleep(600)
+PY
+start_fixture_hold() {
+  mkdir -p "$1/queue"
+  "$REAL_PYTHON" "$T/codex_appserver.py" serve "$1" </dev/null >/dev/null 2>&1 &
+  fixture_pid=$!
+  local i
+  for i in $(seq 1 100); do
+    [ "$(cat "$1/bridge.pid" 2>/dev/null)" != "$fixture_pid" ] || return 0
+    sleep .02
+  done
+  bad "模拟执行体未发布 PID" "$1"
+  return 1
+}
 make_hold_fixture() { # <票目录> <线程> <轮次> <bridge pid> <PR> <角色>
   local dir="$1" thread="$2" n="$3" pid="$4" pr="$5" role="$6" hd="$1/hold-$2" prefix="$1/run-$3"
   mkdir -p "$hd/queue"
@@ -229,6 +253,8 @@ expect_grep "here 登记为 PR「here」" "PR「here」" "$F" here 1
 expect_grep "无可续接 turn 时 steer 被拒" "用 run 起新一轮" "$F" steer 1 "纠偏"
 expect_grep "confirm 前 run 被拒" "确认" "$F" run 1 --role implement --prompt "$T/brief.md"
 expect_rc   "setup --confirm" 0 "$F" setup --confirm
+source "$SKILL_DIR/tests/dispatch_selftest.sh"
+dispatch_selftest
 printf '# 缺报告标记\n\n## 输出格式（强制）\n\n正文里没有二级标题。\n' > "$T/role-without-report-marker.md"
 cp "$FOREMAN_HOME/roles/implement.md" "$T/implement-role.saved.md"
 cp "$T/role-without-report-marker.md" "$FOREMAN_HOME/roles/implement.md"
@@ -299,7 +325,7 @@ PY
 expect_grep "release：没有占着的线程" "没有被占着" "$F" release 1
 if [ -n "$req" ]; then
   rd="$(dirname "$req")"; mkdir -p "$rd/hold-release-test/queue"
-  sh -c 'trap "" TERM; while :; do sleep 1; done' & release_pid=$!
+  FIXTURE_IGNORE_TERM=1 start_fixture_hold "$rd/hold-release-test"; release_pid=$fixture_pid
   printf '%s' "$release_pid" > "$rd/hold-release-test/bridge.pid"
   cp "$req" "$rd/hold-release-test/queue/run-88.request.json"; printf '%s' "$release_pid" > "$rd/run-88.pid"
   printf 'release-test' > "$rd/run-88.thread"; : > "$rd/run-88.argv"
@@ -317,7 +343,7 @@ expect_grep "经 PATH 上的软链调用（多跳、相对目标）能定位 ski
 # 用两个不同的活 PID 模拟执行体与自动检查，避免 PID 去重掩盖重复计数。
 count_dir="$FOREMAN_HOME/projects/pid-count/issues/test/1"
 mkdir -p "$count_dir"; printf '{}' > "$count_dir/meta.json"
-sleep 300 & count_run_pid=$!
+start_fixture_hold "$count_dir/hold-implement"; count_run_pid=$fixture_pid
 sleep 300 & count_check_pid=$!
 for count_engine in codex claude; do
   for count_kind in run review; do
@@ -387,7 +413,7 @@ rreq="$(ls -t "$FOREMAN_HOME"/projects/proj/issues/*/2/review-*.request.json 2>/
 [ -n "$rreq" ] && python3 -c 'import json,sys; r=json.load(open(sys.argv[1])); assert r["sandbox"]=="read-only" and r.get("ephemeral") is True' "$rreq" && ok "review 请求：只读 + ephemeral" || bad "review 请求"
 expect_grep "report 指定 run 轮次并组合 --pr" "run 摘要" "$F" report 2 1 --pr b
 expect_grep "report 指定 review 轮次并组合 --pr" "run 摘要" "$F" report 2 review1 --pr b
-sleep 300 & report_pid=$!; d2="$(dirname "$req2")"
+d2="$(dirname "$req2")"; start_fixture_hold "$d2/hold-implement@b"; report_pid=$fixture_pid
 printf 'b' > "$d2/run-97.pr"; printf 'implement@b' > "$d2/run-97.thread"; printf '%s' "$report_pid" > "$d2/run-97.pid"; : > "$d2/run-97.argv"
 printf '{"_fleet":"thread","threadId":"t","workDir":"%s"}\n' "$T/proj/app/.claude/worktrees/foreman-2-b" > "$d2/run-97.jsonl"; : > "$d2/run-97.stderr"
 expect_grep "report 最新运行轮正文为空时提示上一轮" "run #97 进行中；上一轮交付" "$F" report 2 --pr b
@@ -420,7 +446,7 @@ rm -f "$T/proj/app/here-dirty.tmp"
 expect_grep "cleanup 占用测试 PR A" "ready: 40" "$F" bootstrap 40 --slug cleanup-active-a --pr a --no-install
 expect_grep "cleanup 占用测试 PR B" "ready: 40" "$F" bootstrap 40 --slug cleanup-active-b --pr b --no-install
 cleanup40_dir="$(dirname "$(find "$FOREMAN_HOME/projects/proj/issues" -path '*/40/meta.json' -print -quit)")"
-sleep 300 & cleanup40_pid=$!
+start_fixture_hold "$cleanup40_dir/hold-shared-pr"; cleanup40_pid=$fixture_pid
 make_hold_fixture "$cleanup40_dir" shared-pr 301 "$cleanup40_pid" a implement
 make_hold_fixture "$cleanup40_dir" shared-pr 302 "$cleanup40_pid" b implement
 rm -f "$cleanup40_dir/hold-shared-pr/queue/run-301.request.json"; printf '{"run":"run-301"}' > "$cleanup40_dir/hold-shared-pr/active.json"
@@ -483,7 +509,7 @@ python3 - "$FOREMAN_HOME/config.toml" <<'PY'
 import sys; p=sys.argv[1]; s=open(p).read(); open(p,'w').write(s.replace("[roles.accept]\nfull_access = \"maybe\"\n","[roles.accept]\n",1))
 PY
 expect_grep "DEAD TOCTOU 测试登记" "PR「here」" "$F" here 41
-toctou_dir="$(dirname "$(find "$FOREMAN_HOME/projects/proj/issues" -path '*/41/meta.json' -print -quit)")"; sleep 300 & toctou_pid=$!
+toctou_dir="$(dirname "$(find "$FOREMAN_HOME/projects/proj/issues" -path '*/41/meta.json' -print -quit)")"; start_fixture_hold "$toctou_dir/hold-toctou"; toctou_pid=$fixture_pid
 make_hold_fixture "$toctou_dir" toctou 12 "$toctou_pid" here implement; rm -f "$toctou_dir/hold-toctou/queue/run-12.request.json" "$toctou_dir/hold-toctou/active.json"
 mkfifo "$toctou_dir/hold-toctou/active.json"; "$F" status 41 > "$T/toctou-status.out" 2>&1 & toctou_status_pid=$!
 sleep 1; printf 0 > "$toctou_dir/run-12.rc"; printf '{"run":"run-13"}' > "$toctou_dir/hold-toctou/active.json"; wait "$toctou_status_pid"
@@ -491,7 +517,7 @@ toctou_line="$(grep 'run#12' "$T/toctou-status.out" | head -1)"; case " $toctou_
 kill "$toctou_pid" 2>/dev/null; wait "$toctou_pid" 2>/dev/null || true; rm -rf "$toctou_dir/hold-toctou"; rm -f "$toctou_dir"/run-12.*
 expect_grep "DEAD TOCTOU 测试清理" "已删登记" "$F" cleanup 41 --force
 expect_grep "旧执行体 active 推断测试登记" "PR「here」" "$F" here 46
-active46_dir="$(dirname "$(find "$FOREMAN_HOME/projects/proj/issues" -path '*/46/meta.json' -print -quit)")"; sleep 300 & active46_pid=$!
+active46_dir="$(dirname "$(find "$FOREMAN_HOME/projects/proj/issues" -path '*/46/meta.json' -print -quit)")"; start_fixture_hold "$active46_dir/hold-legacy-active"; active46_pid=$fixture_pid
 make_hold_fixture "$active46_dir" legacy-active 10 "$active46_pid" here implement; rm -f "$active46_dir/hold-legacy-active/queue/run-10.request.json"; printf 0 > "$active46_dir/run-10.rc"
 make_hold_fixture "$active46_dir" legacy-active 11 "$active46_pid" here implement; rm -f "$active46_dir/hold-legacy-active/queue/run-11.request.json"
 make_hold_fixture "$active46_dir" legacy-active 12 "$active46_pid" here implement; rm -f "$active46_dir/hold-legacy-active/active.json"
@@ -501,7 +527,7 @@ kill "$active46_pid" 2>/dev/null; wait "$active46_pid" 2>/dev/null || true; rm -
 expect_grep "旧执行体 active 推断测试清理" "已删登记" "$F" cleanup 46 --force
 expect_grep "wait 摘要隔离测试登记" "PR「here」" "$F" here 42
 wait42_dir="$(dirname "$(find "$FOREMAN_HOME/projects/proj/issues" -path '*/42/meta.json' -print -quit)")"
-sleep 300 & wait42_done_pid=$!; sleep 300 & wait42_running_pid=$!
+start_fixture_hold "$wait42_dir/hold-done-no-log"; wait42_done_pid=$fixture_pid; start_fixture_hold "$wait42_dir/hold-still-running"; wait42_running_pid=$fixture_pid
 make_hold_fixture "$wait42_dir" done-no-log 21 "$wait42_done_pid" here implement; rm -f "$wait42_dir/hold-done-no-log/queue/run-21.request.json"; printf '{"run":"run-21"}' > "$wait42_dir/hold-done-no-log/active.json"
 make_hold_fixture "$wait42_dir" still-running 22 "$wait42_running_pid" here implement; rm -f "$wait42_dir/hold-still-running/queue/run-22.request.json"; printf '{"run":"run-22"}' > "$wait42_dir/hold-still-running/active.json"
 ( sleep 1; printf 1 > "$wait42_dir/run-21.rc"; kill "$wait42_done_pid" 2>/dev/null ) &
@@ -512,7 +538,7 @@ kill "$wait42_running_pid" 2>/dev/null; wait "$wait42_done_pid" 2>/dev/null || t
 rm -rf "$wait42_dir/hold-done-no-log" "$wait42_dir/hold-still-running"; rm -f "$wait42_dir"/run-21.* "$wait42_dir"/run-22.*
 expect_grep "wait 摘要隔离测试清理" "已删登记" "$F" cleanup 42 --force
 expect_grep "wait 取消尾轮测试登记" "PR「here」" "$F" here 43
-wait43_dir="$(dirname "$(find "$FOREMAN_HOME/projects/proj/issues" -path '*/43/meta.json' -print -quit)")"; sleep 300 & wait43_pid=$!
+wait43_dir="$(dirname "$(find "$FOREMAN_HOME/projects/proj/issues" -path '*/43/meta.json' -print -quit)")"; start_fixture_hold "$wait43_dir/hold-cancel-tail"; wait43_pid=$fixture_pid
 make_hold_fixture "$wait43_dir" cancel-tail 1 "$wait43_pid" here implement; rm -f "$wait43_dir/hold-cancel-tail/queue/run-1.request.json"; printf '{"run":"run-1"}' > "$wait43_dir/hold-cancel-tail/active.json"
 make_hold_fixture "$wait43_dir" cancel-tail 2 "$wait43_pid" here implement; rm -f "$wait43_dir/hold-cancel-tail/queue/run-2.request.json" "$wait43_dir/run-2.pid"; printf 130 > "$wait43_dir/run-2.rc"; printf '已取消尾轮' > "$wait43_dir/run-2.cancelled"
 wait43_out="$("$F" wait 43 --timeout 1 --interval 1 --no-report 2>&1)"; wait43_rc=$?
@@ -520,7 +546,7 @@ if [ "$wait43_rc" -eq 2 ] && printf '%s\n' "$wait43_out" | grep -q '^== 43 run#1
 kill "$wait43_pid" 2>/dev/null; wait "$wait43_pid" 2>/dev/null || true; rm -rf "$wait43_dir/hold-cancel-tail"; rm -f "$wait43_dir"/run-1.* "$wait43_dir"/run-2.*
 expect_grep "wait 取消尾轮测试清理" "已删登记" "$F" cleanup 43 --force
 expect_grep "wait 超时事件尾测试登记" "PR「here」" "$F" here 49
-wait49_dir="$(dirname "$(find "$FOREMAN_HOME/projects/proj/issues" -path '*/49/meta.json' -print -quit)")"; sleep 300 & wait49_pid=$!
+wait49_dir="$(dirname "$(find "$FOREMAN_HOME/projects/proj/issues" -path '*/49/meta.json' -print -quit)")"; start_fixture_hold "$wait49_dir/hold-implement"; wait49_pid=$fixture_pid
 printf 'implement' > "$wait49_dir/run-1.thread"; printf 'implement' > "$wait49_dir/run-1.role"; printf 'codex' > "$wait49_dir/run-1.engine"; printf 'here' > "$wait49_dir/run-1.pr"
 printf '%s' "$wait49_pid" > "$wait49_dir/run-1.pid"; printf '%s' "$(date +%s)" > "$wait49_dir/run-1.started"; printf 30 > "$wait49_dir/run-1.timeout"; : > "$wait49_dir/run-1.argv"
 printf '%s\n' '{"_fleet":"thread","threadId":"wait-tail"}' '{"method":"item/completed","params":{"item":{"id":"msg-tail","type":"agentMessage","text":"timeout-tail-marker"}}}' > "$wait49_dir/run-1.jsonl"
@@ -528,7 +554,7 @@ wait49_out="$("$F" wait 49 --timeout 1 --interval 1 --progress 0 --no-report 2>&
 if [ "$wait49_rc" -eq 2 ] && printf '%s\n' "$wait49_out" | grep -q 'wait 超时事件尾' && printf '%s\n' "$wait49_out" | grep -q 'timeout-tail-marker'; then ok "wait 超时 rc=2 附事件尾"; else bad "wait 超时事件尾" "rc=$wait49_rc $wait49_out"; fi
 kill "$wait49_pid" 2>/dev/null; wait "$wait49_pid" 2>/dev/null || true; rm -f "$wait49_dir"/run-1.*
 expect_grep "wait 正常结束测试登记" "PR「here」" "$F" here 50
-wait50_dir="$(dirname "$(find "$FOREMAN_HOME/projects/proj/issues" -path '*/50/meta.json' -print -quit)")"; sleep 300 & wait50_pid=$!
+wait50_dir="$(dirname "$(find "$FOREMAN_HOME/projects/proj/issues" -path '*/50/meta.json' -print -quit)")"; start_fixture_hold "$wait50_dir/hold-implement"; wait50_pid=$fixture_pid
 printf 'implement' > "$wait50_dir/run-1.thread"; printf 'implement' > "$wait50_dir/run-1.role"; printf 'codex' > "$wait50_dir/run-1.engine"; printf 'here' > "$wait50_dir/run-1.pr"
 printf '%s' "$wait50_pid" > "$wait50_dir/run-1.pid"; printf '%s' "$(date +%s)" > "$wait50_dir/run-1.started"; printf 30 > "$wait50_dir/run-1.timeout"; : > "$wait50_dir/run-1.argv"; printf '%s\n' '{"_fleet":"thread","threadId":"wait-done"}' > "$wait50_dir/run-1.jsonl"
 ( sleep 1.2; printf 0 > "$wait50_dir/run-1.rc"; kill "$wait50_pid" 2>/dev/null ) &
@@ -537,9 +563,10 @@ if [ "$wait50_rc" -eq 0 ] && printf '%s\n' "$wait50_out" | grep -q '结束 rc=0'
 if [ "$wait50_rc" -eq 0 ] && [ "$(printf '%s\n' "$wait50_out" | grep -c '^✅ 50 run#1 结束 rc=0 用时 ')" -eq 1 ]; then ok "wait DONE 专用行只输出一次且不受 --progress 0 影响"; else bad "wait DONE 专用行" "$wait50_out"; fi
 wait "$wait50_pid" 2>/dev/null || true; rm -f "$wait50_dir"/run-1.*
 expect_grep "wait 多线程集中输出测试登记" "PR「here」" "$F" here 51
-wait51_dir="$(dirname "$(find "$FOREMAN_HOME/projects/proj/issues" -path '*/51/meta.json' -print -quit)")"; sleep 300 & wait51_pid=$!
+wait51_dir="$(dirname "$(find "$FOREMAN_HOME/projects/proj/issues" -path '*/51/meta.json' -print -quit)")"; start_fixture_hold "$wait51_dir/hold-a-fast"; wait51_pid=$fixture_pid
 make_hold_fixture "$wait51_dir" a-fast 1 "$wait51_pid" here implement; rm -f "$wait51_dir/hold-a-fast/queue/run-1.request.json"; printf '{"run":"run-1"}' > "$wait51_dir/hold-a-fast/active.json"
-make_hold_fixture "$wait51_dir" z-slow 2 "$wait51_pid" here implement; rm -f "$wait51_dir/hold-z-slow/queue/run-2.request.json"; printf '{"run":"run-2"}' > "$wait51_dir/hold-z-slow/active.json"
+start_fixture_hold "$wait51_dir/hold-z-slow"; wait51_slow_pid=$fixture_pid
+make_hold_fixture "$wait51_dir" z-slow 2 "$wait51_slow_pid" here implement; rm -f "$wait51_dir/hold-z-slow/queue/run-2.request.json"; printf '{"run":"run-2"}' > "$wait51_dir/hold-z-slow/active.json"
 printf 60 > "$wait51_dir/run-1.timeout"; printf 60 > "$wait51_dir/run-2.timeout"
 python3 - "$wait51_dir/run-1.jsonl" "$wait51_dir/run-2.jsonl" <<'PY2'
 import json,sys,time
@@ -564,7 +591,7 @@ rows=[line.rstrip().split("\t",1) for line in sys.stdin if "进展 51 run#" in l
 assert len(rows)>=2, rows
 pair=rows[:2]; assert "run#1" in pair[0][1] and "run#2" in pair[1][1], pair
 assert float(pair[1][0])-float(pair[0][0]) < .2, pair'; then ok "wait 同周期先解析全部线程再集中输出"; else bad "wait 多线程进展未集中" "$wait51_timed"; fi
-kill "$wait51_pid" 2>/dev/null; wait "$wait51_pid" 2>/dev/null || true; rm -rf "$wait51_dir/hold-a-fast" "$wait51_dir/hold-z-slow"; rm -f "$wait51_dir"/run-1.* "$wait51_dir"/run-2.*
+kill "$wait51_slow_pid" "$wait51_pid" 2>/dev/null; wait "$wait51_pid" 2>/dev/null || true; rm -rf "$wait51_dir/hold-a-fast" "$wait51_dir/hold-z-slow"; rm -f "$wait51_dir"/run-1.* "$wait51_dir"/run-2.*
 expect_grep "wait 多线程集中输出测试清理" "已删登记" "$F" cleanup 51 --force
 expect_grep "旧轮 closeout 测试登记" "PR「here」" "$F" here 44
 old44_dir="$(dirname "$(find "$FOREMAN_HOME/projects/proj/issues" -path '*/44/meta.json' -print -quit)")"; make_hold_fixture "$old44_dir" implement 1 999999 here implement
@@ -573,28 +600,30 @@ expect_rc "旧轮缺 .pr 时 closeout 续 implement" 4 "$F" run 44 --closeout --
 old44_latest="$(ls -t "$old44_dir"/run-*.request.json | head -1)"; [ "$(cat "${old44_latest%.request.json}.thread")" = implement ] && ok "旧轮 closeout 线程归属回退 default PR" || bad "旧轮 closeout 未续 implement"
 rm -rf "$old44_dir/hold-implement"; rm -f "$old44_dir"/run-*; expect_grep "旧轮 closeout 测试清理" "已删登记" "$F" cleanup 44 --force
 expect_grep "旧轮 cleanup 测试登记" "PR「here」" "$F" here 45
-old45_dir="$(dirname "$(find "$FOREMAN_HOME/projects/proj/issues" -path '*/45/meta.json' -print -quit)")"; sleep 300 & old45_pid=$!
+old45_dir="$(dirname "$(find "$FOREMAN_HOME/projects/proj/issues" -path '*/45/meta.json' -print -quit)")"; start_fixture_hold "$old45_dir/hold-implement"; old45_pid=$fixture_pid
 make_hold_fixture "$old45_dir" implement 1 "$old45_pid" here implement; rm -f "$old45_dir/run-1.pr"
 expect_grep "旧轮缺 .pr 时 cleanup 按 default PR 拒绝排队轮" "run-1: QUEUED" "$F" cleanup 45 --force
 expect_grep "旧轮 cleanup 前显式 release" "已丢弃 run #1" "$F" release 45 --thread implement
 expect_grep "旧轮 release 后 cleanup 成功" "已删登记" "$F" cleanup 45 --force
 if [ -f "$old45_dir/run-1.cancelled" ] && ! kill -0 "$old45_pid" 2>/dev/null; then ok "旧轮 cleanup 按 default PR 识别 hold"; else bad "旧轮 cleanup 漏释放 hold"; fi
 if [ -n "$req3" ]; then
-  d2="$(dirname "$req3")"; sleep 300 & sp=$!
+  d2="$(dirname "$req3")"; start_fixture_hold "$d2/hold-implement"; sp=$fixture_pid
   printf 'a' > "$d2/run-99.pr"; printf 'implement' > "$d2/run-99.thread"; printf '%s' "$sp" > "$d2/run-99.pid"; : > "$d2/run-99.argv"
   expect_grep "同一 PR 另一条线程在跑时 run 被拒" "只准一条线程" "$F" run 2 --pr a --role accept --prompt "$T/brief.md" --title x --timeout 30
   expect_grep "同一 PR 另一条线程在跑时 review 被拒" "只准一条线程" "$F" review 2 --pr a --title x --timeout 30
-  make_hold_fixture "$d2" stale 197 "$sp" a implement; rm -f "$d2/hold-stale/queue/run-197.request.json"
+  start_fixture_hold "$d2/hold-stale"; stale_pid=$fixture_pid
+  make_hold_fixture "$d2" stale 197 "$stale_pid" a implement; rm -f "$d2/hold-stale/queue/run-197.request.json"
   stale_line="$("$F" status 2 | grep 'run#197' | head -1)"
   case " $stale_line " in *" RUNNING "*) ok "bridge 存活且 active 缺失的交接窗口仍为 RUNNING" ;; *) bad "交接窗口被误判 DEAD" "$stale_line" ;; esac
-  make_hold_fixture "$d2" stale 198 "$sp" a implement; rm -f "$d2/hold-stale/queue/run-198.request.json"
+  make_hold_fixture "$d2" stale 198 "$stale_pid" a implement; rm -f "$d2/hold-stale/queue/run-198.request.json"
   printf '{"run":"run-199"}' > "$d2/hold-stale/active.json"
   stale_line="$("$F" status 2 | grep 'run#198' | head -1)"
   case " $stale_line " in *" DEAD "*) ok "active 指向更大轮次时旧轮精确判 DEAD" ;; *) bad "旧轮未判 DEAD" "$stale_line" ;; esac
-  make_hold_fixture "$d2" stale 200 "$sp" a implement; rm -f "$d2/hold-stale/queue/run-200.request.json"
+  make_hold_fixture "$d2" stale 200 "$stale_pid" a implement; rm -f "$d2/hold-stale/queue/run-200.request.json"
   printf '{"run":"run-199"}' > "$d2/hold-stale/active.json"
   stale_line="$("$F" status 2 | grep 'run#200' | head -1)"
   case " $stale_line " in *" RUNNING "*) ok "active 指向更小轮次时当前轮仍为 RUNNING" ;; *) bad "较小 active 误杀当前轮" "$stale_line" ;; esac
+  kill "$stale_pid"
   rm -rf "$d2/hold-stale" "$d2"/run-197.* "$d2"/run-198.* "$d2"/run-200.*
   rm -f "$d2"/run-99.*
   nn=1; while [ -f "$d2/run-$nn.argv" ] || [ -f "$d2/run-$nn.jsonl" ]; do nn=$((nn+1)); done
@@ -609,21 +638,23 @@ if [ -n "$req3" ]; then
   qsec="$(elapsed_seconds "$queued_elapsed")"; rsec="$(elapsed_seconds "$running_elapsed")"
   if [ "$rsec" -ge "$qsec" ] && [ "$(cat "$d2/run-$nn.started")" = "$old_started" ]; then ok "QUEUED→RUNNING 主用时沿用派发时间不归零"; else bad "QUEUED→RUNNING 用时归零"; fi
   rm -f "$d2/hold-implement/active.json"
-  printf 'a' > "$d2/run-96.pr"; printf 'parallel' > "$d2/run-96.thread"; printf '%s' "$sp" > "$d2/run-96.pid"; : > "$d2/run-96.argv"
+  start_fixture_hold "$d2/hold-parallel"; parallel_pid=$fixture_pid
+  printf 'a' > "$d2/run-96.pr"; printf 'parallel' > "$d2/run-96.thread"; printf '%s' "$parallel_pid" > "$d2/run-96.pid"; : > "$d2/run-96.argv"
   expect_grep "wait 等票下全部线程" "等待 2 个会话" "$F" wait 2 --timeout 1 --no-report
-  rm -f "$d2"/run-96.*
+  kill "$parallel_pid"; rm -f "$d2"/run-96.*
   printf '%s' "$sp" > "$d2/review-96.pid"; : > "$d2/review-96.argv"
   expect_grep "wait 收入无 thread 文件的运行中 review" "等待 2 个会话" "$F" wait 2 --timeout 1 --no-report
   rm -f "$d2"/review-96.*
-  rm -rf "$d2/hold-implement"; printf '{"questions":[{"id":"q1","text":"用哪张任务？"}]}' > "$d2/run-$nn.questions.json"
+  rm -f "$d2/hold-implement/active.json"; printf '{"questions":[{"id":"q1","text":"用哪张任务？"}]}' > "$d2/run-$nn.questions.json"
   expect_rc "wait 遇到提问返回 3" 3 "$F" wait 2 --timeout 30 --no-report
   expect_grep "wait 遇到提问首行给票、线程和摘要" "WAITING：票 2 / 线程 implement / 用哪张任务" "$F" wait 2 --timeout 30 --no-report
   rm -f "$d2/run-$nn.questions.json"
-  d1="$(dirname "$req")"; printf 'implement' > "$d1/run-95.thread"; printf '%s' "$sp" > "$d1/run-95.pid"; : > "$d1/run-95.argv"; printf '{"questions":[{"text":"无关票问题"}]}' > "$d1/run-95.questions.json"
+  d1="$(dirname "$req")"; start_fixture_hold "$d1/hold-implement"; wait_other_pid=$fixture_pid
+  printf 'implement' > "$d1/run-95.thread"; printf '%s' "$wait_other_pid" > "$d1/run-95.pid"; : > "$d1/run-95.argv"; printf '{"questions":[{"text":"无关票问题"}]}' > "$d1/run-95.questions.json"
   expect_rc "wait 指定票不受无关票 WAITING 影响" 2 "$F" wait 2 --timeout 1 --no-report
   wait_all_out="$($F wait --timeout 1 --no-report 2>&1)"; wait_all_rc=$?
   if [ "$wait_all_rc" = 3 ] && printf '%s' "$wait_all_out" | grep -q '^== 1 ' && printf '%s' "$wait_all_out" | grep -q '^== 2 '; then ok "wait 全票 WAITING 返回前照常打印全表"; else bad "wait 全票 WAITING 全表"; fi
-  rm -f "$d1"/run-95.*
+  kill "$wait_other_pid"; rm -f "$d1"/run-95.*
   rm -rf "$d2/run-$nn".*
   kill "$sp" 2>/dev/null; rm -f "$d2"/run-99.*
   wtb="$(ls -t "$d2"/run-*.wt-before 2>/dev/null | head -1)"
@@ -632,17 +663,18 @@ if [ -n "$req3" ]; then
     echo dirty > "$wt2/dirty.txt"
     expect_grep "只看不改的角色改了 worktree 被标出" "工作树有改动，需人工判" "$F" report 2 "$nn"
     : > "$d2/run-97.jsonl"; printf '{"_fleet":"thread","threadId":"t"}\n' > "$d2/run-97.jsonl"; : > "$d2/run-97.stderr"; : > "$d2/run-97.last.md"
-    printf 'accept' > "$d2/run-97.thread"; printf 'accept' > "$d2/run-97.role"; printf 'a' > "$d2/run-97.pr"; printf '%s' "$$" > "$d2/run-97.pid"; : > "$d2/run-97.argv"; cp "$wtb" "$d2/run-97.wt-before"
+    start_fixture_hold "$d2/hold-accept"; accept_pid=$fixture_pid
+    printf 'accept' > "$d2/run-97.thread"; printf 'accept' > "$d2/run-97.role"; printf 'a' > "$d2/run-97.pr"; printf '%s' "$accept_pid" > "$d2/run-97.pid"; : > "$d2/run-97.argv"; cp "$wtb" "$d2/run-97.wt-before"
     (sleep 1; printf 0 > "$d2/run-97.rc"; rm -f "$d2/run-97.pid") &
     expect_grep "wait 摘要经过工作树 porcelain 探针" "工作树有改动，需人工判" "$F" wait 2 --timeout 3 --interval 1
-    rm -f "$d2"/run-97.*
+    kill "$accept_pid"; rm -f "$d2"/run-97.*
     rm -f "$wt2/dirty.txt"
   else bad "只看不改的角色起跑前没记 wt-before"; fi
 fi
 echo "== 引导通道 =="
 if [ -n "$req" ]; then
   sd="$(dirname "$req")"
-  sleep 300 & steer_pid=$!
+  start_fixture_hold "$sd/hold-implement"; steer_pid=$fixture_pid
   mkdir -p "$sd/hold-implement/queue"
   printf '%s' "$steer_pid" > "$sd/hold-implement/bridge.pid"
   printf '%s' "$steer_pid" > "$sd/hold-implement/steer.pid"
@@ -730,6 +762,8 @@ PY
 ptoml="$FOREMAN_HOME/projects/proj/foreman.toml"
 python3 -c 'import sys,re; p=sys.argv[1]; s=open(p).read(); s=s.replace("[engines]\n","[engines]\nconcurrency = 0\n",1) if "concurrency" not in s else re.sub(r"(?m)^concurrency = .*$","concurrency = 0",s); open(p,"w").write(s)' "$ptoml"
 expect_grep "项目并发上限 0 → 拒绝派发" "并发已达上限" "$F" run 1 --role implement --prompt "$T/brief.md" --title x --timeout 30
+expect_grep "并发拒绝的轮次仍在 status 中可见" 'run#.*CANCELLED.*未开跑' "$F" status 1
+expect_rc "并发拒绝后的 wait 返回失败" 1 "$F" wait 1 --timeout 2 --interval 1 --no-report
 python3 -c 'import sys,re; p=sys.argv[1]; s=open(p).read(); s=re.sub(r"(?m)^concurrency = .*$","concurrency = 20",s); open(p,"w").write(s)' "$ptoml"
 printf '\n[broken\n' >> "$ptoml"
 expect_grep "项目 toml 语法错误被拦" "语法错误" "$F" status
@@ -851,7 +885,7 @@ if printf '%s' "$command_out" | grep -q '最后仍失败的命令' && printf '%s
 if printf '%s' "$command_out" | grep -q '最后仍失败的命令 3 条' && printf '%s' "$command_out" | grep -q '迭代中命令失败 4 次'; then ok "摘要去重键区分 cwd 与 500 字后缀并保留失败次数"; else bad "摘要完整命令 cwd 去重键"; fi
 echo "== 引导竞态与执行体 =="
 python3 - "$SKILL_DIR/scripts/codex_appserver.py" "$T" <<'PY2' && ok "执行体引导：成功、WAITING、结束竞态、失败保留、旧正文、空号与 FIFO" || bad "执行体引导竞态"
-import importlib.util, json, os, pathlib, tempfile, types, sys
+import atexit, importlib.util, json, os, pathlib, subprocess, tempfile, time, types, sys
 spec=importlib.util.spec_from_file_location("bridge",sys.argv[1]); b=importlib.util.module_from_spec(spec); spec.loader.exec_module(b)
 class Server:
     def __init__(self, error=None): self.events=[]; self.calls=[]; self.error=error
@@ -873,7 +907,12 @@ def fixture(active=True, error=None):
     (d/"run-1.prompt.md").write_text(req["prompt"]); (d/"run-1.thread").write_text("implement")
     (d/"run-1.role").write_text("mechanical"); (d/"run-1.engine").write_text("codex")
     (d/"run-1.argv").write_bytes(b"python3\0")
-    (hd/"bridge.pid").write_text(str(os.getpid()))
+    proc=subprocess.Popen([os.environ["REAL_PYTHON"], str(pathlib.Path(sys.argv[2])/"codex_appserver.py"), "serve", str(hd)])
+    atexit.register(lambda: (proc.terminate(), proc.wait()))
+    for _ in range(100):
+        if (hd/"bridge.pid").exists(): break
+        time.sleep(.02)
+    assert b.hold_process(hd, proc.pid)
     r=b.Runner({"question_timeout":1,"questions_path":str(d/"questions.json"),"answer_path":str(d/"answer.json")})
     r.turn_id="turn-A"; r.thread_id="thread-A"
     srv=Server(error); r.server=srv
@@ -937,7 +976,9 @@ assert (d/f"run-{n}.model-consent").read_text()=="同意沿用 alternate-model"
 print("8 种引导/竞态路径及旧正文、账本、FIFO、模型同意保留断言通过")
 PY2
 cancel_dir="$(dirname "$req")"
-sleep 300 & cancel_first_pid=$!; make_hold_fixture "$cancel_dir" cancel-first 91 "$cancel_first_pid" here implement
+start_fixture_hold "$cancel_dir/hold-cancel-first"; cancel_first_pid=$fixture_pid; make_hold_fixture "$cancel_dir" cancel-first 91 "$cancel_first_pid" here implement
+: > "$cancel_dir/run-91.check.pending"
+"$F" __auto_check "$cancel_dir" run 91 "$T" > "$T/cancel-check.out" 2>&1 & cancel_check_pid=$!
 rm -f "$T/cancel-lock.ready" "$T/cancel-lock.release" "$T/cancel-claim.result"
 FOREMAN_SELFTEST_LOCK_READY="$T/cancel-lock.ready" FOREMAN_SELFTEST_LOCK_RELEASE="$T/cancel-lock.release" "$F" release 1 --thread cancel-first > "$T/cancel-first.out" 2>&1 & cancel_cli=$!
 for _ in $(seq 1 100); do [ -f "$T/cancel-lock.ready" ] && break; sleep 0.02; done
@@ -951,9 +992,13 @@ PY2
 sleep 1; cancel_was_blocked=0; kill -0 "$cancel_claim_cli" 2>/dev/null && cancel_was_blocked=1
 : > "$T/cancel-lock.release"; wait "$cancel_claim_cli"; wait "$cancel_cli"; cancel_elapsed=$(( $(date +%s) - cancel_blocked_at ))
 if [ "$cancel_was_blocked" -eq 1 ] && [ "$cancel_elapsed" -ge 1 ] && [ "$(cat "$T/cancel-claim.result")" = True ] && [ -f "$cancel_dir/run-91.cancelled" ] && [ ! -f "$cancel_dir/hold-cancel-first/active.json" ]; then ok "取消先持锁：_claim 真阻塞后返回 None"; else bad "取消先到并发锁协议"; fi
+wait "$cancel_check_pid"; cancel_check_rc=$?
+if [ "$cancel_check_rc" = 0 ] && grep -q '^SKIPPED: 执行体 rc=130$' "$cancel_dir/run-91.check.status" &&
+   [ ! -f "$cancel_dir/run-91.check.pending" ]; then ok "release 正常取消排队轮时自动检查 SKIPPED"
+else bad "release 取消轮的自动检查"; fi
 rm -rf "$cancel_dir/hold-cancel-first"; rm -f "$cancel_dir"/run-91.*
 
-sleep 300 & claim_first_pid=$!; make_hold_fixture "$cancel_dir" claim-first 92 "$claim_first_pid" here implement
+start_fixture_hold "$cancel_dir/hold-claim-first"; claim_first_pid=$fixture_pid; make_hold_fixture "$cancel_dir" claim-first 92 "$claim_first_pid" here implement
 rm -f "$T/claim-lock.ready" "$T/claim-lock.release" "$T/claim-first.result"
 python3 - "$SKILL_DIR/scripts/codex_appserver.py" "$cancel_dir" "$T/claim-lock.ready" "$T/claim-lock.release" "$T/claim-first.result" <<'PY2' & claim_cli=$!
 import contextlib,importlib.util,pathlib,sys,time
@@ -1071,6 +1116,7 @@ FOREMAN_SELFTEST=1 "$F" __start_auto_check "$auto" run 13 "$T/proj/app"
 for _ in $(seq 1 100); do [ -f "$auto/run-13.check.pid" ] && break; sleep .02; done
 run13_pid="$(cat "$auto/run-13.check.pid")"
 ( exec 9>"$auto/.runs.lock"; python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX)' 9>&9; FOREMAN_SELFTEST=1 "$F" __cleanup_failed_dispatch "$auto/run-13" )
+for _ in $(seq 1 100); do kill -0 "$run13_pid" 2>/dev/null || break; sleep .05; done
 if ! kill -0 "$run13_pid" 2>/dev/null && [ ! -f "$auto/run-13.check.pending" ] && [ ! -f "$auto/hold-dispatch/queue/run-13.request.json" ] && [ -f "$auto/run-13.cancelled" ] && grep -q '^FAILED: 派发失败$' "$auto/run-13.check.status"; then ok "派发失败撤回未领取队列并写终态"; else bad "派发失败清理残留"; fi
 printf queued > "$auto/hold-dispatch/queue/run-14.request.json"; printf 999999 > "$auto/run-14.pid"
 ( exec 9>"$auto/.runs.lock"; python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX)' 9>&9; FOREMAN_SELFTEST=1 "$F" __cleanup_failed_dispatch "$auto/run-14" )
@@ -1398,7 +1444,7 @@ if ! grep -q '^## 编排者追加说明$' "${claude_steer_next%.request.json}.pr
 mkdir -p "$T/nogit-cleanup"
 (cd "$T/nogit-cleanup" && "$F" init >/dev/null && "$F" here 91 >/dev/null)
 nogit91_dir="$FOREMAN_HOME/projects/nogit-cleanup/issues/_nogit/91"
-sleep 300 & nogit91_pid=$!
+start_fixture_hold "$nogit91_dir/hold-implement"; nogit91_pid=$fixture_pid
 make_hold_fixture "$nogit91_dir" implement 1 "$nogit91_pid" here implement
 rm -f "$nogit91_dir/hold-implement/queue/run-1.request.json"
 printf 0 > "$nogit91_dir/run-1.rc"
@@ -1406,6 +1452,61 @@ printf '{"run":"run-1"}' > "$nogit91_dir/hold-implement/active.json"
 nogit91_out="$(cd "$T/nogit-cleanup" && "$F" cleanup 91 --force 2>&1)"; nogit91_rc=$?
 if [ "$nogit91_rc" -eq 0 ] && [ ! -e "$nogit91_dir" ] && ! kill -0 "$nogit91_pid" 2>/dev/null; then ok "非 git 票 cleanup --force 释放执行体并删除账本"; else bad "非 git 票 cleanup --force" "rc=$nogit91_rc $nogit91_out"; fi
 wait "$nogit91_pid" 2>/dev/null || true
+
+# 其他用户的进程复用 PID：用真实 pid 1（root）做夹具，不 mock、不发信号。
+(cd "$T/nogit-cleanup" && "$F" here 92 >/dev/null)
+other92_dir="$FOREMAN_HOME/projects/nogit-cleanup/issues/_nogit/92"
+make_hold_fixture "$other92_dir" implement 1 1 here implement
+other92_hold_rc=0; python3 "$SKILL_DIR/scripts/codex_appserver.py" hold-process "$other92_dir/hold-implement" >/dev/null 2>&1 || other92_hold_rc=$?
+if [ "$other92_hold_rc" -eq 1 ]; then ok "其他用户进程复用 PID 判为确定不是本执行体"; else bad "pid 1 夹具 hold-process 应返回 1" "rc=$other92_hold_rc"; fi
+other92_line="$(cd "$T/nogit-cleanup" && "$F" status 92 2>&1 | grep 'run#1' | head -1)"
+case " $other92_line " in *" DEAD "*) ok "其他用户进程复用 PID 的排队轮显示 DEAD" ;; *) bad "pid 1 夹具排队轮应为 DEAD" "$other92_line" ;; esac
+other92_out="$(cd "$T/nogit-cleanup" && "$F" cleanup 92 --force 2>&1)"; other92_rc=$?
+if [ "$other92_rc" -eq 0 ] && [ ! -e "$other92_dir" ]; then ok "其他用户进程复用 PID 时 cleanup 只清账本、不发信号"; else bad "pid 1 夹具 cleanup" "rc=$other92_rc $other92_out"; fi
+
+# wait 开始前已是 DEAD 的轮次（带不带 .lost）都不纳入，只提示；wait 期间失联才返回 1。
+(cd "$T/nogit-cleanup" && "$F" here 93 >/dev/null)
+dead93_dir="$FOREMAN_HOME/projects/nogit-cleanup/issues/_nogit/93"
+mkdir -p "$dead93_dir"; printf 'implement' > "$dead93_dir/run-1.thread"; : > "$dead93_dir/run-1.argv"
+(cd "$T/nogit-cleanup" && "$F" wait 93 --timeout 1 --no-report >/dev/null 2>&1); dead93_rc=$?
+if [ "$dead93_rc" -eq 0 ]; then ok "wait 不把无 .lost 的历史 DEAD 轮当失败"; else bad "历史 DEAD 轮 wait 应返回 0" "rc=$dead93_rc"; fi
+printf '常驻执行体失联' > "$dead93_dir/run-1.lost"
+dead93_out="$(cd "$T/nogit-cleanup" && "$F" wait 93 --timeout 1 --no-report 2>&1)"; dead93_rc=$?
+if [ "$dead93_rc" -eq 0 ] && grep -q '另有 1 个失联（DEAD）轮次在 wait 开始前已结束，未纳入：93 run#1' <<< "$dead93_out"; then ok "wait 对开始前已带 .lost 的 DEAD 轮返回 0 并提示"; else bad "开始前带 .lost 的 DEAD 轮 wait 应返回 0 并提示" "rc=$dead93_rc $dead93_out"; fi
+(cd "$T/nogit-cleanup" && "$F" cleanup 93 --force >/dev/null 2>&1) || true
+
+# wait 期间执行体失联：只 kill 自测自己起的夹具进程，wait 应返回 1。
+(cd "$T/nogit-cleanup" && "$F" here 94 >/dev/null)
+live94_dir="$FOREMAN_HOME/projects/nogit-cleanup/issues/_nogit/94"
+start_fixture_hold "$live94_dir/hold-implement"; live94_pid=$fixture_pid
+make_hold_fixture "$live94_dir" implement 1 "$live94_pid" here implement
+live94_state="$(cd "$T/nogit-cleanup" && "$F" status 94 2>&1 | grep 'run#1' | head -1)"
+(cd "$T/nogit-cleanup" && "$F" wait 94 --timeout 20 --interval 1 --no-report >"$T/live94.out" 2>&1; echo $? > "$T/live94.rc") &
+live94_wait=$!
+sleep 2; kill "$live94_pid" 2>/dev/null; wait "$live94_pid" 2>/dev/null || true
+wait "$live94_wait" 2>/dev/null || true
+live94_rc="$(cat "$T/live94.rc" 2>/dev/null)"
+if [ "$live94_rc" = 1 ] && grep -q 'DEAD' "$T/live94.out"; then ok "wait 期间执行体失联返回 1"; else bad "wait 期间执行体失联应返回 1" "rc=$live94_rc state=$live94_state $(cat "$T/live94.out" 2>/dev/null)"; fi
+(cd "$T/nogit-cleanup" && "$F" cleanup 94 --force >/dev/null 2>&1) || true
+
+# ps 不可用（假 ps 输出垃圾并退出 1）时，读不到 argv 的进程仍按不能确定处理。
+mkdir -p "$T/noeps-bin" "$T/noeps-hold"
+printf '#!/bin/sh\necho garbage\nexit 1\n' > "$T/noeps-bin/ps"; chmod +x "$T/noeps-bin/ps"
+printf '1' > "$T/noeps-hold/bridge.pid"
+cat > "$T/noeps-probe.py" <<'PY2'
+import sys
+from pathlib import Path
+from unittest.mock import patch
+sys.path.insert(0, sys.argv[1])
+import codex_appserver as b
+with patch.object(b, "process_argv", side_effect=PermissionError("fixture")), patch.object(b.os, "kill") as send:
+    rc = b.main(sys.argv[2:])
+    send.assert_not_called()
+    sys.exit(rc)
+PY2
+noeps_hold_rc=0; PATH="$T/noeps-bin:$PATH" "$REAL_PYTHON" "$T/noeps-probe.py" "$SKILL_DIR/scripts" hold-process "$T/noeps-hold" >/dev/null 2>&1 || noeps_hold_rc=$?
+noeps_ver_rc=0; PATH="$T/noeps-bin:$PATH" "$REAL_PYTHON" "$T/noeps-probe.py" "$SKILL_DIR/scripts" hold-verified "$T/noeps-hold" >/dev/null 2>&1 || noeps_ver_rc=$?
+if [ "$noeps_hold_rc" -eq 0 ] && [ "$noeps_ver_rc" -eq 2 ]; then ok "ps 不可用且读不到 argv 时按存活处理（hold-process 0，hold-verified 2）"; else bad "ps 不可用时的判活" "hold=$noeps_hold_rc verified=$noeps_ver_rc"; fi
 
 echo "== 角色与指定模型 =="
 expect_rejection() {

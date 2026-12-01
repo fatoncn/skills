@@ -450,8 +450,9 @@ PY
   else bad "项目根校验误收导入诊断"; fi
 
   if (cd "$GC_PROJECT" && "$F" status held) > "$T/gc-hold-status" &&
-    ! grep -q 'HOLD.*blocked' "$T/gc-hold-status"; then
-    ok "status 保留上游 hold 判活"
+    grep -q '^HOLD   unreadable-hold .*线程「blocked」' "$T/gc-hold-status" &&
+    ! grep -q '^HOLD   held .*线程「blocked」' "$T/gc-hold-status"; then
+    ok "status 保留无法核实的 hold，排除确认失联的 hold"
   else bad "status 的 hold 判活偏离上游" "$(cat "$T/gc-hold-status")"; fi
 
   local config="$T/gc-invalid-config.toml" format expected
@@ -556,8 +557,8 @@ PY2
 
   local reopened_hold="$ledger/reopened/hold-reopened-idle" reopened_pid
   mkdir -p "$reopened_hold/queue"
-  sleep 300 &
-  reopened_pid=$!
+  start_fixture_hold "$reopened_hold"
+  reopened_pid=$fixture_pid
   printf '%s\n' "$reopened_pid" > "$reopened_hold/bridge.pid"
   mkdir "$ledger/internal-error/.runs.lock"
   GC_RACE=1 GC_INJECT=1 GC_CHECK_LOG_DIR="$ledger/late-check" GC_SNAPSHOT="$T/gc-snapshot" \

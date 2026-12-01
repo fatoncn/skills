@@ -409,6 +409,100 @@ def original_prompt(directory, n, template):
     raise ValueError("原任务书和 run-N.prompt.md 都不可读，不能转引导")
 
 
+def process_argv(pid):
+    """读取参数边界，避免把命令正文或带空格的路径错认成 serve 参数。"""
+    if sys.platform == "darwin":
+        import ctypes as c
+        libc = c.CDLL(None, use_errno=True)
+        mib = (c.c_int * 3)(1, 49, pid)  # CTL_KERN, KERN_PROCARGS2
+        size = c.c_size_t()
+        if libc.sysctl(mib, 3, None, c.byref(size), None, 0):
+            raise OSError(c.get_errno(), "KERN_PROCARGS2")
+        buf = c.create_string_buffer(size.value)
+        if libc.sysctl(mib, 3, buf, c.byref(size), None, 0):
+            raise OSError(c.get_errno(), "KERN_PROCARGS2")
+        data = buf.raw[:size.value]
+        argc = int.from_bytes(data[:4], sys.byteorder)
+        if argc != 4:
+            return []
+        # argc、可执行文件路径、NUL 填充、argv；其后的环境变量不解码。
+        data = data[4:].partition(b"\0")[2].lstrip(b"\0")
+        args = data.split(b"\0", argc)[:argc]
+    else:
+        args = Path(f"/proc/{pid}/cmdline").read_bytes().rstrip(b"\0").split(b"\0")
+    return [os.fsdecode(arg) for arg in args]
+
+
+def read_pid(path):
+    try:
+        value = path.read_text().strip()
+    except FileNotFoundError:
+        return None
+    if not re.fullmatch(r"[1-9][0-9]{0,9}", value) or int(value) > 2**31 - 1:
+        raise ValueError(f"{path} 的 PID 为空或格式无效")
+    return int(value)
+
+
+def process_uid(pid):
+    """进程属主 uid；进程已不存在或查不到返回 None。"""
+    try:
+        out = subprocess.run(["ps", "-o", "uid=", "-p", str(pid)], capture_output=True, text=True, timeout=5).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return int(out) if out.isdigit() else None
+
+
+def hold_pid_matches(directory, pid):
+    """False 只表示进程不存在、argv 不匹配，或读不到 argv 且属主不是本用户。其余查询失败交给调用者保留账本。"""
+    try:
+        args = process_argv(pid)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        # 部分系统连不存在的 PID 也会拒绝读取 argv。getpgid 不发信号。
+        try:
+            os.getpgid(pid)
+        except ProcessLookupError:
+            return False
+        # 其他用户的进程读不到 argv（macOS 为 EINVAL）：属主不是本用户，必然不是本执行体。
+        uid = process_uid(pid)
+        if uid is not None and uid != os.getuid():
+            return False
+        raise
+    return (len(args) == 4 and bool(re.fullmatch(r"python(?:\d+(?:\.\d+)*)?", Path(args[0]).name, re.I))
+            and Path(args[1]).name == "codex_appserver.py" and args[2] == "serve"
+            and os.path.realpath(args[3]) == os.path.realpath(directory))
+
+
+def hold_process(directory, expected_pid=None, sig=None, *, verified=False):
+    try:
+        pid = read_pid(Path(directory) / "bridge.pid")
+        if pid is None or (expected_pid is not None and int(expected_pid) != pid):
+            return False
+        if not hold_pid_matches(directory, pid):
+            return False
+    except (OSError, ValueError):
+        if verified or sig is not None:
+            raise
+        return True  # 无法证明失联，保留原所有者。
+    if sig is not None:
+        # 核对 argv 与发送信号之间，进程仍有退出且 PID 被复用的竞态。
+        try:
+            os.kill(pid, sig)
+        except ProcessLookupError:
+            return False
+    return True
+
+
+def hold_round_alive(prefix, thread):
+    directory = prefix.parent / f"hold-{thread}"
+    try:
+        pid = read_pid(prefix.with_suffix(".pid"))
+    except (OSError, ValueError):
+        return hold_process(directory)
+    return pid is not None and hold_process(directory, pid)
+
+
 def enqueue_steer(directory, tname, message):
     """调用者持有 runs_lock；沿用原轮次执行配置，建齐新轮次再发布队列。"""
     directory = Path(directory)
@@ -425,10 +519,18 @@ def enqueue_steer(directory, tname, message):
         other = thread_file.read_text() if thread_file.exists() else Path(prefix).name
         if other == tname:
             continue
-        try:
-            os.kill(int(Path(prefix + ".pid").read_text()), 0)
-        except (OSError, ValueError):
-            continue
+        engine = mark.with_suffix(".engine")
+        if mark.name.startswith("run-") and (not engine.exists() or engine.read_text() == "codex"):
+            if not hold_round_alive(mark.with_suffix(""), other):
+                continue
+        else:
+            try:
+                pid = int(mark.with_suffix(".pid").read_text())
+                if pid <= 0:
+                    continue
+                os.kill(pid, 0)
+            except (OSError, ValueError, OverflowError):
+                continue
         raise ValueError(f"PR「{pr}」上线程 '{other}' 仍在跑：同一 PR 同时只准一条线程；引导保留，请等它结束再重发")
     n = max(run_numbers(directory), default=0) + 1
     prefix = directory / f"run-{n}"
@@ -456,7 +558,11 @@ def enqueue_steer(directory, tname, message):
                                 capture_output=True, text=True, check=True)
         files["wt-before"] = before.stdout
     for suffix, text in files.items():
-        Path(str(prefix) + "." + suffix).write_text(text, encoding="utf-8")
+        path = Path(str(prefix) + "." + suffix)
+        if suffix == "pid":
+            write_json(path, int(text))
+        else:
+            path.write_text(text, encoding="utf-8")
     # argv 的契约是执行器 argv（NUL 分隔），并不是原 foreman 命令。
     Path(str(prefix) + ".argv").write_bytes(("\0".join(
         ["python3", str(Path(__file__).resolve()), "run", str(prefix) + ".request.json"]) + "\0").encode())
@@ -474,6 +580,8 @@ def submit_steer(directory, tname, text, source_file, from_run):
     directory = Path(directory)
     hd = directory / f"hold-{tname}"
     with runs_lock(directory):
+        if from_run is not None and not hold_process(hd):
+            raise ValueError("常驻执行体已失联，不能从旧队列转引导")
         candidates = [n for n in run_numbers(directory)
                       if (directory / f"run-{n}.thread").is_file()
                       and (directory / f"run-{n}.thread").read_text() == tname
@@ -1038,8 +1146,8 @@ class Holder:
             try:
                 with open(path, encoding="utf-8") as fh:
                     req = json.load(fh)
-                cancelled = Path(req["out_rc"]).with_suffix(".cancelled") if req.get("out_rc") else None
-                if cancelled and cancelled.exists():
+                rc = Path(req["out_rc"]) if req.get("out_rc") else None
+                if rc and (rc.exists() or rc.with_suffix(".cancelled").exists()):
                     os.remove(path)
                     return None
                 write_json(Path(self.dir) / "active.json",
@@ -1130,9 +1238,8 @@ class Holder:
     def serve(self) -> int:
         cfg = self.cfg
         pid_path = os.path.join(self.dir, "bridge.pid")
-        with open(pid_path, "w", encoding="utf-8") as fh:
-            fh.write(str(os.getpid()))
-        (Path(self.dir) / "steer.pid").write_text(str(os.getpid()))
+        write_json(Path(self.dir) / "steer.pid", os.getpid())
+        write_json(pid_path, os.getpid())
 
         def on_term(signum, _frame):
             self.stop = True
@@ -1216,13 +1323,14 @@ class Holder:
             srv.log_event({"_fleet": "hold_released", "threadId": boot.thread_id})
             srv.close()
         finally:
-            for name in ("bridge.pid", "steer.pid", "active.json", "release"):
+            for name in ("steer.pid", "active.json", "release"):
                 try:
                     os.remove(os.path.join(self.dir, name))
                 except OSError:
                     pass
             with open(os.path.join(self.dir, "hold.rc"), "w", encoding="utf-8") as fh:
                 fh.write(str(rc))
+            Path(pid_path).unlink(missing_ok=True)  # 最后释放身份，续派才能重新占有该目录
         return rc
 
 
@@ -1349,6 +1457,15 @@ def probe(argv: list[str]) -> int:
 
 
 def main(argv: list[str]) -> int:
+    if argv and argv[0] in ("round-hold-alive", "hold-process", "hold-verified"):
+        try:
+            if argv[0] == "round-hold-alive":
+                return 0 if hold_round_alive(Path(argv[1]), argv[2]) else 1
+            sig = {"TERM": signal.SIGTERM, "KILL": signal.SIGKILL}[argv[3]] if len(argv) > 3 else None
+            return 0 if hold_process(argv[1], argv[2] if len(argv) > 2 else None, sig, verified=argv[0] == "hold-verified") else 1
+        except (OSError, ValueError) as exc:
+            print(f"foreman: 无法核实或发送信号失败（{argv[1]}）：{exc}", file=sys.stderr)
+            return 2
     if argv and argv[0] == "steer-submit":
         try:
             print(submit_steer(argv[1], argv[2], argv[3], argv[4], int(argv[5]) if argv[5] else None))
