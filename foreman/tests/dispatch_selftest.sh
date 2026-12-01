@@ -175,7 +175,7 @@ SH
      grep -q '本机 codex 线程在跑: 0 /' <<< "$out"; then
     ok "执行体失联后排队轮次显示 DEAD"
   else bad "执行体失联后排队轮次状态" "$out"; fi
-  expect_rc "执行体失联后 wait 立即异常返回" 1 "$F" wait lost-test --timeout 2 --interval 1 --no-report
+  expect_rc "执行体失联但未落 .lost 时 wait 不选成目标" 0 "$F" wait lost-test --timeout 2 --interval 1 --no-report
   make_hold_fixture "$dir" implement 2 "$unrelated_pid" here implement
   rm "$hd/queue/run-2.request.json"
   "$F" run lost-test --thread implement --prompt "$T/brief.md" --no-check --title takeover --detach >/dev/null
