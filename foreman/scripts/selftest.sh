@@ -1453,6 +1453,28 @@ nogit91_out="$(cd "$T/nogit-cleanup" && "$F" cleanup 91 --force 2>&1)"; nogit91_
 if [ "$nogit91_rc" -eq 0 ] && [ ! -e "$nogit91_dir" ] && ! kill -0 "$nogit91_pid" 2>/dev/null; then ok "非 git 票 cleanup --force 释放执行体并删除账本"; else bad "非 git 票 cleanup --force" "rc=$nogit91_rc $nogit91_out"; fi
 wait "$nogit91_pid" 2>/dev/null || true
 
+# 其他用户的进程复用 PID：用真实 pid 1（root）做夹具，不 mock、不发信号。
+(cd "$T/nogit-cleanup" && "$F" here 92 >/dev/null)
+other92_dir="$FOREMAN_HOME/projects/nogit-cleanup/issues/_nogit/92"
+make_hold_fixture "$other92_dir" implement 1 1 here implement
+other92_hold_rc=0; python3 "$SKILL_DIR/scripts/codex_appserver.py" hold-process "$other92_dir/hold-implement" >/dev/null 2>&1 || other92_hold_rc=$?
+if [ "$other92_hold_rc" -eq 1 ]; then ok "其他用户进程复用 PID 判为确定不是本执行体"; else bad "pid 1 夹具 hold-process 应返回 1" "rc=$other92_hold_rc"; fi
+other92_line="$(cd "$T/nogit-cleanup" && "$F" status 92 2>&1 | grep 'run#1' | head -1)"
+case " $other92_line " in *" DEAD "*) ok "其他用户进程复用 PID 的排队轮显示 DEAD" ;; *) bad "pid 1 夹具排队轮应为 DEAD" "$other92_line" ;; esac
+other92_out="$(cd "$T/nogit-cleanup" && "$F" cleanup 92 --force 2>&1)"; other92_rc=$?
+if [ "$other92_rc" -eq 0 ] && [ ! -e "$other92_dir" ]; then ok "其他用户进程复用 PID 时 cleanup 只清账本、不发信号"; else bad "pid 1 夹具 cleanup" "rc=$other92_rc $other92_out"; fi
+
+# 历史 DEAD 轮不让 wait 永远返回 1；带 .lost 的才算失败。
+(cd "$T/nogit-cleanup" && "$F" here 93 >/dev/null)
+dead93_dir="$FOREMAN_HOME/projects/nogit-cleanup/issues/_nogit/93"
+mkdir -p "$dead93_dir"; printf 'implement' > "$dead93_dir/run-1.thread"; : > "$dead93_dir/run-1.argv"
+(cd "$T/nogit-cleanup" && "$F" wait 93 --timeout 1 --no-report >/dev/null 2>&1); dead93_rc=$?
+if [ "$dead93_rc" -eq 0 ]; then ok "wait 不把无 .lost 的历史 DEAD 轮当失败"; else bad "历史 DEAD 轮 wait 应返回 0" "rc=$dead93_rc"; fi
+printf '常驻执行体失联' > "$dead93_dir/run-1.lost"
+(cd "$T/nogit-cleanup" && "$F" wait 93 --timeout 1 --no-report >/dev/null 2>&1); dead93_rc=$?
+if [ "$dead93_rc" -eq 1 ]; then ok "wait 对带 .lost 的 DEAD 轮返回 1"; else bad "带 .lost 轮 wait 应返回 1" "rc=$dead93_rc"; fi
+(cd "$T/nogit-cleanup" && "$F" cleanup 93 --force >/dev/null 2>&1) || true
+
 echo "== 角色与指定模型 =="
 expect_rejection() {
   local name="$1" message="$2" out rc

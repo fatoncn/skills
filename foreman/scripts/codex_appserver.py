@@ -443,6 +443,15 @@ def read_pid(path):
     return int(value)
 
 
+def process_uid(pid):
+    """进程属主 uid；进程已不存在或查不到返回 None。"""
+    try:
+        out = subprocess.run(["ps", "-o", "uid=", "-p", str(pid)], capture_output=True, text=True, timeout=5).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return int(out) if out.isdigit() else None
+
+
 def hold_pid_matches(directory, pid):
     """False 只表示进程不存在或 argv 不匹配。查询失败交给调用者保留账本。"""
     try:
@@ -454,6 +463,10 @@ def hold_pid_matches(directory, pid):
         try:
             os.getpgid(pid)
         except ProcessLookupError:
+            return False
+        # 其他用户的进程读不到 argv（macOS 为 EINVAL）：属主不是本用户，必然不是本执行体。
+        uid = process_uid(pid)
+        if uid is not None and uid != os.getuid():
             return False
         raise
     return (len(args) == 4 and bool(re.fullmatch(r"python(?:\d+(?:\.\d+)*)?", Path(args[0]).name, re.I))

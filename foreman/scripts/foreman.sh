@@ -2494,6 +2494,7 @@ EOF
     while IFS='|' read -r kind n; do
       [ -n "$kind" ] || continue
       f="$(issue_dir "$id")/$kind-$n"; st="$(call_state "$f")"
+      [ "$st" != DEAD ] || [ -f "$f.lost" ] || continue  # 无 .lost 的历史 DEAD 不选成目标（同 main）
       case "$st" in RUNNING|QUEUED|WAITING|CHECKING|CANCELLED|DEAD)
         targets[${#targets[@]}]="$id|$kind|$n"
         previous_states[${#previous_states[@]}]="$st"
