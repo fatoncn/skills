@@ -28,6 +28,7 @@ from pathlib import Path
 from appserver_identity import TurnIdentity
 from check_state import check_result
 from claude_events import event_rows as claude_event_rows, is_claude, scan_claude
+from antigravity_events import denied_summary, event_rows as agy_event_rows, is_antigravity, scan_antigravity
 
 # 越界命令探针：执行器侧靠角色文件（契约）约束，这里做事后检测，双保险。命中只是「需要编排者判断」，项目规则允许的由编排者放行。
 FORBIDDEN = [
@@ -117,6 +118,8 @@ def load(path: str):
 def detect_engine(events) -> str:
     if is_claude(events):
         return "claude"
+    if is_antigravity(events):
+        return "antigravity"
     for event in events:
         if event.get("jsonrpc") == "2.0" or event.get("_fleet"):
             return "appserver"
@@ -505,6 +508,8 @@ def scan(events, engine: str | None = None, role: str | None = None):
         return scan_appserver(events, role)
     if engine == "claude":
         return scan_claude(events, blank_state(), probe_forbidden, role)
+    if engine == "antigravity":
+        return scan_antigravity(events, blank_state(), probe_forbidden, role)
     return scan_pi(events, role)
 
 
@@ -523,8 +528,8 @@ def report(log_path: str, stderr_path: str | None, last_path: str | None = None,
     eng = state["engine"]
     codex_like = eng == "appserver"
 
-    marker = (state.get("claude_meta") or {}).get("marker") or {}
-    effective_role = role or (marker.get("role") if eng == "claude" else None)
+    marker = (state.get("claude_meta") or state.get("antigravity_meta") or {}).get("marker") or {}
+    effective_role = role or (marker.get("role") if eng in ("claude", "antigravity") else None)
     print(f"=== {eng} run 摘要 · {os.path.basename(log_path)}" + (f" · role={effective_role}" if effective_role else "") + " ===")
     if eng == "claude":
         print(f"session={state['id'] or '—'} model={state['model'] or '—'} effort={state['effort'] or '—'} "
@@ -532,12 +537,17 @@ def report(log_path: str, stderr_path: str | None, last_path: str | None = None,
               + (f" review_readonly={marker['review_readonly']}" if marker.get("review_readonly") else ""))
         if state.get("permission_mode") == "bypassPermissions":
             print("!FULL ⚠ 本轮使用完全权限（无沙箱、无审批）")
+    if eng == "antigravity":
+        print(f"conversation={state['id'] or '—'} model={state['model'] or '—'} sandbox_scope=none（agy 无法限制在工作目录内）")
+        print(f"!FULL ⚠ 本轮使用完全权限（无沙箱、无审批）。用户同意原话: {marker.get('full_access_reason') or '—'}")
     for note in state["notices"]:
         if note.startswith("⚠ 本轮使用完全权限"):
             print(note)
     dur = f"  用时={state['duration_ms'] // 1000}s" if state.get("duration_ms") else ""
     if eng == "claude":
         print(f"turns={state['turns']}  tools={state['tool_calls']}  files={len(visible_files)}" + dur)
+    elif eng == "antigravity":
+        print(f"turns={state['turns']}（会话累计）  tools={state['tool_calls']}  files={len(visible_files)}")
     else:
         label = "thread" if codex_like else "session"
         extra = f"  effort={state['effort']}" if state.get("effort") else ""
@@ -555,6 +565,10 @@ def report(log_path: str, stderr_path: str | None, last_path: str | None = None,
                       f"out={_usage_int(total, 'outputTokens', 'output_tokens')}")
     elif eng == "pi":
         print(f"cost=${state['cost']:.4f}  tokens={state['tokens']}")
+    elif eng == "antigravity":
+        print(f"tokens（会话累计，续跑时含此前各轮）: in={state['in_tokens']}  out={state['out_tokens']}  "
+              f"thinking={(state.get('antigravity_meta') or {}).get('thinking_tokens', 0)}  cache_read={state['cached_tokens']}  "
+              f"total={state['tokens']}   —— 订阅额度计费，无美元成本")
     else:
         print(f"tokens: in={state['in_tokens']} (cached {state['cached_tokens']})  "
               f"out={state['out_tokens']}  total={state['tokens']}")
@@ -583,6 +597,10 @@ def report(log_path: str, stderr_path: str | None, last_path: str | None = None,
             summary = (state.get("claude_meta") or {}).get("turn_summary") or {}
             blockers.append("没有 result：可能超时被杀、被中断或协议错误"
                             f"（raw_rc={summary.get('raw_rc', '未知')}）")
+        elif eng == "antigravity":
+            summary = (state.get("antigravity_meta") or {}).get("turn_summary") or {}
+            blockers.append("没有 agy 的 result 事件：可能没起跑（锁 / 进程 / 同意被拒）、超时被杀或被中断"
+                            f"（foreman rc={summary.get('rc', '未知')} {summary.get('subtype') or ''}：{summary.get('terminal_reason') or '—'}）")
         else:
             blockers.append("会话没有正常结束（无 agent_settled）：可能超时被杀、崩溃或被中断")
     if state["errors"]:
@@ -605,6 +623,10 @@ def report(log_path: str, stderr_path: str | None, last_path: str | None = None,
         blockers.append(f"自动审查拒绝了 {len(state['auto_reviews'])} 次沙箱外动作（看它有没有绕路）")
     if state["questions"]:
         blockers.append(f"执行者向编排者提了 {len(state['questions'])} 个问题（看是否用了兜底答复）")
+    denied = (state.get("antigravity_meta") or {}).get("denied_actions")
+    if denied:
+        blockers.insert(0, f"软拒绝，整轮已取消：headless 下需要审批的动作被自动拒绝（{denied_summary(denied)}），response 为空；"
+                           "之后的 tool DONE 事件不代表已执行，实际改动以 git 为准")
     if state.get("permission_denials"):
         blockers.append(f"result.permission_denials 非空（{len(state['permission_denials'])} 条）")
 
@@ -668,7 +690,8 @@ def report(log_path: str, stderr_path: str | None, last_path: str | None = None,
         for kind, path in outside[:40]:
             print(f"  {kind:<8} {path}")
     if visible_files:
-        print("\n--- 模型直接改动的文件（不含它经 shell 改的）---")
+        print("\n--- 尝试写入的文件（agy 的写文件工具调用，不保证已落盘；实际改动以 git 为准）---" if eng == "antigravity"
+              else "\n--- 模型直接改动的文件（不含它经 shell 改的）---")
         for kind, path in visible_files[:40]:
             print(f"  {kind:>6}  {path}")
         if len(visible_files) > 40:
@@ -769,6 +792,8 @@ def event_rows(events, engine: str | None = None):
     """事件流共用的一行摘要；tail 与 wait 进展都从这里取。"""
     if engine == "claude" or is_claude(events):
         return claude_event_rows(events)
+    if engine == "antigravity" or is_antigravity(events):
+        return agy_event_rows(events)
     rows = []
     for event in events:
         foreman = event.get("_fleet")
@@ -1338,7 +1363,7 @@ def listing(issues_home: str) -> int:
                 cost += state["cost"]
             else:
                 cost += state["cost"]
-            engines.append({"appserver": "a", "pi": "p", "claude": "l"}.get(state["engine"], "?"))
+            engines.append({"appserver": "a", "pi": "p", "claude": "l", "antigravity": "g"}.get(state["engine"], "?"))
             last = "ok" if state["settled"] and not state["errors"] else "CHECK"
         spend = f"${cost:.3f}" if cost else ""
         if cx_tokens:
@@ -1361,7 +1386,7 @@ def listing(issues_home: str) -> int:
     print("  ".join("-" * w for w in widths))
     for row in rows:
         print(line(row))
-    print("\nruns 列每字符代表一轮: a=codex app-server, p=pi, l=claude, ?=未知（按轮次顺序）")
+    print("\nruns 列每字符代表一轮: a=codex app-server, p=pi, l=claude, g=antigravity, ?=未知（按轮次顺序）")
     print("codex 走 ChatGPT 订阅额度，没有美元成本，只计 token。")
     print("\n--- 票 → 线程（角色 / 引擎 / 轮次）---")
     print("\n".join(thread_rows))
@@ -1430,7 +1455,7 @@ if __name__ == "__main__":
         sys.exit(0)
     if not argv:
         print(
-            "用法: summarize.py [--engine appserver|pi|claude] [--role closeout] <run.jsonl> [run.stderr] [run.last.md]\n"
+            "用法: summarize.py [--engine appserver|pi|claude|antigravity] [--role closeout] <run.jsonl> [run.stderr] [run.last.md]\n"
             "      summarize.py --list <issues-dir>\n"
             "      summarize.py --final <run.jsonl>    # 只吐交付报告\n"
             "      summarize.py --tail <run.jsonl> [N] # 最近 N 个 item 级事件\n"

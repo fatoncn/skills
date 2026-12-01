@@ -93,6 +93,7 @@ else:
 PY
 chmod +x "$T/fake-codex"
 ln -s "$SKILL_DIR/tests/claude_replay.py" "$T/bin/claude"
+ln -s "$SKILL_DIR/tests/antigravity_replay.py" "$T/bin/agy"   # 假 agy 排在 PATH 最前：自测里任何路径都碰不到真 agy
 ln -s "$F" "$T/bin/foreman.real"; ln -s foreman.real "$T/bin/foreman"   # 模拟加到 PATH：两跳、第二跳是相对目标
 pass=0; fails=()
 ok()   { pass=$((pass+1)); echo "  [OK]  $1"; }
@@ -1573,6 +1574,9 @@ else
   bad "run 模型同意留痕" "rc=$model_rc"
 fi
 expect_grep "run 报告展示用户同意原话" "本轮模型的用户同意原话: x" "$F" report role-model 5
+
+source "$SKILL_DIR/tests/antigravity_selftest.sh"
+antigravity_selftest
 
 echo
 echo "通过 $pass 项，失败 ${#fails[@]} 项${fails[@]:+：}"; for f in "${fails[@]:-}"; do [ -n "$f" ] && echo "  - $f"; done

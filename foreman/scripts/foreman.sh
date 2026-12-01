@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # foreman — 机械动作层：项目规则、worktree 生命周期、执行器调用、日志解析、验证命令。
 # 所有判断（拆任务、写任务书、验收）都在 SKILL.md 里由编排者做，不在这里。
-# 默认执行器是 codex（app-server 协议）；claude 为 Claude Code CLI 非交互引擎；pi 可选。
+# 默认执行器是 codex（app-server 协议）；claude 为 Claude Code CLI 非交互引擎；pi 可选；antigravity 为反重力 agy beta（只接实现角色，显式指定）。
 set -euo pipefail
 
 # 派发的读者可随时关闭管道。转发失败后继续排空，让写账本的进程跑到交接点。
@@ -28,6 +28,7 @@ SCRIPT_PATH="$SKILL_DIR/scripts/foreman.sh"
 ASSETS_DIR="$SKILL_DIR/assets"
 PY_APPSERVER="$SKILL_DIR/scripts/codex_appserver.py"
 PY_CLAUDE="$SKILL_DIR/scripts/claude_code.py"
+PY_ANTIGRAVITY="$SKILL_DIR/scripts/antigravity.py"
 PY_SUMMARIZE="$SKILL_DIR/scripts/summarize.py"
 PY_CONFIG="$SKILL_DIR/scripts/project_config.py"
 
@@ -165,6 +166,13 @@ concurrency = 20
 # Claude Code 使用独立订阅池；按本机所有项目的 claude 活进程计数。
 concurrency = 3
 
+[engines.antigravity]
+# 反重力 agy（beta）：只接 implement 角色，必须 run --engine antigravity 显式指定；整机同一时间最多 1 个 agy（含你自己开的）。
+# agy 无法把写入限制在工作目录内，每轮都是完全权限：必须有用户同意原话，二选一——
+#   本次 run --full-access "<原话>"；或在这里写本机同意（用户明确同意后才写，值是原话；[roles.implement].full_access 不算数）。
+# full_access_consent = "<用户原话>"
+# bin = "/path/to/agy"   # agy 不在 PATH 上时指定；环境变量 FOREMAN_AGY_BIN 优先
+
 # 角色分工（跨项目）：按活分档，每个角色 = 执行器 + 模型 + 推理档 + 角色文件。
 # 三个参考角色 implement / review / mechanical 都必需（foreman setup --confirm 会查）；再多的自己起名，foreman run --role <名> 取用。
 # 模型和默认推理档与通用编排指导的角色表一致。派发可按难度调整推理档。
@@ -183,6 +191,10 @@ effort = "medium"
 [roles.implement.claude]
 model = "claude-sonnet-5-5"
 effort = "medium"
+
+[roles.implement.antigravity]
+# 档位写在 slug 里，没有 effort（agy 的 --model 与 --effort 冲突）
+model = "gemini-4-neon-high"
 
 [roles.review]
 # 对抗性复审：只看 diff，挑破坏项目约定 / 仓库约定 / 最佳实践的地方，只提意见编排者拍板；foreman review 用，只读沙箱。硬规矩：复审永远开新线程，绝不沿用实现的会话
@@ -328,6 +340,7 @@ PY2
 # 角色 → 执行器 / 模型 / 推理档：项目 foreman.toml 的 [roles.<名>] 优先，其次全局 config.toml；都没有就是未定义
 role_cfg() { local v; v="$(cfg_opt "roles.$1.$2")"; if [ -n "$v" ]; then printf '%s' "$v"; else gcfg "roles.$1.$2" ""; fi; }
 claude_role_cfg() { role_cfg "$1" "claude.$2"; }
+antigravity_cfg() { local v; v="$(cfg_opt "engines.antigravity.$1")"; [ -n "$v" ] || v="$(gcfg "engines.antigravity.$1" "")"; printf '%s' "$v"; }
 role_defined() { [ -n "$(role_cfg "$1" model)" ]; }
 require_role() { role_defined "$1" || die "角色 '$1' 未定义。在 $GLOBAL_TOML 的 [roles.$1] 里定义 engine / model / effort（跨项目），或在 $PROJECT_TOML 里覆盖"; }
 
@@ -400,6 +413,20 @@ active_claude_runs() {
   printf '%s' "$(printf '%s
 ' $seen | sort -u | grep -c .)"
 }
+active_antigravity_runs() {  # 本机所有项目里仍在跑的 antigravity 轮次（整机上限固定 1）
+  local d f seen=""
+  for d in "$FOREMAN_ROOT"/projects/*/issues/*/*; do
+    [ -f "$d/meta.json" ] || continue
+    for f in "$d"/run-*.pid; do
+      [ -f "$f" ] || continue
+      [[ "${f##*/}" =~ ^run-[0-9]+\.pid$ ]] || continue
+      [ "$(cat "${f%.pid}.engine" 2>/dev/null || true)" = "antigravity" ] || continue
+      [ -f "${f%.pid}.rc" ] && continue
+      kill -0 "$(cat "$f")" 2>/dev/null && seen="$seen $(cat "$f")"
+    done
+  done
+  printf '%s' "$(printf '%s\n' $seen | sort -u | grep -c .)"
+}
 concurrency_limit() { local l; l="$(cfg_opt engines.concurrency)"; [ -n "$l" ] || l="$(gcfg engines.concurrency 20)"; printf '%s' "$l"; }  # 项目覆盖 > 本机默认
 claude_concurrency_limit() { local l; l="$(cfg_opt engines.claude.concurrency)"; [ -n "$l" ] || l="$(gcfg engines.claude.concurrency 3)"; printf '%s' "$l"; }
 require_concurrency_slot() {  # 派发前调用；只对 codex 系执行器
@@ -413,6 +440,11 @@ require_claude_slot() {
   if [ "$running" -ge "$limit" ]; then
     die "本机并发已达上限：$running 个 claude 线程在跑（所有项目合计），上限 ${limit}。先 foreman wait，或改 [engines.claude] concurrency"
   fi
+}
+
+require_antigravity_slot() {  # 友好预检；真正的保证是桥里的全机锁
+  local running; running="$(active_antigravity_runs)"
+  [ "$running" -lt 1 ] || die "整机同一时间最多 1 个 antigravity 轮次：已有 $running 个在跑（所有项目合计）。先 foreman wait 等它结束（agy 已知 bug #1884：并发启动会接管别的会话）"
 }
 
 issue_dir() { printf '%s/%s' "$ISSUES_DIR" "$1"; }
@@ -1217,7 +1249,7 @@ PY
 }
 
 specified_role_model() {
-  if [ "$2" = claude ]; then claude_role_cfg "$1" model; else role_cfg "$1" model; fi
+  case "$2" in claude) claude_role_cfg "$1" model ;; antigravity) role_cfg "$1" antigravity.model ;; *) role_cfg "$1" model ;; esac
 }
 require_model_consent() { # <覆盖模型> <指定模型> <用户原话>
   [ -z "$1" ] || [ "$1" = "$2" ] || [[ "$3" = *[![:space:]]* ]] ||
@@ -1264,7 +1296,7 @@ cmd_run() {
       *) [ -z "$issue" ] && issue="$1" || die "run: 多余参数 $1"; shift ;;
     esac
   done
-  [ -n "$issue" ] || die "用法: foreman run <票 id> --role <名> --prompt <file> [--thread <线程名>] [--closeout] [--engine codex|pi|claude] [--model m] [--model-consent \"<原话>\"] [--effort e] [--detach] [--timeout 1800] [--no-check] [--writable <dir>] [--context <file>] [--full-access \"<原话>\"]"
+  [ -n "$issue" ] || die "用法: foreman run <票 id> --role <名> --prompt <file> [--thread <线程名>] [--closeout] [--engine codex|pi|claude|antigravity] [--model m] [--model-consent \"<原话>\"] [--effort e] [--detach] [--timeout 1800] [--no-check] [--writable <dir>] [--context <file>] [--full-access \"<原话>\"]"
   [ -n "$prompt_file" ] || die "必须给 --prompt <file>"
   [ -f "$prompt_file" ] || die "prompt 文件不存在: $prompt_file"
   # 完全权限的口子：只有用户在本会话明确要求时才用，且必须把用户原话作为理由传进来（进日志、进摘要横幅）。
@@ -1317,8 +1349,17 @@ cmd_run() {
     [ -n "$role" ] || role="implement"
   fi
   local rf_role; rf_role="$role"
+  local engine_arg="$engine"
   [ -n "$engine" ] || engine="$(role_cfg "$role" engine)"; [ -n "$engine" ] || engine="$(cfg engines.default codex)"
-  case "$engine" in codex|pi|claude) ;; *) die "run: --engine 只能是 codex / pi / claude（收到 '$engine'）" ;; esac
+  case "$engine" in codex|pi|claude|antigravity) ;; *) die "run: --engine 只能是 codex / pi / claude / antigravity（收到 '$engine'）" ;; esac
+  # antigravity（beta）只在显式 --engine antigravity 或续已有 antigravity 线程时用；其余路径一律明确拒绝，不留半通的路
+  if [ "$engine" = "antigravity" ]; then
+    [ -n "$engine_arg" ] || [ "$rec_engine" = "antigravity" ] || die "run: antigravity 是 beta 引擎，必须显式 --engine antigravity（不会从角色配置或默认引擎里选中）"
+    [ "$role" = "implement" ] || die "run: antigravity beta 只接 implement 角色（收到 role=${role}）"
+    [ -z "$effort$thinking$max_turns$max_budget_usd" ] || die "run: antigravity 不接 --effort / --thinking / --max-turns / --max-budget-usd（档位写在模型名里，agy 的 --effort 与 --model 冲突）"
+    [ -z "$writable" ] || die "run: antigravity 没有工作目录隔离，--writable 没有意义"
+    [ -n "$wt" ] || die "run: antigravity 必须在 PR 工作树里跑（本轮没有工作目录；先 bootstrap / here）"
+  fi
   local specified_model; specified_model="$(specified_role_model "$role" "$engine")"
   require_model_consent "$model" "$specified_model" "$model_consent"
   require_role "$role"
@@ -1334,6 +1375,17 @@ cmd_run() {
     [ -n "$max_budget_usd" ] || max_budget_usd="$(cfg claude.max_budget_usd 5)"
     case "$max_turns" in ''|*[!0-9]*|0) die "run: --max-turns 必须是正整数" ;; esac
     python3 -c 'import sys; assert float(sys.argv[1]) > 0' "$max_budget_usd" 2>/dev/null || die "run: --max-budget-usd 必须是正数"
+  elif [ "$engine" = "antigravity" ]; then
+    [ -n "$model" ] || die "角色 ${role} 没有 antigravity 档位，在 [roles.${role}.antigravity] 配 model"
+    # agy 无法限制在工作目录内：必须有用户同意原话（run --full-access，或本机 [engines.antigravity] full_access_consent）。
+    # [roles.implement].full_access 只对 codex 生效，不算数。
+    if [ "$full_access" -eq 0 ]; then
+      full_access_reason="$(antigravity_cfg full_access_consent)"
+      [[ "$full_access_reason" = *[![:space:]]* && "$full_access_reason" != true && "$full_access_reason" != false ]] ||
+        die "run: antigravity 无法把写入限制在工作目录内，每轮都是完全权限，必须有用户同意原话：run --full-access \"<原话>\"，或本机配置 [engines.antigravity] full_access_consent"
+      full_access=1
+      echo "!! 本轮按本机配置里的用户同意使用完全权限（无沙箱、无审批）。原话记录: $full_access_reason" >&2
+    fi
   else
     [ -n "$effort" ] || effort="$(role_cfg "$role" effort)"
   fi
@@ -1357,6 +1409,7 @@ cmd_run() {
   printf '%s' "$PR_NAME" > "$DISPATCH_STEM.pr"
   printf '%s' "$engine" > "$DISPATCH_STEM.engine"
   [ "$engine" != claude ] || require_claude_slot
+  [ "$engine" != antigravity ] || require_antigravity_slot
   local orig_prompt; orig_prompt="$(python3 -c 'import os,sys; print(os.path.abspath(sys.argv[1]))' "$prompt_file")"
   if [ "$closeout" -eq 1 ]; then
     # 收尾轮：prompt = 收尾阶段契约（skill 持有，只给实现者）+ 编排者写的收尾任务书
@@ -1463,7 +1516,25 @@ EOF
       echo "    cwd=$PROJECT_ROOT  PR=${PR_NAME:-无}  工作目录=${wt:-无}  timeout=${timeout}s"
       stage_call "$dir" run "$n" "$wt" "$timeout" "" claude -- python3 "$PY_CLAUDE" run "$dir/run-$n.request.json"
       ;;
-    *) die "run: --engine 只能是 codex / pi / claude（收到 '$engine'）" ;;
+    antigravity)
+      local role_file thread thread_json
+      role_file="$(role_prompt_file "$rf_role")"
+      assemble_dev_instructions "$role_file" "$issue" "$extra_ctx" "$dir/run-$n.dev.md" 1
+      thread="$(thread_get "$issue" "$tname" ref)"
+      if [ -n "$thread" ]; then thread_json="$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$thread")"; else thread_json=null; fi
+      local how="新开"; [ -z "$thread" ] || how="续 ${thread:0:8}…"
+      echo "==> antigravity run #$n  issue=$issue  线程=$tname role=$role$([ "$closeout" -eq 1 ] && echo '(收尾)')  ${how}  model=$model  !!完全权限（无沙箱）"
+      write_request "$dir/run-$n.request.json" \
+        "issue=$issue" "thread=$tname" "role=$role" "model=$model" \
+        "prompt_path=$prompt_file" "dev_instructions_path=$dir/run-$n.dev.md" \
+        "cwd=$PROJECT_ROOT" "work_dir=$wt" "conversation_id=@json:$thread_json" "timeout=@json:$timeout" \
+        "user_explicitly_approved_full_access=@json:true" "full_access_reason=$full_access_reason" \
+        "closeout=@json:$([ "$closeout" -eq 1 ] && echo true || echo false)" "lock_path=$FOREMAN_ROOT/antigravity.lock" "agy_bin=$(antigravity_cfg bin)" \
+        "jsonl_path=$dir/run-$n.jsonl" "stderr_path=$dir/run-$n.stderr" "last_path=$dir/run-$n.last.md" "meta_path=$dir/meta.json"
+      echo "    cwd=$wt  PR=${PR_NAME:-无}  timeout=${timeout}s"
+      stage_call "$dir" run "$n" "$wt" "$timeout" "" antigravity -- python3 "$PY_ANTIGRAVITY" run "$dir/run-$n.request.json"
+      ;;
+    *) die "run: --engine 只能是 codex / pi / claude / antigravity（收到 '$engine'）" ;;
   esac
 
   prepare_auto_check "$dir/run-$n" "$role" "$no_check"
@@ -1522,6 +1593,7 @@ cmd_review() {
   init_repo_context; require_git; require_project; require_issue "$issue"
   require_roles_confirmed
   [ -n "$engine" ] || engine="$(role_cfg review engine)"; [ -n "$engine" ] || engine="$(cfg engines.default codex)"
+  [ "$engine" != "antigravity" ] || die "review: antigravity 是 beta 引擎，只接实现角色，复审请用 codex / claude / pi"
   case "$engine" in codex|pi|claude) ;; *) die "review: --engine 只能是 codex / pi / claude（收到 '$engine'）" ;; esac
   local specified_model; specified_model="$(specified_role_model review "$engine")"
   require_model_consent "$model" "$specified_model" "$model_consent"
@@ -1760,6 +1832,7 @@ cmd_steer() {
   fi
   init_repo_context; require_project; require_issue "$issue"
   local dir thread_engine; dir="$(issue_dir "$issue")"; thread_engine="$(thread_get "$issue" "$tname" engine)"
+  [ "$thread_engine" != "antigravity" ] || die "steer: antigravity（beta）不支持 steer：当前轮无法注入，把要补充的内容写进下一轮 run 的任务书"
   if [ "$thread_engine" = "claude" ]; then
     [ -z "$from" ] || die "claude 引擎没有当前轮注入；--from-queue 只用于 codex 常驻执行体"
     [ -z "$file" ] || text="$(cat "$file")"
@@ -2441,7 +2514,7 @@ EOF
   [ "$any" -eq 1 ] || echo "（没有本机制下的会话记录；历史轮次用 list 看）"
   echo "状态: RUNNING 在跑（主用时从本轮派发、即 request 写入账本起算，QUEUED→RUNNING 不归零）| WAITING 执行者在等编排者回答（foreman questions / answer）| CHECKING 自动 check 中 | DONE 结束（看 rc）| QUEUED 在常驻执行体队列里等上一轮 | ENGINE_DOWN 执行器不可用（404 / 5xx / 额度 / 登录）→ 告知用户 | THREAD_BUSY 线程被桌面端占着 → 关掉再续，急就 release 后 run --role <角色> --thread <新名> 另起 | DEAD 进程消失且无完成标记=按失败处理"
   local hd hid; for hd in "$ISSUES_DIR"/*/hold-*; do [ -e "$hd/bridge.pid" ] && hold_alive "$hd" || continue; hid="$(basename "$(dirname "$hd")")"; echo "HOLD   $hid  线程「$(basename "$hd" | sed 's/^hold-//')」由常驻执行体占着（pid $(cat "$hd/bridge.pid" 2>/dev/null || echo '?')；桌面端此时打不开它；foreman release $hid 释放）"; done
-  echo "本机 codex 线程在跑: $(active_codex_runs) / 上限 $(concurrency_limit) | claude: $(active_claude_runs) / 上限 $(claude_concurrency_limit)"
+  echo "本机 codex 线程在跑: $(active_codex_runs) / 上限 $(concurrency_limit) | claude: $(active_claude_runs) / 上限 $(claude_concurrency_limit) | antigravity: $(active_antigravity_runs) / 上限 1"
 }
 
 wait_rc_reason() {
@@ -3089,6 +3162,17 @@ list_round_states() {
 
 # ---------- doctor ----------
 
+doctor_antigravity() {  # 随 doctor_claude 一起打印；agy 不会被执行任何会扣额度的命令
+  echo; echo "--- antigravity（beta，只接 implement，显式 --engine antigravity）---"
+  local agy="${FOREMAN_AGY_BIN:-$(antigravity_cfg bin)}"; [ -n "$agy" ] || agy="$(command -v agy || true)"
+  if [ -n "$agy" ]; then echo "agy:     $agy → $("$agy" --version 2>&1 | head -1)"; else echo "  （没找到 agy；不用反重力可忽略）"; fi
+  if [ -n "$(antigravity_cfg full_access_consent)" ]; then echo "  [OK]  已配置 full_access_consent（本机同意）"
+  else echo "  [--]  未配置 full_access_consent（每次 run 需带 --full-access \"<原话>\"）"; fi
+  [ -n "$(role_cfg implement antigravity.model)" ] && echo "  [OK]  [roles.implement.antigravity] 已配 model" || echo "  [!!]  缺 [roles.implement.antigravity] model"
+  local live; live="$(python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import antigravity; print(len(antigravity.live_agy_processes()))' "$SKILL_DIR/scripts" 2>/dev/null || echo '?')"
+  echo "  存活的 agy CLI 进程: ${live}（大于 0 时 antigravity 轮次拒绝起跑）  并发池: $(active_antigravity_runs) / 上限 1"
+}
+
 doctor_claude() (
   local wt="${1:-${MAIN_REPO:-${PROJECT_ROOT:-$PWD}}}"
   echo; echo "--- claude ---"
@@ -3126,6 +3210,7 @@ PY
   else
     echo "  [!!]  Claude settings / MCP 静态校验失败: $(printf '%s' "$meta" | tail -1)"
   fi
+  doctor_antigravity
 )
 
 cmd_doctor() {
@@ -3215,7 +3300,7 @@ cmd_doctor() {
 
 usage() {
   cat <<'EOF'
-foreman <command>            执行器: codex（默认，app-server）| claude（Claude Code 非交互）| pi（可选）。
+foreman <command>            执行器: codex（默认，app-server）| claude（Claude Code 非交互）| pi（可选）| antigravity（反重力 agy，beta）。
 
   setup [--codex-home shared|isolated] [--confirm]        本机一次：生成/查看跨项目的角色分工与并发上限（~/.foreman/config.toml）；（同时把五份角色文件样例拷到 ~/.foreman/roles/）
                            和用户确认后 --confirm 打标记，标记没打之前 run / review 拒绝派活
@@ -3231,7 +3316,7 @@ foreman <command>            执行器: codex（默认，app-server）| claude�
   硬规矩: 线程 cwd 永远 = 项目根（编排者的工作目录），worktree / 交付目录写进每轮 prompt 顶部的「本轮位置」；
           沙箱：复审 read-only（只看 diff）；其余角色（实现 / 轻活 / 调研 / 验收）workspace-write；审批默认「替我审批」(on-request + auto_review)。
           完全权限只有一个口子: run --full-access "<用户明确要求的原话>"（无沙箱无审批，原话进日志与摘要横幅；review 没有这个口子）
-  run <id> --role <名> --prompt <f> [--title <线程名内容>] [--thread <名>] [--closeout] [--engine codex|pi|claude] [--model m] [--model-consent "<原话>"] [--effort e]
+  run <id> --role <名> --prompt <f> [--title <线程名内容>] [--thread <名>] [--closeout] [--engine codex|pi|claude|antigravity] [--model m] [--model-consent "<原话>"] [--effort e]
            [--detach] [--timeout 1800] [--no-check] [--writable <dir>] [--context <f>] [--question-timeout s]
            [--max-turns n] [--max-budget-usd usd]
            [--full-access "<用户要求原话>"]
@@ -3243,6 +3328,8 @@ foreman <command>            执行器: codex（默认，app-server）| claude�
                            --model 偏离指定模型须经用户同意，用 --model-consent 记录原话；--effort 可调
                            写码角色 rc=0 后自动 detached 跑 check；--no-check 只跳过本轮
                            codex 与 claude 使用独立并发池；claude 档位来自 [roles.<名>.claude]，池上限来自 [engines.claude] concurrency（默认 3）
+                           antigravity（beta）：只接 implement、必须显式 --engine antigravity；无沙箱，需 --full-access "<原话>" 或本机 [engines.antigravity] full_access_consent；
+                           整机同一时间最多 1 个 agy（含你自己开的）；不接 --effort / steer / review
   review <id> [--prompt REVIEW.md] [--out 报告文件] [--title <内容>] [--engine codex|claude|pi] [--model m] [--model-consent "<原话>"] [--effort e] [--detach] [--timeout 1800]
                            对抗性复审：只读沙箱、新线程（ephemeral）、就地审，挑破坏项目 / 仓库约定与最佳实践的地方，只提意见编排者拍板；--prompt 给需求口径；pi 档一次性副本
   steer <id> [--thread <名>] (<文本> | --file <f> | --from-queue N)
@@ -3262,7 +3349,7 @@ foreman <command>            执行器: codex（默认，app-server）| claude�
   gc [--project <名>] [--idle-hours N] [--force]    批量预览或回收闲置 worktree
   cleanup <id> --force [--keep-branch] [--discard-unpushed]   删 worktree 与分支（未提交 / 未推送都会拒绝）
 
-环境变量: FOREMAN_HOME（默认 ~/.foreman） FOREMAN_CODEX_HOME（默认 $FOREMAN_HOME/codex-home） FOREMAN_CODEX_BIN
+环境变量: FOREMAN_HOME（默认 ~/.foreman） FOREMAN_CODEX_HOME（默认 $FOREMAN_HOME/codex-home） FOREMAN_CODEX_BIN FOREMAN_AGY_BIN
 注意: codex 走 ChatGPT 订阅额度，和你自己开 Codex 抢同一份配额；并发上限：项目 foreman.toml 的 engines.concurrency，缺省本机 config.toml 的默认。
 EOF
 }

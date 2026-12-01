@@ -34,7 +34,7 @@ skill 以**仓库内的票**为工作单位；票下挂若干线程；每条线�
 | **PR** | 票下若干个，每个 = 一个 worktree + 一条分支 + 一个基线（`here` 登记的检出也算一个）。是框架对编排者的约束，线程感觉不到它 | `bootstrap <id> --pr <名>` 建，`cleanup <id> --pr <名>` 删；只有一个时各命令不用 `--pr` |
 | **线程** | 票下若干条。建立时绑定角色 + 引擎，记引擎内引用和轮次；cwd 永远是项目根，每轮针对票下的一个 PR 干活（`--pr`）；默认按角色命名，`--thread <名>` 另起，同角色可多条 | `run` 开或续，`review` 开复审线程，`threads <id>` 查 |
 | **角色** | 线程干什么活、用什么档位：implement / review / mechanical 必需，再多的自定；每个角色一份角色文件（契约） | 本机 `~/.foreman/config.toml`，项目可覆盖 |
-| **引擎** | 线程属于且只属于一个：codex（app-server）/ claude（Claude Code CLI，beta）/ pi | 角色默认引擎，`--engine` 只在新开线程时可指定；codex / claude 各用独立并发池 |
+| **引擎** | 线程属于且只属于一个：codex（app-server）/ claude（Claude Code CLI，beta）/ antigravity（反重力 agy，beta，只接 implement）/ pi | 角色默认引擎，`--engine` 只在新开线程时可指定；codex / claude 各用独立并发池 |
 
 脚本强制的几条：**跨引擎绝不共用一条线程**；**线程角色不中途换**（续线程时角色、引擎自动取记录，显式给的不一致直接拒绝，要换就 `--thread` 另起）；实现与收尾续同一条线程；复审永远新线程；PR 之间不共用目录；**同一 PR 同时只跑一条线程**（另一条还在跑就拒绝派发）。**真源是另一回事**：真源是需求从哪来（issue、文档、用户口径），写在任务书首段和 PR 描述里；票只把一份活和它的目录、分支、线程绑在一起。
 
@@ -201,7 +201,30 @@ HEAD 已进入 `origin/<base>` 时一律按「无新提交」判断，跳过 PR 
 - Claude 的 `steer` 只排到下一轮 `run`，不中断或谎报已注入当前进程。
 - Claude 复审只读是 Read / Glob / Grep 工具级，不是 OS 级只读。
 - 用户 MCP 的远程写不在本地 Bash / 文件事件探针观测面。
-- `listing` 图例含 `l = claude`，因新引擎字符增加而与旧版表头不同。
+- `listing` 图例含 `l = claude`、`g = antigravity`，因新引擎字符增加而与旧版表头不同。
+
+## antigravity（反重力）beta 引擎
+
+Google Antigravity 官方 CLI `agy` 的接入，试点范围只有实现角色。行为依据是 2026-12-01 在本机对 agy 1.5.20 的实测（见 CHANGELOG 1.5.45）。
+
+**怎么用**
+
+- 只接 `implement`，只在显式 `foreman run <id> --role implement --engine antigravity --prompt f` 时使用（或续已有的 antigravity 线程）；角色配置和默认引擎不会选中它。`review`、其他角色、`steer`、`--effort` / `--thinking` / `--max-turns` / `--max-budget-usd` / `--writable` 一律明确拒绝。
+- 模型来自 `[roles.implement.antigravity] model`（默认 `gemini-4-neon-high`，档位写在模型名里，所以没有 `--effort`）；`--model` 偏离要 `--model-consent`，和其他引擎一致。
+- **无沙箱，必须有用户同意原话**：agy 没法把写入限制在工作目录内。二选一：本次 `run --full-access "<原话>"`，或本机 `[engines.antigravity] full_access_consent = "<原话>"`。`[roles.implement].full_access = true` 不算（它只对 codex 生效）。同意原话写进 `run-N.full-access`，`status` 显示 `!FULL`，`report` 横幅展示原话。仓库模板不预置同意。
+- **整机同一时间最多 1 个 agy**：已知 bug google-antigravity/antigravity-cli#1884，并发启动 `agy -p` 会接管别的进程正在跑的会话、失控扣额度。桥起跑前拿 `$FOREMAN_HOME/antigravity.lock`（拿不到直接失败，不排队），再查本机有没有别的 agy CLI 进程（命令行含 `/antigravity-cli/`，用户自己开的交互式 agy 也算），有就拒绝并提示先关掉。`run` 另有一道友好预检（`status` 末行显示 antigravity 并发 / 上限 1）。
+- 成功只看 agy 的 `result` 事件：`status == SUCCESS`、无 `denied_actions`、`conversation_id` 与 `response` 非空，**不看 agy 退出码**。rc 映射：0 成功；1 agy 跑了但失败（含软拒绝、print_timeout、被中断、无 result）；3 未开跑（锁 / 进程 / 同意 / 空 conversation_id）；143 被 foreman 超时或终止（桥向 agy 进程组发 SIGTERM，宽限期后 SIGKILL，不留孤儿）。
+- 续跑：线程 id 就是 `conversation_id`，下一轮自动带 `--conversation`；`usage` / `num_turns` 是整段会话的累计值，报告里标「会话累计」。每轮都会重新带上角色文件与批次背景（agy 没有 system prompt 参数，拼在 prompt 前面）。
+
+**已知限制**
+
+- 无工作目录隔离；agy 完全权限，本轮越界只能靠 `report` 事后探针（写文件工具的路径、`run_command` 命令行）和 git 核对。
+- 工作区 `AGENTS.md` 和全局 skills 自动加载，每轮固定约 1.5 万输入 token 的开销；关不掉。
+- 会话文件累积在 `~/.gemini/antigravity-cli/`，foreman 不清理。CLI 日志含账号邮箱，foreman 不拷贝。
+- 不支持 steer 和提问桥；需要澄清的写进交付报告。
+- headless 下需要审批的动作会被软拒绝，**整轮被取消**（agy 仍退出 0、response 为空）；report 横幅会标出，之后的 tool DONE 事件不代表已执行。
+- 只检测 Homebrew 安装路径的 agy 进程（`/antigravity-cli/`）；其他安装方式的 agy 不会被识别。
+- 报告标记缺失（rc 6）不检查，交付判定靠编排者读 report。
 
 ## 边界与成本
 
@@ -219,7 +242,7 @@ HEAD 已进入 `origin/<base>` 时一律按「无新提交」判断，跳过 PR 
 | `foreman selftest [--keep]` | 零 token 自测：隔离目录 + 假 codex，把 setup / init / here / bootstrap / run / review / check / diff / pr / cleanup 和各条守卫走一遍。**改过 skill 的脚本就跑它**，全绿再用 |
 | `foreman bootstrap <id> (--branch b \| --slug s) [--pr 名] [--base] [--copy-env f] [--context] [--gh-issue]` | 给票建一个 PR：worktree + 分支 + 环境（需要在 git 仓库里）；再跑一次加 `--pr` 就是第二个 PR；id 任意。调研票加 `--no-install`，只要检出 |
 | `foreman here <id> [--base] [--context] [--gh-issue]` | 不建 worktree，把当前检出登记为票的一个 PR「here」（不在 git 仓库里也行） |
-| `foreman run <id> --role 名 --prompt f --title 内容 [--pr 名] [--thread 名] [--closeout] [--writable dir] [--engine codex\|claude\|pi] [--model m] [--model-consent "<原话>"] [--effort] [--detach] [--timeout] [--full-access "<原话>"]` | 跑一轮。用 `--thread` 续已有线程或用 `--closeout` 时可省略 `--role`。并发一律 `--detach`；claude 一轮一进程并用 session resume |
+| `foreman run <id> --role 名 --prompt f --title 内容 [--pr 名] [--thread 名] [--closeout] [--writable dir] [--engine codex\|claude\|pi\|antigravity] [--model m] [--model-consent "<原话>"] [--effort] [--detach] [--timeout] [--full-access "<原话>"]` | 跑一轮。用 `--thread` 续已有线程或用 `--closeout` 时可省略 `--role`。并发一律 `--detach`；claude 一轮一进程并用 session resume |
 | `foreman review <id> [--pr 名] [--prompt f] [--out 文件] --title 内容 [--engine] [--model m] [--model-consent "<原话>"] [--effort] [--detach]` | 对抗性复审（只读、新线程）；`--prompt` 给需求口径与关注点，只提意见你拍板；报告是最后一条消息（`review-N.last.md`），`--out` 让脚本拷一份到指定文件 |
 | `foreman steer <id> [--thread <名>] <文本> / --file <f> / --from-queue N` | 口径变化默认立刻通知；`tail` 确认方向已改；刚排队的任务用 `--from-queue` 立刻生效 |
 | `foreman questions [<id>]` / `answer <id> <文本>` | 执行者提问 / 你回答 |

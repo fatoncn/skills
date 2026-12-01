@@ -1,5 +1,17 @@
 # foreman 版本记录
 
+## 1.5.45 — 2026-12-01
+
+- 新增 antigravity（反重力官方 CLI `agy`）beta 引擎，第四个引擎；试点只接实现角色，必须显式 `run --role implement --engine antigravity`。`review`、其他角色、`steer`、`--effort` / `--thinking` / `--max-turns` / `--max-budget-usd` / `--writable` 一律明确拒绝，不做提问桥。
+- 新桥 `scripts/antigravity.py`：每轮一个 `agy -p <prompt> --output-format stream-json --model <m>`（续线程加 `--conversation <id>`），`stdin=/dev/null`、独立会话、cwd 为 PR 工作树；NDJSON 原样写 `run-N.jsonl`，首尾补账本事件。成功只看 `result` 事件（`SUCCESS`、无 `denied_actions`、`conversation_id` 与 `response` 非空），不看 agy 退出码；agy 的退出码不透传（其 3 = print-timeout，会与账本 rc 3「未开跑」撞车），按 claude 桥的语义映射为 0 / 1 / 3 / 143。foreman 取消或超时时向 agy 进程组发 SIGTERM，宽限期后 SIGKILL。
+- 整机并发 1（已知 bug google-antigravity/antigravity-cli#1884：并发 `agy -p` 会接管别的会话、失控扣额度）：桥起跑前拿 `$FOREMAN_HOME/antigravity.lock`（非阻塞，拿不到按未开跑失败），再查本机有没有存活的 agy CLI 进程（命令行含 `/antigravity-cli/`，含用户自己开的交互式 agy），有就拒绝并说明原因；`run` 另有 `require_antigravity_slot` 预检，`status` 末行显示 antigravity 并发 / 上限 1。
+- 完全权限同意：agy 无法限制在工作目录内，每轮必须有用户同意原话——`run --full-access "<原话>"`，或本机 `[engines.antigravity] full_access_consent`；`[roles.implement].full_access = true` 不算数。留痕复用 `run-N.full-access` / `!FULL` / report 横幅。仓库模板只给注释示例，不预置同意。
+- 配置：`[roles.implement.antigravity] model = "gemini-4-neon-high"`（档位写在 slug 里，传 `--effort` 会与 `--model` 冲突退出 1）；`[engines.antigravity]` 的 `full_access_consent` / `bin`；环境变量 `FOREMAN_AGY_BIN`。`doctor` 加 antigravity 小节（agy 版本、是否配了同意、存活的 agy CLI 进程数）。
+- 摘要器：`scripts/antigravity_events.py` 解析 agy 的 jsonl（init / step_update / result）；最后一条消息、会话累计用量、`denied_actions` 软拒绝横幅、`run_command` 命令进入禁用命令探针、写文件工具路径列为「尝试写入」。`summarize.py` 的引擎识别认 antigravity，`list` 图例 `g = antigravity`。
+- 文档：编排指导角色表加「推荐引擎」「反重力档」两列；操作手册新增 antigravity 一节（用法与已知限制）；project-config 补配置键。
+- 自测：新增 `tests/antigravity_replay.py`（假 agy + 桥回放）、`tests/antigravity_selftest.sh`、`tests/fixtures/antigravity/`（本机探针的脱敏样本）；selftest 把假 agy 软链到 PATH 最前，自测不会调用真 agy。
+- 依据：cookie 2026-12-01 要把反重力接成第四个引擎、「接受完全权限运行」；行为依据为本机对 agy 1.5.20 的实测记录。
+
 ## 1.5.44 — 2026-12-01
 
 - 现象：codex 引擎的完全权限轮次（`run --full-access "<原话>"`，或本机 `config.toml` 里 `[roles.<名>].full_access = true`）全部启动失败，rc=3，`turn_summary.status` 为 `not_started`，报错「hold 启动失败（线程没载入）: sandbox=danger-full-access 被拒绝：只有用户明确要求……才允许」。

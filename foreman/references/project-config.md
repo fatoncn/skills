@@ -47,6 +47,8 @@
 
 `[engines.claude] concurrency`：Claude 独立池上限，默认 3；与 codex 一样按本机所有项目的活进程合计，两个池不混算。
 
+`[engines.antigravity]`（beta，本机 `config.toml`，见[操作手册](foreman-operations.md#antigravity反重力beta引擎)）：`full_access_consent` = 用户对「agy 无法限制在工作目录内、完全权限运行」的同意原话（非空字符串；用户明确同意后才写，模板只留注释示例；`[roles.implement].full_access` 不算）；`bin` = agy 路径（环境变量 `FOREMAN_AGY_BIN` 优先，默认取 PATH 上的 `agy`）。整机并发上限固定 1，不可配。
+
 ## 全局配置 `~/.foreman/config.toml`（本机一份，跨项目）
 
 | 字段 | 含义 | 默认 |
@@ -58,6 +60,7 @@
 | `engines.claude.concurrency` | 在跑 Claude 轮次上限，独立计数 | 3 |
 | `roles.<名>` | 角色 = `engine` / `model` / `effort` + 角色文件；implement / review / mechanical 三个都必需，再多的自定 | Codex 档位 |
 | `roles.<名>.claude` | 该角色在 Claude 引擎下的 `model` / `effort`；缺失则 `--engine claude` 直接拒绝 | 见[角色表](orchestration-guide.md#角色与模型档位) |
+| `roles.<名>.antigravity` | 该角色在反重力引擎下的 `model`（档位写在 slug 里，没有 effort）；beta 只有 `implement` 用 | `gemini-4-neon-high` |
 | `roles.<名>.full_access` | 该角色的 codex 轮次常开完全权限（无沙箱、无审批，同 `run --full-access`，理由记为该配置项）；review 角色不生效；用户明确要求才打开 | false |
 | `roles.<名>.prompt` | 角色文件路径（契约：位置 / 沙箱事实 / 分工边界 / 提问 / 输出格式，不含干活纪律） | `~/.foreman/roles/<名>.md`，`setup` 从 `assets/roles/` 拷样例 |
 
@@ -82,6 +85,13 @@
 | `max_turns` | 每轮 Claude Code 最大 turn 数，可用 `run --max-turns` 覆盖 | 80 |
 | `max_budget_usd` | 每轮 CLI 预算上限，可用 `run --max-budget-usd` 覆盖 | 5 |
 | `question_timeout` | AskUserQuestion 等编排者回答的秒数；复审固定 0 | 1800 |
+
+反重力实现角色例子（只有 model；同意原话另配 `[engines.antigravity] full_access_consent`，不写进仓库）：
+
+```toml
+[roles.implement.antigravity]
+model = "gemini-4-neon-high"
+```
 
 Claude 角色完整例子：
 
