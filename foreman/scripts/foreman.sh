@@ -2471,7 +2471,7 @@ cmd_wait() {
   init_repo_context; require_project
   local timeout=300 interval=20 progress=300 report=1 ids=() targets=()
   local id="" kind="" n="" f="" st="" t="" i="" rc="" reason="" left=0 still=0 normal=0 abnormal=0 waited=0 waiting=0 waiting_count=0 timed_out=0 progress_dir="" cycle_out="" cycle_term=""
-  local dispatch_failure=0 previous_states=() terminal_printed=() final_states=()
+  local dispatch_failure=0 previous_states=() terminal_printed=() final_states=() skipped_dead=()
   local waiting_id="" waiting_thread="" waiting_summary=""
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -2494,7 +2494,7 @@ EOF
     while IFS='|' read -r kind n; do
       [ -n "$kind" ] || continue
       f="$(issue_dir "$id")/$kind-$n"; st="$(call_state "$f")"
-      [ "$st" != DEAD ] || [ -f "$f.lost" ] || continue  # 无 .lost 的历史 DEAD 不选成目标（同 main）
+      if [ "$st" = DEAD ]; then skipped_dead[${#skipped_dead[@]}]="$id $kind#$n"; continue; fi  # wait 开始前已失联的轮次不选成目标（同 main）
       case "$st" in RUNNING|QUEUED|WAITING|CHECKING|CANCELLED|DEAD)
         targets[${#targets[@]}]="$id|$kind|$n"
         previous_states[${#previous_states[@]}]="$st"
@@ -2504,6 +2504,7 @@ EOF
 $(latest_calls_by_thread "$(issue_dir "$id")")
 EOF
   done
+  if [ ${#skipped_dead[@]} -gt 0 ]; then echo "另有 ${#skipped_dead[@]} 个失联（DEAD）轮次在 wait 开始前已结束，未纳入：${skipped_dead[*]}；用 foreman status <票> 查看"; fi
   if [ ${#targets[@]} -eq 0 ]; then echo "没有正在运行的会话（用 status 看最近一轮的结果）"; return 0; fi
   progress_dir="$(mktemp -d)"
   for t in "${targets[@]}"; do

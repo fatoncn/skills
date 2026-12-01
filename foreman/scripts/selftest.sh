@@ -1464,16 +1464,49 @@ case " $other92_line " in *" DEAD "*) ok "其他用户进程复用 PID 的排队
 other92_out="$(cd "$T/nogit-cleanup" && "$F" cleanup 92 --force 2>&1)"; other92_rc=$?
 if [ "$other92_rc" -eq 0 ] && [ ! -e "$other92_dir" ]; then ok "其他用户进程复用 PID 时 cleanup 只清账本、不发信号"; else bad "pid 1 夹具 cleanup" "rc=$other92_rc $other92_out"; fi
 
-# 历史 DEAD 轮不让 wait 永远返回 1；带 .lost 的才算失败。
+# wait 开始前已是 DEAD 的轮次（带不带 .lost）都不纳入，只提示；wait 期间失联才返回 1。
 (cd "$T/nogit-cleanup" && "$F" here 93 >/dev/null)
 dead93_dir="$FOREMAN_HOME/projects/nogit-cleanup/issues/_nogit/93"
 mkdir -p "$dead93_dir"; printf 'implement' > "$dead93_dir/run-1.thread"; : > "$dead93_dir/run-1.argv"
 (cd "$T/nogit-cleanup" && "$F" wait 93 --timeout 1 --no-report >/dev/null 2>&1); dead93_rc=$?
 if [ "$dead93_rc" -eq 0 ]; then ok "wait 不把无 .lost 的历史 DEAD 轮当失败"; else bad "历史 DEAD 轮 wait 应返回 0" "rc=$dead93_rc"; fi
 printf '常驻执行体失联' > "$dead93_dir/run-1.lost"
-(cd "$T/nogit-cleanup" && "$F" wait 93 --timeout 1 --no-report >/dev/null 2>&1); dead93_rc=$?
-if [ "$dead93_rc" -eq 1 ]; then ok "wait 对带 .lost 的 DEAD 轮返回 1"; else bad "带 .lost 轮 wait 应返回 1" "rc=$dead93_rc"; fi
+dead93_out="$(cd "$T/nogit-cleanup" && "$F" wait 93 --timeout 1 --no-report 2>&1)"; dead93_rc=$?
+if [ "$dead93_rc" -eq 0 ] && grep -q '另有 1 个失联（DEAD）轮次在 wait 开始前已结束，未纳入：93 run#1' <<< "$dead93_out"; then ok "wait 对开始前已带 .lost 的 DEAD 轮返回 0 并提示"; else bad "开始前带 .lost 的 DEAD 轮 wait 应返回 0 并提示" "rc=$dead93_rc $dead93_out"; fi
 (cd "$T/nogit-cleanup" && "$F" cleanup 93 --force >/dev/null 2>&1) || true
+
+# wait 期间执行体失联：只 kill 自测自己起的夹具进程，wait 应返回 1。
+(cd "$T/nogit-cleanup" && "$F" here 94 >/dev/null)
+live94_dir="$FOREMAN_HOME/projects/nogit-cleanup/issues/_nogit/94"
+start_fixture_hold "$live94_dir/hold-implement"; live94_pid=$fixture_pid
+make_hold_fixture "$live94_dir" implement 1 "$live94_pid" here implement
+live94_state="$(cd "$T/nogit-cleanup" && "$F" status 94 2>&1 | grep 'run#1' | head -1)"
+(cd "$T/nogit-cleanup" && "$F" wait 94 --timeout 20 --interval 1 --no-report >"$T/live94.out" 2>&1; echo $? > "$T/live94.rc") &
+live94_wait=$!
+sleep 2; kill "$live94_pid" 2>/dev/null; wait "$live94_pid" 2>/dev/null || true
+wait "$live94_wait" 2>/dev/null || true
+live94_rc="$(cat "$T/live94.rc" 2>/dev/null)"
+if [ "$live94_rc" = 1 ] && grep -q 'DEAD' "$T/live94.out"; then ok "wait 期间执行体失联返回 1"; else bad "wait 期间执行体失联应返回 1" "rc=$live94_rc state=$live94_state $(cat "$T/live94.out" 2>/dev/null)"; fi
+(cd "$T/nogit-cleanup" && "$F" cleanup 94 --force >/dev/null 2>&1) || true
+
+# ps 不可用（假 ps 输出垃圾并退出 1）时，读不到 argv 的进程仍按不能确定处理。
+mkdir -p "$T/noeps-bin" "$T/noeps-hold"
+printf '#!/bin/sh\necho garbage\nexit 1\n' > "$T/noeps-bin/ps"; chmod +x "$T/noeps-bin/ps"
+printf '1' > "$T/noeps-hold/bridge.pid"
+cat > "$T/noeps-probe.py" <<'PY2'
+import sys
+from pathlib import Path
+from unittest.mock import patch
+sys.path.insert(0, sys.argv[1])
+import codex_appserver as b
+with patch.object(b, "process_argv", side_effect=PermissionError("fixture")), patch.object(b.os, "kill") as send:
+    rc = b.main(sys.argv[2:])
+    send.assert_not_called()
+    sys.exit(rc)
+PY2
+noeps_hold_rc=0; PATH="$T/noeps-bin:$PATH" "$REAL_PYTHON" "$T/noeps-probe.py" "$SKILL_DIR/scripts" hold-process "$T/noeps-hold" >/dev/null 2>&1 || noeps_hold_rc=$?
+noeps_ver_rc=0; PATH="$T/noeps-bin:$PATH" "$REAL_PYTHON" "$T/noeps-probe.py" "$SKILL_DIR/scripts" hold-verified "$T/noeps-hold" >/dev/null 2>&1 || noeps_ver_rc=$?
+if [ "$noeps_hold_rc" -eq 0 ] && [ "$noeps_ver_rc" -eq 2 ]; then ok "ps 不可用且读不到 argv 时按存活处理（hold-process 0，hold-verified 2）"; else bad "ps 不可用时的判活" "hold=$noeps_hold_rc verified=$noeps_ver_rc"; fi
 
 echo "== 角色与指定模型 =="
 expect_rejection() {

@@ -453,7 +453,7 @@ def process_uid(pid):
 
 
 def hold_pid_matches(directory, pid):
-    """False 只表示进程不存在或 argv 不匹配。查询失败交给调用者保留账本。"""
+    """False 只表示进程不存在、argv 不匹配，或读不到 argv 且属主不是本用户。其余查询失败交给调用者保留账本。"""
     try:
         args = process_argv(pid)
     except ProcessLookupError:
