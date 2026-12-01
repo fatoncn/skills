@@ -73,6 +73,13 @@ elif args and args[0] == "app-server":
                 result = {"rateLimits": {"primary": {"usedPercent": 0, "windowDurationMins": 60}}}
             elif case == "invalid":
                 result = {"rateLimits": {"primary": {"usedPercent": "bad", "windowDurationMins": None, "resetsAt": 1e100}}}
+        elif method == "thread/start" and os.environ.get("FOREMAN_FAKE_TURN") == "1":
+            result = {"thread": {"id": "fake-turn-thread"}}
+        elif method == "turn/start" and os.environ.get("FOREMAN_FAKE_TURN") == "1":
+            print(json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": {"turn": {"id": "fake-turn"}}}), flush=True)
+            print(json.dumps({"jsonrpc": "2.0", "method": "item/completed", "params": {"threadId": "fake-turn-thread", "item": {"id": "m1", "type": "agentMessage", "text": "## STATUS\nDONE", "phase": "final_answer"}}}), flush=True)
+            print(json.dumps({"jsonrpc": "2.0", "method": "turn/completed", "params": {"threadId": "fake-turn-thread", "turn": {"id": "fake-turn", "status": "completed"}}}), flush=True)
+            continue
         elif method == "model/list":
             result = {"data": []}
             if os.environ.get("FOREMAN_DOCTOR_QUOTA_CASE") == "large":
@@ -498,6 +505,16 @@ PY
 expect_rc   "accept 角色配置 full_access 后续跑（假 codex）" 4 "$F" run 2 --pr a --role accept --writable "$T/evidence" --prompt "$T/brief.md" --title "验收-完全权限" --timeout 30
 req_fa="$(ls -t "$FOREMAN_HOME"/projects/proj/issues/*/2/run-*.request.json 2>/dev/null | head -1)"
 [ -n "$req_fa" ] && python3 -c 'import json,sys; r=json.load(open(sys.argv[1])); assert r["sandbox"]=="danger-full-access" and r["approval_policy"]=="never", (r["sandbox"], r["approval_policy"])' "$req_fa" && grep -q 'roles.accept' "${req_fa%.request.json}.full-access" && ok "角色配置 full_access：codex 无沙箱无审批并留痕" || bad "角色配置 full_access 未生效或未留痕"
+expect_rc   "--full-access 经常驻执行体跑完整轮（假 codex app-server）" 0 env FOREMAN_FAKE_TURN=1 FOREMAN_DOCTOR_FAKE=1 FOREMAN_DOCTOR_ARGV_LOG="$T/fullturn.argv" "$F" run 2 --pr a --role implement --thread fullturn --full-access "用户明确要求完全权限" --prompt "$T/brief.md" --title "完全权限-跑完" --timeout 30
+fullturn_dir="$(dirname "$(ls -t "$FOREMAN_HOME"/projects/proj/issues/*/2/hold-fullturn/hold.json 2>/dev/null | head -1)")"
+python3 - "$fullturn_dir/hold.json" "$(dirname "$fullturn_dir")" <<'PY' && ok "hold.json 带 user_explicitly_approved_full_access 与 full_access_reason，轮次不是 not_started / rc 3" || bad "完全权限轮次没跑起来或 hold.json 缺字段"
+import glob, json, sys
+h = json.load(open(sys.argv[1]))
+assert h["sandbox"] == "danger-full-access" and h.get("user_explicitly_approved_full_access") is True and h.get("full_access_reason"), h
+newest = max(glob.glob(sys.argv[2] + "/run-*.jsonl"), key=lambda f: int(f.rsplit("run-", 1)[1].split(".")[0]))
+sums = [json.loads(l) for l in open(newest) if '"turn_summary"' in l]
+assert sums and sums[-1].get("status") != "not_started" and sums[-1].get("rc") != 3, sums
+PY
 expect_rc   "未配 full_access 的角色不受影响（假 codex）" 4 "$F" run 2 --pr a --role research --writable "$T/deliver" --prompt "$T/brief.md" --title "调研-对照" --timeout 30
 req_nofa="$(ls -t "$FOREMAN_HOME"/projects/proj/issues/*/2/run-*.request.json 2>/dev/null | head -1)"
 [ -n "$req_nofa" ] && python3 -c 'import json,sys; r=json.load(open(sys.argv[1])); assert r["sandbox"]=="workspace-write", r["sandbox"]' "$req_nofa" && [ ! -e "${req_nofa%.request.json}.full-access" ] && ok "未配 full_access 的角色仍是 workspace-write" || bad "full_access 串到了别的角色"

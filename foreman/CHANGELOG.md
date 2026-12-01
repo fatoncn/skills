@@ -1,5 +1,13 @@
 # foreman 版本记录
 
+## 1.5.44 — 2026-12-01
+
+- 现象：codex 引擎的完全权限轮次（`run --full-access "<原话>"`，或本机 `config.toml` 里 `[roles.<名>].full_access = true`）全部启动失败，rc=3，`turn_summary.status` 为 `not_started`，报错「hold 启动失败（线程没载入）: sandbox=danger-full-access 被拒绝：只有用户明确要求……才允许」。
+- 原因：`hold_dispatch` 起常驻执行体时，从本轮 `request.json` 挑字段写 `hold.json`，清单里有 `sandbox`，漏了 `user_explicitly_approved_full_access` 和 `full_access_reason`；执行体启动时的硬规矩检查因此认定「用户没有明确要求」。
+- 影响范围：从常驻执行体上线起，codex 的完全权限从来没有生效过，真实账本里 11 轮全部未开跑。
+- 修法：`hold.json` 的字段清单补上这两项；启动时的硬规矩检查不变。自测新增用例：假 codex app-server 跑完一轮完全权限，断言 `hold.json` 带这两项且轮次不是 `not_started`。
+- 依据 fatoncn/skills#41，cookie 2026-12-01「修，直接push」。
+
 ## 1.5.43 — 2026-12-01
 
 - `run` / `review` 在输出管道提前关闭后继续派发。交接前中断的轮次显示 `CANCELLED` 并注明未开跑。SIGKILL（`kill -9`）或断电恰好落在派发窗口时，仍可能来不及记录失败。

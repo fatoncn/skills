@@ -962,7 +962,7 @@ import json, sys
 src, dst, idle = sys.argv[1:4]; r = json.load(open(src))
 keep = ["codex_bin", "home", "cwd", "config_overrides", "thread_id", "developer_instructions", "sandbox", "approval_policy",
         "approvals_reviewer", "approvals", "model", "effort", "thread_name", "meta_path", "meta_thread_key", "work_dir",
-        "question_timeout", "questions_path", "answer_path"]
+        "question_timeout", "questions_path", "answer_path", "user_explicitly_approved_full_access", "full_access_reason"]
 h = {k: r[k] for k in keep if k in r}; h["idle_seconds"] = int(float(idle) * 60); h["ephemeral"] = False
 json.dump(h, open(dst, "w"), ensure_ascii=False, indent=1)
 PY
