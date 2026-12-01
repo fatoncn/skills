@@ -87,7 +87,8 @@ def live_agy_processes() -> list[str]:
     """本机存活的 agy CLI 进程（含用户自己开的）。查不出来就抛异常，由调用方按未开跑处理。"""
     pattern = os.environ.get("FOREMAN_AGY_PROCESS_PATTERN") if SELFTEST else None
     rx = re.compile(pattern or PROCESS_PATTERN)
-    out = subprocess.run(["ps", "-axo", "pid=,command="], capture_output=True, text=True, timeout=10, check=True).stdout
+    # 只认可执行文件路径（comm），不认整条命令行：别的进程只是在参数里提到这个路径不算 agy
+    out = subprocess.run(["ps", "-axo", "pid=,comm="], capture_output=True, text=True, timeout=10, check=True).stdout
     found = []
     for line in out.splitlines():
         pid, _, command = line.strip().partition(" ")
@@ -96,7 +97,7 @@ def live_agy_processes() -> list[str]:
     return found
 
 
-def classify(res: dict | None, expected: str | None, init_conv: str) -> tuple[int, str, str]:
+def classify(res: dict | None, expected: str | None, marker: str = "") -> tuple[int, str, str]:
     """按 result 事件判定 (rc, subtype, 原因)。成功 = SUCCESS + 无 denied_actions + conversation_id 非空 + response 非空。"""
     if res is None:
         return 1, "no_result", "agy 退出前没有 result 事件"
@@ -113,6 +114,8 @@ def classify(res: dict | None, expected: str | None, init_conv: str) -> tuple[in
         return 3, "protocol_error", f"续跑的 conversation_id 与请求不一致（请求 {expected}，返回 {conv}）"
     if not str(res.get("response") or "").strip():
         return 1, "empty_response", "agy 返回空 response"
+    if marker and not any(line.strip() == marker for line in str(res.get("response")).splitlines()):
+        return 6, "no_report", f"最后一条消息缺 `{marker}`"
     return 0, "success", "success"
 
 
@@ -122,7 +125,7 @@ def run_bridge(request_path: pathlib.Path) -> int:
     jsonl = pathlib.Path(req["jsonl_path"])
     stderr_path = pathlib.Path(req.get("stderr_path") or str(stem) + ".stderr")
     final_rc, subtype, reason = 3, "launch_error", ""
-    raw_rc, interrupted, version = None, False, "unknown"
+    raw_rc, interrupted = None, False
     proc: subprocess.Popen | None = None
     proc_lock, finished, hard_stop = threading.Lock(), threading.Event(), []
     lock_fd = stderr_fh = None
@@ -159,6 +162,7 @@ def run_bridge(request_path: pathlib.Path) -> int:
                 proc_lock.release()
 
     old_term = signal.signal(signal.SIGTERM, on_term)  # 在创建任何轮次文件前安装
+    old_hup = signal.signal(signal.SIGHUP, on_term)  # 终端 / 会话挂断同样按终止处理
     try:
         jsonl.write_text("", encoding="utf-8")
         full_ok = req.get("user_explicitly_approved_full_access") is True and str(req.get("full_access_reason") or "").strip()
@@ -191,10 +195,6 @@ def run_bridge(request_path: pathlib.Path) -> int:
             reason = ("本机有存活的 agy CLI 进程（可能是你自己开的交互式 agy）：请先关掉再派。原因：agy 已知 bug #1884，"
                       "并发启动 `agy -p` 会接管别的进程正在跑的会话、失控扣额度。进程：" + "; ".join(others[:3]))
             raise RuntimeError(reason)
-        try:
-            version = subprocess.run([agy, "--version"], capture_output=True, text=True, timeout=10).stdout.strip() or "unknown"
-        except Exception:
-            pass
         if interrupted:
             raise InterruptedError
 
@@ -242,7 +242,7 @@ def run_bridge(request_path: pathlib.Path) -> int:
             kill_group(signal.SIGKILL)
             raw_rc = proc.wait()
         res = (result_event or {}).get("result")
-        final_rc, subtype, reason = classify(res if isinstance(res, dict) else None, expected, init_conv)
+        final_rc, subtype, reason = classify(res if isinstance(res, dict) else None, expected, str(req.get("report_marker") or "").strip())
         if final_rc == 1 and subtype == "no_result":
             tail = stderr_path.read_text(encoding="utf-8", errors="replace").strip()[-600:]
             reason += f"（agy 退出码 {raw_rc}；stderr 尾部：{tail or '空'}）"
@@ -261,6 +261,7 @@ def run_bridge(request_path: pathlib.Path) -> int:
                 raw_rc = proc.wait()
         finished.set()
         signal.signal(signal.SIGTERM, old_term)
+        signal.signal(signal.SIGHUP, old_hup)
         if stderr_fh is not None:
             stderr_fh.close()
         if lock_fd is not None:
@@ -276,7 +277,7 @@ def run_bridge(request_path: pathlib.Path) -> int:
         foreman_event(jsonl, {"type": "turn_summary", "rc": final_rc, "raw_rc": raw_rc, "subtype": subtype,
                               "terminal_reason": reason, "conversation_id": res.get("conversation_id") or None,
                               "usage": res.get("usage") or {}, "usage_basis": "session_cumulative",
-                              "num_turns": res.get("num_turns"), "cli_version": version, "ended_at": now_iso()})
+                              "num_turns": res.get("num_turns"), "ended_at": now_iso()})
         pathlib.Path(str(stem) + ".rc").write_text(str(final_rc), encoding="utf-8")
     return final_rc
 

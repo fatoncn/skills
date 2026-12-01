@@ -47,7 +47,7 @@
 
 `[engines.claude] concurrency`：Claude 独立池上限，默认 3；与 codex 一样按本机所有项目的活进程合计，两个池不混算。
 
-`[engines.antigravity]`（beta，本机 `config.toml`，见[操作手册](foreman-operations.md#antigravity反重力beta引擎)）：`full_access_consent` = 用户对「agy 无法限制在工作目录内、完全权限运行」的同意原话（非空字符串；用户明确同意后才写，模板只留注释示例；`[roles.implement].full_access` 不算）；`bin` = agy 路径（环境变量 `FOREMAN_AGY_BIN` 优先，默认取 PATH 上的 `agy`）。整机并发上限固定 1，不可配。
+`[engines.antigravity]`（beta，本机 `config.toml`，见[操作手册](foreman-operations.md#antigravity反重力beta引擎)）：`full_access_consent`（可写在全局 `config.toml`，也可写在项目的本机 `foreman.toml`，都在本机、都不进仓库）= 用户对「agy 无法限制在工作目录内、完全权限运行」的同意原话（非空字符串；用户明确同意后才写，模板只留注释示例；`[roles.implement].full_access` 不算）；`bin` = agy 路径（环境变量 `FOREMAN_AGY_BIN` 优先，默认取 PATH 上的 `agy`）。整机并发上限固定 1，不可配。
 
 ## 全局配置 `~/.foreman/config.toml`（本机一份，跨项目）
 

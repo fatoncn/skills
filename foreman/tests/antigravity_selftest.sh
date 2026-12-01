@@ -4,20 +4,14 @@ antigravity_selftest() {
   local saved_pwd="$PWD" cfg="$FOREMAN_HOME/config.toml" agy_env out rc conv_run conv_resume pid
   cd "$T/proj/app" || return
   cp "$cfg" "$T/config.before-antigravity.toml"
-  agy_env=(env FOREMAN_SELFTEST=1 FOREMAN_AGY_PROCESS_PATTERN=NO-SUCH-AGY-PROCESS-TOKEN AGY_REPLAY_ARGV="$T/agy.argv")
+  agy_env=(env FOREMAN_AGY_BIN="$SKILL_DIR/tests/antigravity_replay.py" FOREMAN_SELFTEST=1 FOREMAN_AGY_PROCESS_PATTERN=NO-SUCH-AGY-PROCESS-TOKEN AGY_REPLAY_ARGV="$T/agy.argv")
   local run_agy=("${agy_env[@]}" "$F" run 1 --role implement --engine antigravity --prompt "$T/brief.md" --no-check --timeout 60)
 
   echo "== antigravity 引擎（beta）=="
-  python3 -B "$SKILL_DIR/tests/antigravity_replay.py" --selftest > "$T/agy-replay.out" 2>&1
-  for agy_case in success soft_denied empty_conversation_id agy_exit3_is_not_cancelled error_exit1 agy_side_interrupt no_result_event \
-      resume_passes_conversation resume_conversation_mismatch consent_missing_in_request machine_lock_busy live_agy_process_refused \
-      summarize_success summarize_soft_denied summarize_forbidden_command_and_writes term_forwarded_no_orphan term_ignored_then_sigkill; do
-    if grep -q "antigravity replay: ${agy_case} PASS" "$T/agy-replay.out" && ! grep -q "antigravity replay: ${agy_case} FAIL" "$T/agy-replay.out"; then
-      ok "antigravity 回放：${agy_case}"
-    else
-      bad "antigravity 回放：${agy_case}" "$(grep "antigravity replay: ${agy_case} FAIL" "$T/agy-replay.out" | head -1 | cut -c1-160)"
-    fi
-  done
+  python3 -B "$SKILL_DIR/tests/antigravity_replay.py" --selftest > "$T/agy-replay.out" 2>&1; rc=$?
+  [ "$rc" -eq 0 ] && ok "antigravity 回放整体退出码 0" || bad "antigravity 回放整体退出码" "rc=${rc}"
+  while IFS= read -r line; do ok "${line%% PASS}"; done < <(grep ' PASS$' "$T/agy-replay.out")
+  grep ' FAIL' "$T/agy-replay.out" | while IFS= read -r line; do bad "$line"; done
 
   # ---- 范围外 / 无同意：一律明确 die ----
   expect_grep "antigravity 没有用户同意原话就拒绝" "必须有用户同意原话" "${run_agy[@]}" --thread agy-noconsent --title noconsent
@@ -28,6 +22,7 @@ PY2
   expect_grep "[roles.implement].full_access = true 不能满足 antigravity 的同意" "必须有用户同意原话" "${run_agy[@]}" --thread agy-rolefull --title rolefull
   cp "$T/config.before-antigravity.toml" "$cfg"
   expect_grep "antigravity 配 --effort 被拒" "不接 --effort" "${run_agy[@]}" --thread agy-effort --effort high --full-access "测试同意" --title effort
+  expect_grep "antigravity 配 --question-timeout 被拒" "--question-timeout" "${run_agy[@]}" --thread agy-qt --question-timeout 5 --full-access "测试同意" --title qt
   expect_grep "antigravity 配非 implement 角色被拒" "只接 implement" "${agy_env[@]}" "$F" run 1 --role mechanical --engine antigravity --thread agy-mech --prompt "$T/brief.md" --full-access "测试同意" --no-check
   expect_grep "review 配 antigravity 被拒" "只接实现角色" "$F" review 1 --engine antigravity
   python3 - "$cfg" <<'PY2'
@@ -53,11 +48,13 @@ assert meta["engine"] == "antigravity" and meta["ref"] and meta["role"] == "impl
 assert (stem.with_suffix(".full-access")).read_text() == "测试用同意原话"
 req = json.load(open(str(stem) + ".request.json"))
 assert req["model"] == "gemini-4-neon-high" and req["user_explicitly_approved_full_access"] is True and req.get("effort") is None
+assert "本轮完全权限无沙箱" in open(str(stem) + ".prompt.md").read().split("\n---")[0]  # 位置块 cwd 是工作树
 assert req["lock_path"].endswith("/antigravity.lock") and req["conversation_id"] is None
 PY2
   expect_grep "status 显示 antigravity 轮次与 !FULL" "agy-ok!FULL" "$F" status 1
   expect_grep "status 末尾列出 antigravity 并发池" "antigravity: 0 / 上限 1" "$F" status 1
   expect_grep "report 横幅展示同意原话" "用户同意原话: 测试用同意原话" "$F" report 1
+  expect_grep "antigravity 线程拒绝 --closeout" "线程不做收尾" "${agy_env[@]}" "$F" run 1 --closeout --thread agy-ok --prompt "$T/brief.md" --full-access "测试同意" --no-check
   expect_grep "对 antigravity 线程 steer 被拒" "不支持 steer" "$F" steer 1 --thread agy-ok "补充"
   # 续跑：本机配置给同意原话（不带 --full-access），第二轮 argv 带 --conversation <第一轮 id>
   python3 - "$cfg" <<'PY2'
@@ -65,12 +62,12 @@ import pathlib, sys
 p = pathlib.Path(sys.argv[1]); p.write_text(p.read_text().replace("[engines.antigravity]\n", '[engines.antigravity]\nfull_access_consent = "本机配置同意原话"\n', 1))
 PY2
   "${agy_env[@]}" AGY_REPLAY_SCENARIO=resume "$F" run 1 --thread agy-ok --prompt "$T/brief.md" --title agy-resume --no-check --timeout 60 > "$T/agy-run2.out" 2>&1; rc=$?
-  if [ "$rc" -eq 0 ] && [ -n "$conv_run" ] && python3 - "$T/agy.argv" "$conv_run" <<'PY2'
+  if [ "$rc" -eq 6 ] && [ -n "$conv_run" ] && python3 - "$T/agy.argv" "$conv_run" <<'PY2'
 import sys
 argv = open(sys.argv[1], "rb").read().split(b"\0")[:-1]
 assert argv[-2:] == [b"--conversation", sys.argv[2].encode()], argv[-2:]
 PY2
-  then ok "antigravity 续跑：第二轮带 --conversation <第一轮 id>，同意取自本机配置"; else bad "antigravity 续跑" "rc=${rc} conv=${conv_run}"; fi
+  then ok "antigravity 续跑（replay 响应无报告标记 → rc 6）：第二轮带 --conversation <第一轮 id>，同意取自本机配置"; else bad "antigravity 续跑" "rc=${rc} conv=${conv_run}"; fi
   expect_grep "本机配置的同意原话进 report 横幅" "用户同意原话: 本机配置同意原话" "$F" report 1
   cp "$T/config.before-antigravity.toml" "$cfg"
 

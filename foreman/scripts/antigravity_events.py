@@ -26,7 +26,7 @@ def is_antigravity(events):
     """首行 foreman 标记声明 antigravity，或任一行有 agy 的顶层 event 字段。"""
     if _marker(events).get("engine") == "antigravity":
         return True
-    return any(isinstance(e, dict) and e.get("event") in EVENT_KINDS for e in events)
+    return any(isinstance(e, dict) and isinstance(e.get("event"), str) and e["event"] in EVENT_KINDS for e in events)
 
 
 def _step(event):

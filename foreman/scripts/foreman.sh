@@ -1092,7 +1092,8 @@ POSITION_MAX_TURNS=""
 POSITION_MAX_BUDGET_USD=""
 position_block() {
   echo "# 本轮位置（foreman 生成，以此为准；规矩见角色文件）"; echo
-  echo "- cwd：\`${PROJECT_ROOT}\`（项目根）"
+  if [ "$POSITION_ENGINE" = "antigravity" ]; then echo "- cwd：\`${PR_WT}\`（工作目录；本轮完全权限无沙箱，只改这里，不要写进项目根或主检出）"
+  else echo "- cwd：\`${PROJECT_ROOT}\`（项目根）"; fi
   if command -v rg >/dev/null 2>&1; then echo "- 执行环境：rg: 有"
   else echo "- 执行环境：rg: 无（用 git grep）"; fi
   if [ -n "${PR_WT:-}" ]; then
@@ -1356,7 +1357,8 @@ cmd_run() {
   if [ "$engine" = "antigravity" ]; then
     [ -n "$engine_arg" ] || [ "$rec_engine" = "antigravity" ] || die "run: antigravity 是 beta 引擎，必须显式 --engine antigravity（不会从角色配置或默认引擎里选中）"
     [ "$role" = "implement" ] || die "run: antigravity beta 只接 implement 角色（收到 role=${role}）"
-    [ -z "$effort$thinking$max_turns$max_budget_usd" ] || die "run: antigravity 不接 --effort / --thinking / --max-turns / --max-budget-usd（档位写在模型名里，agy 的 --effort 与 --model 冲突）"
+    [ -z "$effort$thinking$max_turns$max_budget_usd$qtimeout" ] || die "run: antigravity 不接 --effort / --thinking / --max-turns / --max-budget-usd / --question-timeout（档位写在模型名里，agy 的 --effort 与 --model 冲突）"
+    [ "$closeout" -eq 0 ] || die "run: antigravity（beta）线程不做收尾（完全权限、无审批层，不做 push 和开 PR）：用 --closeout --engine codex --thread <新线程名> 收尾，或由编排者手动收尾"
     [ -z "$writable" ] || die "run: antigravity 没有工作目录隔离，--writable 没有意义"
     [ -n "$wt" ] || die "run: antigravity 必须在 PR 工作树里跑（本轮没有工作目录；先 bootstrap / here）"
   fi
@@ -1529,7 +1531,7 @@ EOF
         "prompt_path=$prompt_file" "dev_instructions_path=$dir/run-$n.dev.md" \
         "cwd=$PROJECT_ROOT" "work_dir=$wt" "conversation_id=@json:$thread_json" "timeout=@json:$timeout" \
         "user_explicitly_approved_full_access=@json:true" "full_access_reason=$full_access_reason" \
-        "closeout=@json:$([ "$closeout" -eq 1 ] && echo true || echo false)" "lock_path=$FOREMAN_ROOT/antigravity.lock" "agy_bin=$(antigravity_cfg bin)" \
+        "closeout=@json:$([ "$closeout" -eq 1 ] && echo true || echo false)" "report_marker=$report_marker" "lock_path=$FOREMAN_ROOT/antigravity.lock" "agy_bin=$(antigravity_cfg bin)" \
         "jsonl_path=$dir/run-$n.jsonl" "stderr_path=$dir/run-$n.stderr" "last_path=$dir/run-$n.last.md" "meta_path=$dir/meta.json"
       echo "    cwd=$wt  PR=${PR_NAME:-无}  timeout=${timeout}s"
       stage_call "$dir" run "$n" "$wt" "$timeout" "" antigravity -- python3 "$PY_ANTIGRAVITY" run "$dir/run-$n.request.json"
@@ -3169,8 +3171,7 @@ doctor_antigravity() {  # 随 doctor_claude 一起打印；agy 不会被执行�
   if [ -n "$(antigravity_cfg full_access_consent)" ]; then echo "  [OK]  已配置 full_access_consent（本机同意）"
   else echo "  [--]  未配置 full_access_consent（每次 run 需带 --full-access \"<原话>\"）"; fi
   [ -n "$(role_cfg implement antigravity.model)" ] && echo "  [OK]  [roles.implement.antigravity] 已配 model" || echo "  [!!]  缺 [roles.implement.antigravity] model"
-  local live; live="$(python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import antigravity; print(len(antigravity.live_agy_processes()))' "$SKILL_DIR/scripts" 2>/dev/null || echo '?')"
-  echo "  存活的 agy CLI 进程: ${live}（大于 0 时 antigravity 轮次拒绝起跑）  并发池: $(active_antigravity_runs) / 上限 1"
+  echo "  并发池: $(active_antigravity_runs) / 上限 1"
 }
 
 doctor_claude() (

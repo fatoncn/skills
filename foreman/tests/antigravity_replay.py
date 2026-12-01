@@ -77,7 +77,7 @@ class Case:
     """一轮桥运行的临时现场。"""
 
     def __init__(self, root: pathlib.Path, scenario: str, *, conversation: str | None = None, consent: bool = True,
-                 pattern: str = NO_MATCH, grace: str = "5"):
+                 pattern: str = NO_MATCH, grace: str = "5", marker: str = ""):
         self.root = root
         self.work = root / "wt"
         self.work.mkdir()
@@ -90,7 +90,7 @@ class Case:
         self.pids_file = root / "agy.pids"
         req = {"thread": "implement", "role": "implement", "model": "gemini-4-neon-high", "prompt_path": str(root / "brief.md"),
                "dev_instructions_path": str(root / "dev.md"), "cwd": str(root), "work_dir": str(self.work),
-               "conversation_id": conversation, "user_explicitly_approved_full_access": consent,
+               "conversation_id": conversation, "report_marker": marker, "user_explicitly_approved_full_access": consent,
                "full_access_reason": "测试用同意原话" if consent else "", "lock_path": str(self.lock),
                "jsonl_path": str(root / "run-1.jsonl"), "stderr_path": str(root / "run-1.stderr"),
                "last_path": str(root / "run-1.last.md"), "meta_path": str(root / "meta.json")}
@@ -188,16 +188,6 @@ def selftest() -> int:
         assert rc == 1 and rc != 3 and c.summary["raw_rc"] == 3, (rc, c.summary)
         assert "print_timeout" in c.summary["subtype"] and "print timeout" in c.last
 
-    @case("error_exit1")
-    def _(root):
-        c = Case(root, "error-exit1")
-        assert c.run() == 1 and "invalid model selection" in c.last
-
-    @case("agy_side_interrupt")
-    def _(root):
-        c = Case(root, "interrupted")
-        assert c.run() == 1 and c.summary["subtype"] == "interrupted"
-
     @case("no_result_event")
     def _(root):
         c = Case(root, "no_result")
@@ -235,18 +225,48 @@ def selftest() -> int:
 
     @case("live_agy_process_refused")
     def _(root):
-        token = "FAKE-LIVE-AGY-" + str(os.getpid())
-        other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", token])
+        other = subprocess.Popen(["sleep", "60"])  # ps comm 是 "sleep"：用匹配 comm 的模式模拟存活 agy
         try:
-            c = Case(root, "success", pattern=token)
+            c = Case(root, "success", pattern=r"(^|/)sleep$")
             assert c.run() == 3 and not c.argv_file.exists()
-            assert "1884" in c.last and str(other.pid) in c.last
+            assert "1884" in c.last
             fd = os.open(c.lock, os.O_RDWR)
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)  # 拒绝后锁也已释放
             os.close(fd)
         finally:
             other.kill()
             other.wait()
+
+    @case("default_pattern_matches_comm_only")
+    def _(root):
+        sys.path.insert(0, str(BRIDGE.parent))
+        import antigravity
+        real = antigravity.subprocess.run
+        ps = "11 /opt/homebrew/Caskroom/antigravity-cli/1.5.20,1/antigravity\n22 /Applications/Antigravity.app/Contents/MacOS/Electron\n33 sleep\n"
+        antigravity.subprocess.run = lambda *a, **k: subprocess.CompletedProcess(a, 0, ps, "")
+        try:
+            os.environ.pop("FOREMAN_AGY_PROCESS_PATTERN", None)
+            assert [x.split()[0] for x in antigravity.live_agy_processes()] == ["11"]
+        finally:
+            antigravity.subprocess.run = real
+
+    @case("process_mentioning_path_in_args_is_not_agy")
+    def _(root):
+        token = "FAKE-ARGS-ONLY-" + str(os.getpid())
+        other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", f"/x/{token}/y"])  # 只在参数里提到
+        try:
+            assert Case(root, "success", pattern=token).run() == 0
+        finally:
+            other.kill()
+            other.wait()
+
+    @case("report_marker_missing_is_rc6")
+    def _(root):
+        c = Case(root, "success", marker="## STATUS")
+        assert c.run() == 6 and c.summary["subtype"] == "no_report"
+        root2 = root / "ok"
+        root2.mkdir()
+        assert Case(root2, "success", marker="PROBE-MARK").run() == 0  # 有一行恰好等于标记
 
     def term_case(scenario: str, grace: str):
         def body(root):

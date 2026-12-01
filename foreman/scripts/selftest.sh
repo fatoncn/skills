@@ -93,7 +93,7 @@ else:
 PY
 chmod +x "$T/fake-codex"
 ln -s "$SKILL_DIR/tests/claude_replay.py" "$T/bin/claude"
-ln -s "$SKILL_DIR/tests/antigravity_replay.py" "$T/bin/agy"   # 假 agy 排在 PATH 最前：自测里任何路径都碰不到真 agy
+ln -s "$SKILL_DIR/tests/antigravity_replay.py" "$T/bin/agy"; export FOREMAN_AGY_BIN="$T/bin/agy"   # 假 agy 排在 PATH 最前：自测里任何路径都碰不到真 agy
 ln -s "$F" "$T/bin/foreman.real"; ln -s foreman.real "$T/bin/foreman"   # 模拟加到 PATH：两跳、第二跳是相对目标
 pass=0; fails=()
 ok()   { pass=$((pass+1)); echo "  [OK]  $1"; }

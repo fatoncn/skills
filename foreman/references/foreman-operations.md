@@ -212,8 +212,8 @@ Google Antigravity 官方 CLI `agy` 的接入，试点范围只有实现角色�
 - 只接 `implement`，只在显式 `foreman run <id> --role implement --engine antigravity --prompt f` 时使用（或续已有的 antigravity 线程）；角色配置和默认引擎不会选中它。`review`、其他角色、`steer`、`--effort` / `--thinking` / `--max-turns` / `--max-budget-usd` / `--writable` 一律明确拒绝。
 - 模型来自 `[roles.implement.antigravity] model`（默认 `gemini-4-neon-high`，档位写在模型名里，所以没有 `--effort`）；`--model` 偏离要 `--model-consent`，和其他引擎一致。
 - **无沙箱，必须有用户同意原话**：agy 没法把写入限制在工作目录内。二选一：本次 `run --full-access "<原话>"`，或本机 `[engines.antigravity] full_access_consent = "<原话>"`。`[roles.implement].full_access = true` 不算（它只对 codex 生效）。同意原话写进 `run-N.full-access`，`status` 显示 `!FULL`，`report` 横幅展示原话。仓库模板不预置同意。
-- **整机同一时间最多 1 个 agy**：已知 bug google-antigravity/antigravity-cli#1884，并发启动 `agy -p` 会接管别的进程正在跑的会话、失控扣额度。桥起跑前拿 `$FOREMAN_HOME/antigravity.lock`（拿不到直接失败，不排队），再查本机有没有别的 agy CLI 进程（命令行含 `/antigravity-cli/`，用户自己开的交互式 agy 也算），有就拒绝并提示先关掉。`run` 另有一道友好预检（`status` 末行显示 antigravity 并发 / 上限 1）。
-- 成功只看 agy 的 `result` 事件：`status == SUCCESS`、无 `denied_actions`、`conversation_id` 与 `response` 非空，**不看 agy 退出码**。rc 映射：0 成功；1 agy 跑了但失败（含软拒绝、print_timeout、被中断、无 result）；3 未开跑（锁 / 进程 / 同意 / 空 conversation_id）；143 被 foreman 超时或终止（桥向 agy 进程组发 SIGTERM，宽限期后 SIGKILL，不留孤儿）。
+- **整机同一时间最多 1 个 agy**：已知 bug google-antigravity/antigravity-cli#1884，并发启动 `agy -p` 会接管别的进程正在跑的会话、失控扣额度。桥起跑前拿 `$FOREMAN_HOME/antigravity.lock`（拿不到直接失败，不排队），再查本机有没有别的 agy CLI 进程（`ps` 的可执行文件路径含 `/antigravity-cli/`，只认可执行文件、不认命令行里提到该路径；用户自己开的交互式 agy 也算），有就拒绝并提示先关掉。`run` 另有一道友好预检（`status` 末行显示 antigravity 并发 / 上限 1）。
+- 成功只看 agy 的 `result` 事件：`status == SUCCESS`、无 `denied_actions`、`conversation_id` 与 `response` 非空，**不看 agy 退出码**。rc 映射：0 成功；1 agy 跑了但失败（含软拒绝、print_timeout、被中断、无 result）；3 未开跑（锁 / 进程 / 同意 / 空 conversation_id / 续跑返回的 id 与请求不一致）；6 最后一条消息缺报告标记（与 claude 一致）；143 被 foreman 超时或终止（桥收到 SIGTERM / SIGHUP 后向 agy 进程组发 SIGTERM，宽限期后 SIGKILL；foreman 超时或终止时不留孤儿）。antigravity 轮次一律用 `--detach` 派发。
 - 续跑：线程 id 就是 `conversation_id`，下一轮自动带 `--conversation`；`usage` / `num_turns` 是整段会话的累计值，报告里标「会话累计」。每轮都会重新带上角色文件与批次背景（agy 没有 system prompt 参数，拼在 prompt 前面）。
 
 **已知限制**
@@ -224,7 +224,10 @@ Google Antigravity 官方 CLI `agy` 的接入，试点范围只有实现角色�
 - 不支持 steer 和提问桥；需要澄清的写进交付报告。
 - headless 下需要审批的动作会被软拒绝，**整轮被取消**（agy 仍退出 0、response 为空）；report 横幅会标出，之后的 tool DONE 事件不代表已执行。
 - 只检测 Homebrew 安装路径的 agy 进程（`/antigravity-cli/`）；其他安装方式的 agy 不会被识别。
-- 报告标记缺失（rc 6）不检查，交付判定靠编排者读 report。
+- 桥被 SIGKILL 时 agy 可能残留（不是孤儿清理的保证范围），下一轮会被存活进程检查拦住，不会并发。
+- 失败细分比 claude 粗：没有 rc 4（额度、认证失效），因为这类情况的 agy 输出还没实测过；agy 根本没起轮次时，也记成 rc 1。
+- 如果 init 事件已经带了会话 id，但 result 里的 `conversation_id` 为空，线程 id 已经写入，而这一轮判为失败。
+- antigravity 线程不做 `--closeout`（完全权限、无审批层，不做 push 和开 PR）：用 `--closeout --engine codex --thread <新线程名>` 收尾，或由编排者手动收尾。
 
 ## 边界与成本
 
