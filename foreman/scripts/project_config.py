@@ -213,6 +213,7 @@ def emit(value) -> None:
 
 def cmd_get(argv: list[str]) -> int:
     path = default = key = repo = None
+    nonempty_str = False
     i = 0
     while i < len(argv):
         if argv[i] == "--path":
@@ -221,6 +222,8 @@ def cmd_get(argv: list[str]) -> int:
             default = argv[i + 1]; i += 2
         elif argv[i] == "--repo":
             repo = argv[i + 1]; i += 2
+        elif argv[i] == "--nonempty-str":
+            nonempty_str = True; i += 1
         else:
             key = argv[i]; i += 1
     if not path or not key:
@@ -244,6 +247,8 @@ def cmd_get(argv: list[str]) -> int:
         value = lookup(repos.get(repo, {}), key)
     if value is None:
         value = lookup(cfg, key)
+    if nonempty_str and value is not None and not (isinstance(value, str) and value.strip()):
+        value = None
     if value is None:
         if default is None:
             return 1

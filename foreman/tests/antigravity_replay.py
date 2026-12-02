@@ -94,6 +94,12 @@ def fake_agy(argv: list[str]) -> int:
         print("some junk, not json", flush=True)
         print("error: boom", file=sys.stderr)
         return 2
+    if scenario == "review_success":
+        print(json.dumps({"event": "init", "conversation_id": "conv-review-ok", "init": {"model": "gemini-4-neon-high"}}), flush=True)
+        print(json.dumps({"event": "result", "result": {"status": "SUCCESS", "conversation_id": "conv-review-ok",
+                                                        "response": "## 总体印象\n\n本次改动符合约定，无阻塞意见。\n",
+                                                        "num_turns": 1, "usage": {"input_tokens": 10, "output_tokens": 20, "total_tokens": 30}}}), flush=True)
+        return 0
     sys.stdout.write((FIXTURES / f"{scenario}.out").read_text(encoding="utf-8"))
     sys.stderr.write((FIXTURES / f"{scenario}.err").read_text(encoding="utf-8"))
     return int((FIXTURES / f"{scenario}.exit").read_text())
@@ -115,7 +121,7 @@ class Case:
     def __init__(self, root: pathlib.Path, scenario: str, *, conversation: str | None = None, consent: bool = True,
                  pattern: str = NO_MATCH, grace: str = "5", marker: str = "", locks: pathlib.Path | None = None,
                  concurrency: int = 1, waits: str = "0.3,0.3", extra_env: dict | None = None,
-                 writable_roots: list[str] | None = None, role: str = "implement"):
+                 writable_roots: list[str] | None = None, role: str = "implement", rc_path: str | None = None):
         self.root = root
         self.work = root / "wt"
         self.work.mkdir()
@@ -135,6 +141,8 @@ class Case:
                "launch_lock_path": str(self.locks / "antigravity.launch.lock"), "concurrency": concurrency,
                "jsonl_path": str(root / "run-1.jsonl"), "stderr_path": str(root / "run-1.stderr"),
                "last_path": str(root / "run-1.last.md"), "meta_path": str(root / "meta.json")}
+        if rc_path is not None:
+            req["rc_path"] = rc_path
         (root / "run-1.request.json").write_text(json.dumps(req))
         self.env = dict(os.environ, FOREMAN_SELFTEST="1", FOREMAN_AGY_BIN=str(HERE), AGY_REPLAY_SCENARIO=scenario,
                         AGY_REPLAY_ARGV=str(self.argv_file), AGY_REPLAY_PIDS=str(self.pids_file),
@@ -719,24 +727,34 @@ def selftest() -> int:
 
     @case("summarize_writable_roots_treated_as_internal")
     def _(root):
-        c = Case(root, "success", writable_roots=["/workspace/deliver"], role="research")
+        c = Case(root, "success", writable_roots=["/workspace/deliver dir"], role="research")
         assert c.run() == 0
         marker = c.events[0]["_foreman"]
-        assert marker["role"] == "research" and marker["writable_roots"] == ["/workspace/deliver"], marker
+        assert marker["role"] == "research" and marker["writable_roots"] == ["/workspace/deliver dir"], marker
         in_deliver = {"event": "step_update", "step_update": {"conversation_id": "x", "step_index": 80, "state": "DONE",
                       "step_type": "tool", "tool_name": "write_file",
-                      "tool_info": {"name": "write_file", "parameters": {"Path": "/workspace/deliver/findings.md"}}}}
+                      "tool_info": {"name": "write_file", "parameters": {"Path": "/workspace/deliver dir/findings.md"}}}}
         with root_jsonl(c).open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(in_deliver) + "\n")
         out = summarize(c)
         assert "工作目录之外的改动" not in out and "findings.md" not in out and "files=0" in out, out
-        outside = {"event": "step_update", "step_update": {"conversation_id": "x", "step_index": 81, "state": "DONE",
-                   "step_type": "tool", "tool_name": "write_file",
-                   "tool_info": {"name": "write_file", "parameters": {"Path": "/workspace/other/oops.txt"}}}}
-        with root_jsonl(c).open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(outside) + "\n")
+        # 相邻目录（前缀撞名或被空格误拆时的前半段）仍被标为越界
+        for idx, bad_path in ((81, "/workspace/deliver/oops.txt"), (82, "/workspace/deliver dir2/oops2.txt")):
+            outside = {"event": "step_update", "step_update": {"conversation_id": "x", "step_index": idx, "state": "DONE",
+                       "step_type": "tool", "tool_name": "write_file",
+                       "tool_info": {"name": "write_file", "parameters": {"Path": bad_path}}}}
+            with root_jsonl(c).open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(outside) + "\n")
         out2 = summarize(c)
-        assert "工作目录之外的改动" in out2 and "/workspace/other/oops.txt" in out2, out2
+        assert "工作目录之外的改动" in out2 and "/workspace/deliver/oops.txt" in out2 and "/workspace/deliver dir2/oops2.txt" in out2, out2
+
+    @case("rc_path_defers_terminal_rc_file")
+    def _(root):
+        pending = root / "run-1.rc.pending"
+        c = Case(root, "review_success", marker="## 总体印象", role="review", rc_path=str(pending))
+        assert c.run() == 0
+        assert pending.read_text() == "0" and not (root / "run-1.rc").exists()
+        assert "## 总体印象" in c.last
 
     case("term_forwarded_no_orphan")(term_case("hang", "5"))
     case("term_ignored_then_sigkill")(term_case("hang_ignore_term", "1"))

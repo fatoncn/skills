@@ -210,10 +210,10 @@ Google Antigravity 官方 CLI `agy` 的接入，五个角色（`implement`、`me
 **怎么用**
 
 - 五个角色和 `review` 都可用，但仍只在显式 `--engine antigravity`（或续已有的 antigravity 线程）时使用；角色配置和默认引擎不会选中它。`--closeout`、`steer`（含 `--from-queue`）、`--thinking` / `--max-turns` / `--max-budget-usd` / `--question-timeout` 一律明确拒绝（`--effort` 见下）。
-- **无沙箱，角色边界只靠 prompt**：agy 无法限制写入范围，也不做按角色的权限兜底或额外的事后写入核对。角色约束完全依赖角色文件加上「本轮位置」里的角色边界说明：
-  - `review`（含 `foreman review --engine antigravity`）：只读，不修改、不创建、不删除任何文件，不 commit；结论写在最后一条消息里。每次 `review` 照旧开新线程，无只读沙箱。
+- **无沙箱，角色边界只靠 prompt**：agy 无法限制写入范围，也不做按角色的权限兜底、不新增事后写入核对。角色约束完全依赖角色文件加上「本轮位置」里的角色边界说明：
+  - `review`（含 `foreman review --engine antigravity`）：只读，不修改、不创建、不删除任何文件，不 commit；结论写在最后一条消息里。每次 `review` 照旧开新线程，无只读沙箱；位置说明去掉可写措辞与临时文件例外。
   - `research`、`accept`：只往 `--writable` 登记的目录写交付物，不改 worktree 里的文件，不 commit。
-  - `implement`、`mechanical`：只改本轮 worktree 里的文件（及 `--writable` 登记的目录，若有）。
+  - `implement`、`mechanical`：只改本轮 worktree 里的文件；带 `--writable` 时注明该目录只用来写交付物。
   - 所有角色都保留「不改写 git 历史（不用 `reset --hard` / `push -f` / `rebase -i`），撤销已提交的改动用 `git revert`」。
 - **`--writable` 放开**：登记方式与 codex / claude 一致（写进 `request.json`、事件流首行标记和本轮位置说明），`report` 照常把它当作内部目录（不标越界，不混入代码改动列表）。
 - 模型来自 `[roles.<角色>.antigravity] model`（默认模板只预置了 `[roles.implement.antigravity]` 的 `gemini-4-neon-high`；模型名的 `-low` / `-medium` / `-high` / `-xhigh` 后缀就是默认推理档）；未配时报错提示去配置或用 `--model` 加 `--model-consent`。`--model` 偏离要 `--model-consent`，和其他引擎一致。**推理档**：`--effort low|medium|high|xhigh`（缺省取 `[roles.<角色>.antigravity] effort`）把后缀换成新档位，如 `gemini-4-neon-high` + `--effort xhigh` → `gemini-4-neon-xhigh`；agy 的 `--model` 带后缀时再传 `--effort` 会冲突，所以桥只传换好的模型名。模型名不带后缀、档位不在四档内时在派发前明确报错；只改档位不需要 `--model-consent`。本账号 `agy models` 已核实 neon 四档都存在，别的模型族没有的档位由 agy 自己报 invalid model（rc 1）。

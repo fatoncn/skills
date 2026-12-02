@@ -345,6 +345,16 @@ PY2
 role_cfg() { local v; v="$(cfg_opt "roles.$1.$2")"; if [ -n "$v" ]; then printf '%s' "$v"; else gcfg "roles.$1.$2" ""; fi; }
 claude_role_cfg() { role_cfg "$1" "claude.$2"; }
 antigravity_cfg() { local v; v="$(cfg_opt "engines.antigravity.$1")"; [ -n "$v" ] || v="$(gcfg "engines.antigravity.$1" "")"; printf '%s' "$v"; }
+antigravity_consent_cfg() {  # 校验 TOML 类型为非空字符串（排除整数 / 布尔 / 空白），否则当作未配置
+  local v=""
+  if [ -n "$PROJECT_TOML" ] && [ -f "$PROJECT_TOML" ]; then
+    v="$(python3 "$PY_CONFIG" get --path "$PROJECT_TOML" --repo "$REPO_SLUG" --nonempty-str engines.antigravity.full_access_consent --default "" 2>/dev/null || true)"
+  fi
+  if [ -z "$v" ] && [ -f "$GLOBAL_TOML" ]; then
+    v="$(python3 "$PY_CONFIG" get --path "$GLOBAL_TOML" --nonempty-str engines.antigravity.full_access_consent --default "" 2>/dev/null || true)"
+  fi
+  printf '%s' "$v"
+}
 role_defined() { [ -n "$(role_cfg "$1" model)" ]; }
 require_role() { role_defined "$1" || die "角色 '$1' 未定义。在 $GLOBAL_TOML 的 [roles.$1] 里定义 engine / model / effort（跨项目），或在 $PROJECT_TOML 里覆盖"; }
 
@@ -812,7 +822,7 @@ stage_call() {
   : > "$f.argv"
   for a in "$@"; do printf '%s\0' "$a" >> "$f.argv"; done
   : > "$f.jsonl"
-  rm -f "$f.rc" "$f.pid"
+  rm -f "$f.rc" "$f.rc.pending" "$f.pid"
 }
 
 exec_call() {
@@ -828,7 +838,7 @@ exec_call() {
   local argv=() a
   while IFS= read -r -d '' a; do argv[${#argv[@]}]="$a"; done < "$f.argv"
   mark_dispatched "$f"
-  rm -f "$f.rc"
+  rm -f "$f.rc" "$f.rc.pending"
   local rc=0 pid wd
   if [ "$engine" = "pi" ]; then
     ( cd "$cwd" && exec "${argv[@]}" >"$f.jsonl" 2>"$f.stderr" ) &
@@ -842,9 +852,19 @@ exec_call() {
   wd=$!
   wait "$pid" || rc=$?
   { kill "$wd" && wait "$wd"; } >/dev/null 2>&1 || true
-  # review --out：复审者只读写不了文件，由脚本把报告（最后一条消息）拷到编排者指定的位置；先拷再写 rc，wait 看到结束时文件已在
-  if [ -s "$f.out" ] && [ -s "$f.last.md" ]; then cp "$f.last.md" "$(cat "$f.out")" 2>/dev/null || true; fi
-  printf '%s' "$rc" > "$f.rc"
+  # review --out：复审者只读写不了文件，由脚本把报告（最后一条消息）拷到编排者指定的位置；先拷再发 .rc，status/wait 看到 DONE 时文件已在
+  if [ -s "$f.out" ] && [ -s "$f.last.md" ]; then
+    local out_dst out_tmp; out_dst="$(cat "$f.out")"
+    out_tmp="$(mktemp "$(dirname "$out_dst")/.foreman-out.XXXXXX" 2>/dev/null || true)"
+    if [ -n "$out_tmp" ] && cp "$f.last.md" "$out_tmp" 2>/dev/null; then
+      mv -f "$out_tmp" "$out_dst" 2>/dev/null || rm -f "$out_tmp"
+    else
+      rm -f "${out_tmp:-}" 2>/dev/null || true
+      cp "$f.last.md" "$out_dst" 2>/dev/null || true
+    fi
+  fi
+  rm -f "$f.rc.pending"
+  publish_marker "$f.rc" "$rc"
   rm -f "$f.pid"
   if [ -n "$rmwt" ] && [ -d "$rmwt" ]; then
     git -C "$MAIN_REPO" worktree remove --force "$rmwt" || echo "!! 一次性副本未能删除: $rmwt" >&2
@@ -1081,7 +1101,14 @@ release_antigravity_runs() {  # <票目录> [线程名]
     local vrc=0; python3 "$PY_ANTIGRAVITY" verify "$f.request.json" "$pid" TERM || vrc=$?
     if [ "$vrc" -eq 0 ]; then
       unlock_runs; rc=0
-      for i in $(seq 1 "$HOLD_TERM_GRACE"); do { [ -f "$f.rc" ] || ! kill -0 "$pid" 2>/dev/null; } && break; sleep 1; done
+      for i in $(seq 1 "$HOLD_TERM_GRACE"); do
+        [ -f "$f.rc" ] && break
+        if ! kill -0 "$pid" 2>/dev/null; then
+          local j; for j in 1 2 3 4 5 6 7 8 9 10; do [ -f "$f.rc" ] && break; sleep 0.1; done
+          break
+        fi
+        sleep 1
+      done
       if [ -f "$f.rc" ] || ! kill -0 "$pid" 2>/dev/null; then echo "  已停止 antigravity 轮次（${f##*/}，TERM → rc $(cat "$f.rc" 2>/dev/null || echo '?')）"
       else echo "  已向 antigravity 轮次（${f##*/}）发 TERM，但 ${HOLD_TERM_GRACE} 秒内还没退出；桥自己会在宽限期后 SIGKILL agy，稍后看 foreman status"; fi
     else
@@ -1119,7 +1146,7 @@ os.execvp(sys.argv[1], sys.argv[1:])' bash "$SCRIPT_PATH" __exec "$MAIN_REPO" "$
 
 # 开发者指令 = 角色提示词 + 批次背景（meta.context）+ 额外 --context 文件
 # 本轮位置：每轮生成、放在 prompt 顶部（不放开发者指令：常驻线程的开发者指令在载入时定死，而位置每轮可能换 PR）
-POSITION_WRITABLE=""   # run --writable 放开的目录，写进位置块；review 没有
+POSITION_WRITABLE=()   # run --writable 登记的目录（数组，保完整路径含空格）；review 没有
 POSITION_TIMEOUT=""
 POSITION_ENGINE=""
 POSITION_ROLE=""
@@ -1135,7 +1162,11 @@ position_block() {
       research|accept)
         echo "- **角色边界（${POSITION_ROLE} · 仅靠本说明约束，无沙箱）**：只往 \`--writable\` 登记的目录写交付物，不改 worktree 里的文件，不 commit。" ;;
       *)
-        echo "- **角色边界（${POSITION_ROLE:-implement} · 仅靠本说明约束，无沙箱）**：只改本轮 worktree 里的文件${POSITION_WRITABLE:+（及下方 \`--writable\` 登记的目录）}，不要写进项目根或主检出。" ;;
+        if [ "${#POSITION_WRITABLE[@]}" -gt 0 ]; then
+          echo "- **角色边界（${POSITION_ROLE:-implement} · 仅靠本说明约束，无沙箱）**：只改本轮 worktree 里的文件；\`--writable\` 登记的目录只用来写交付物，不要写进项目根或主检出。"
+        else
+          echo "- **角色边界（${POSITION_ROLE:-implement} · 仅靠本说明约束，无沙箱）**：只改本轮 worktree 里的文件，不要写进项目根或主检出。"
+        fi ;;
     esac
   else echo "- cwd：\`${PROJECT_ROOT}\`（项目根）"; fi
   if command -v rg >/dev/null 2>&1; then echo "- 执行环境：rg: 有"
@@ -1153,8 +1184,17 @@ position_block() {
   if [ "$POSITION_ENGINE" = "claude" ]; then
     echo "- Claude 预算：工具调用轮数上限 ${POSITION_MAX_TURNS}、预算 \$${POSITION_MAX_BUDGET_USD}"
   fi
-  local d; for d in $POSITION_WRITABLE; do echo "- 交付目录（额外可写）：\`${d}\`"; done
-  echo '- 临时文件：本轮需要写测试或脚本的临时文件时，写系统临时目录（$TMPDIR''，或已确认可写的 /tmp）。这是上面写入范围的例外。不要写进工作树或交付目录，交付目录只放交付物。'
+  local d
+  for d in ${POSITION_WRITABLE[@]+"${POSITION_WRITABLE[@]}"}; do
+    if [ "$POSITION_ENGINE" = "antigravity" ] && [ "${POSITION_ROLE:-}" = "review" ]; then
+      echo "- 供参考的材料目录（只读）：\`${d}\`"
+    else
+      echo "- 交付目录（额外可写）：\`${d}\`"
+    fi
+  done
+  if [ "$POSITION_ENGINE" != "antigravity" ] || [ "${POSITION_ROLE:-}" != "review" ]; then
+    echo '- 临时文件：本轮需要写测试或脚本的临时文件时，写系统临时目录（$TMPDIR''，或已确认可写的 /tmp）。这是上面写入范围的例外。不要写进工作树或交付目录，交付目录只放交付物。'
+  fi
 }
 prepend_position() {  # <prompt 文件>
   local tmp; tmp="$(mktemp)"; { position_block; printf '\n---\n\n'; cat "$1"; } > "$tmp" && mv "$tmp" "$1"
@@ -1204,12 +1244,12 @@ PY
 # 沙箱只走两处：thread/start 的 sandbox 模式 + 进程级 -c 覆盖（writable_roots / network_access）。
 # **不要**再往 turn/start 传结构化 sandboxPolicy：0.153.4 实测带上它后 git 写 worktree gitdir 的 index.lock / HEAD.lock
 # 一律 Operation not permitted，而且那些命令不产生 commandExecution 事件（编排者看不见失败）。见 references/codex-app-server.md。
-config_overrides_json() {  # <mode> <worktree> <effort> <extra writable>
-  local mode="$1" wt="$2" effort="$3" extra="$4"
+config_overrides_json() {  # <mode> <worktree> <effort> [extra writable...]
+  local mode="$1" wt="$2" effort="$3"; shift 3
   local gitdir=""; if [ "$mode" != "read-only" ] && [ "$IN_GIT" -eq 1 ]; then gitdir="$(git -C "$wt" rev-parse --path-format=absolute --git-common-dir)"; fi
   local net web ask; net="$(cfg codex.sandbox_network true)"; web="$(cfg codex.web_search true)"; ask="$(cfg codex.request_user_input true)"
   case "$ask" in true|false) ;; *) die "codex.request_user_input 必须是 true 或 false" ;; esac
-  python3 - "$mode" "$gitdir" "$net" "$web" "$effort" "$ask" $extra <<'PY'
+  python3 - "$mode" "$gitdir" "$net" "$web" "$effort" "$ask" "$@" <<'PY'
 import json, sys
 mode, gitdir, net, web, effort, ask, *extra = sys.argv[1:]
 ov = [["tools.web_search", web], ["features.default_mode_request_user_input", ask]]
@@ -1326,7 +1366,7 @@ record_model_consent() { # <轮次文件前缀> <用户原话>
 
 cmd_run() {
   local issue="" prompt_file="" role="" closeout=0 engine="" model="" effort="" detach=0 timeout=1800 title="" tname="" prname=""
-  local writable="" extra_ctx="" thinking="" qtimeout="" full_access_reason="" full_access_flag=0 no_check=0
+  local writable=() extra_ctx="" thinking="" qtimeout="" full_access_reason="" full_access_flag=0 no_check=0
   local max_turns="" max_budget_usd="" model_consent=""
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -1345,7 +1385,7 @@ cmd_run() {
       --detach) detach=1; shift ;;
       --timeout) timeout="$2"; shift 2 ;;
       --no-check) no_check=1; shift ;;
-      --writable) writable="$writable $2"; shift 2 ;;
+      --writable) writable[${#writable[@]}]="$2"; shift 2 ;;
       --new-thread|--new-session) die "run: --new-thread 已取消。同名线程不覆盖：要重开就 foreman release <id> --thread <名> 放掉旧的，再 run --role <角色> --thread <新名> 另起（旧线程的账本保留）" ;;
       --question-timeout) qtimeout="$2"; shift 2 ;;
       --max-turns) max_turns="$2"; shift 2 ;;
@@ -1441,8 +1481,8 @@ cmd_run() {
     # agy 无法限制在工作目录内：必须有用户同意原话（run --full-access，或本机 [engines.antigravity] full_access_consent）。
     # [roles.<名>].full_access 只对 codex 生效，不算数。
     if [ "$full_access" -eq 0 ]; then
-      full_access_reason="$(antigravity_cfg full_access_consent)"
-      [[ "$full_access_reason" = *[![:space:]]* && "$full_access_reason" != true && "$full_access_reason" != false ]] ||
+      full_access_reason="$(antigravity_consent_cfg)"
+      [ -n "$full_access_reason" ] ||
         die "run: antigravity 无法把写入限制在工作目录内，每轮都是完全权限，必须有用户同意原话：run --full-access \"<原话>\"，或本机配置 [engines.antigravity] full_access_consent"
       full_access=1
       echo "!! 本轮按本机配置里的用户同意使用完全权限（无沙箱、无审批）。原话记录: $full_access_reason" >&2
@@ -1482,10 +1522,10 @@ cmd_run() {
   fi
   prompt_file="$dir/run-$n.prompt.md"
   [ "$engine" != "claude" ] || claude_apply_steers "$dir" "$tname" "$prompt_file"
-  POSITION_WRITABLE="$writable"; POSITION_TIMEOUT="$timeout"; POSITION_ENGINE="$engine"; POSITION_ROLE="$role"
+  POSITION_WRITABLE=(${writable[@]+"${writable[@]}"}); POSITION_TIMEOUT="$timeout"; POSITION_ENGINE="$engine"; POSITION_ROLE="$role"
   POSITION_MAX_TURNS="$max_turns"; POSITION_MAX_BUDGET_USD="$max_budget_usd"
   prepend_position "$prompt_file"
-  POSITION_WRITABLE=""; POSITION_TIMEOUT=""; POSITION_ENGINE=""; POSITION_ROLE=""; POSITION_MAX_TURNS=""; POSITION_MAX_BUDGET_USD=""
+  POSITION_WRITABLE=(); POSITION_TIMEOUT=""; POSITION_ENGINE=""; POSITION_ROLE=""; POSITION_MAX_TURNS=""; POSITION_MAX_BUDGET_USD=""
   # run-N.role 给 summarize 选探针放行表：收尾轮写 closeout（阶段标记，放行对自己 PR 的 push / gh 写），其它写角色名
   if [ "$closeout" -eq 1 ]; then printf 'closeout' > "$dir/run-$n.role"; else printf '%s' "$role" > "$dir/run-$n.role"; fi
   if [ "$full_access" -eq 1 ]; then printf '%s' "$full_access_reason" > "$dir/run-$n.full-access"; else rm -f "$dir/run-$n.full-access"; fi
@@ -1521,7 +1561,7 @@ cmd_run() {
         "codex_bin=$CODEX_BIN" "home=$run_home" "cwd=$PROJECT_ROOT" "work_dir=$wt" \
         "thread_name=$thread_name" "title=$title" "prompt_source=$orig_prompt" \
         "sandbox=$sb" "user_explicitly_approved_full_access=@json:$([ "$full_access" -eq 1 ] && echo true || echo false)" "full_access_reason=$full_access_reason" \
-        "config_overrides=@json:$(config_overrides_json workspace-write "$wt" "$effort" "$wt $writable")" \
+        "config_overrides=@json:$(config_overrides_json workspace-write "$wt" "$effort" "$wt" ${writable[@]+"${writable[@]}"})" \
         "approval_policy=$ap" "approvals_reviewer=$ar" "approvals=$(cfg codex.approvals decline)" \
         "model=$model" "effort=$effort" \
         "developer_instructions=@file:$dir/run-$n.dev.md" "prompt=@file:$prompt_file" "report_marker=$report_marker" \
@@ -1535,7 +1575,7 @@ cmd_run() {
       ;;
     pi)
       command -v pi >/dev/null || die "pi 未安装（可选执行器）。装法见 references/pi-cli.md，或改用默认的 codex"
-      [ -z "$writable" ] || die "run: --writable 只对 codex 有意义（pi 没有沙箱）"
+      [ "${#writable[@]}" -eq 0 ] || die "run: --writable 只对 codex 有意义（pi 没有沙箱）"
       local role_file
       role_file="$(role_prompt_file "$rf_role")"
       thread_set "$issue" "$tname" ref "${issue}-${tname}"
@@ -1561,7 +1601,7 @@ EOF
       if [ -n "$thread" ]; then thread_json="$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$thread")"; else thread_json=null; fi
       [ -n "$qtimeout" ] || qtimeout="$(cfg claude.question_timeout 1800)"
       thread_name="$(build_thread_name "$issue" "$title" "$orig_prompt" "$( [ "$closeout" -eq 1 ] && echo 收尾 || { [ "$n" -gt 1 ] && echo "返工 第${n}轮" || echo 实现; } )")"
-      roots_json="$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1:]))' $writable)"
+      roots_json="$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1:]))' ${writable[@]+"${writable[@]}"})"
       if [ -n "$thread" ]; then echo "==> claude run #$n  issue=$issue  线程=$tname role=$role$([ "$closeout" -eq 1 ] && echo '(收尾)')  续 ${thread:0:8}…  model=$model effort=$effort"
       else echo "==> claude run #$n  issue=$issue  线程=$tname role=$role$([ "$closeout" -eq 1 ] && echo '(收尾)')  新开  model=$model effort=$effort"; fi
       write_request "$dir/run-$n.request.json" \
@@ -1583,7 +1623,7 @@ EOF
       assemble_dev_instructions "$role_file" "$issue" "$extra_ctx" "$dir/run-$n.dev.md" 1
       thread="$(thread_get "$issue" "$tname" ref)"
       if [ -n "$thread" ]; then thread_json="$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$thread")"; else thread_json=null; fi
-      roots_json="$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1:]))' $writable)"
+      roots_json="$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1:]))' ${writable[@]+"${writable[@]}"})"
       local how="新开"; [ -z "$thread" ] || how="续 ${thread:0:8}…"
       echo "==> antigravity run #$n  issue=$issue  线程=$tname role=$role$([ "$closeout" -eq 1 ] && echo '(收尾)')  ${how}  model=$model${effort:+ effort=$effort}  !!完全权限（无沙箱）"
       write_request "$dir/run-$n.request.json" \
@@ -1593,7 +1633,7 @@ EOF
         "user_explicitly_approved_full_access=@json:true" "full_access_reason=$full_access_reason" \
         "closeout=@json:$([ "$closeout" -eq 1 ] && echo true || echo false)" "report_marker=$report_marker" \
         "slot_prefix=$FOREMAN_ROOT/antigravity.slot" "launch_lock_path=$FOREMAN_ROOT/antigravity.launch.lock" "concurrency=@json:$(antigravity_concurrency_limit)" "agy_bin=$(antigravity_cfg bin)" \
-        "jsonl_path=$dir/run-$n.jsonl" "stderr_path=$dir/run-$n.stderr" "last_path=$dir/run-$n.last.md" "meta_path=$dir/meta.json"
+        "jsonl_path=$dir/run-$n.jsonl" "stderr_path=$dir/run-$n.stderr" "last_path=$dir/run-$n.last.md" "rc_path=$dir/run-$n.rc.pending" "meta_path=$dir/meta.json"
       echo "    cwd=$wt  PR=${PR_NAME:-无}  timeout=${timeout}s"
       stage_call "$dir" run "$n" "$wt" "$timeout" "" antigravity -- python3 "$PY_ANTIGRAVITY" run "$dir/run-$n.request.json"
       ;;
@@ -1678,8 +1718,8 @@ cmd_review() {
   elif [ "$engine" = antigravity ]; then
     resolve_antigravity_model_effort review review "$model" "$model_explicit" "$effort"
     model="$AGY_MODEL"; effort="$AGY_EFFORT"
-    full_access_reason="$(antigravity_cfg full_access_consent)"
-    [[ "$full_access_reason" = *[![:space:]]* && "$full_access_reason" != true && "$full_access_reason" != false ]] ||
+    full_access_reason="$(antigravity_consent_cfg)"
+    [ -n "$full_access_reason" ] ||
       die "review: antigravity 没有只读沙箱，每轮都是完全权限，必须先在本机配置 [engines.antigravity] full_access_consent = \"<用户原话>\""
     echo "!! 本轮按本机配置里的用户同意使用完全权限（无沙箱、无审批）。原话记录: $full_access_reason" >&2
   else
@@ -1863,7 +1903,7 @@ EOF
       "user_explicitly_approved_full_access=@json:true" "full_access_reason=$full_access_reason" \
       "closeout=@json:false" "report_marker=$report_marker" \
       "slot_prefix=$FOREMAN_ROOT/antigravity.slot" "launch_lock_path=$FOREMAN_ROOT/antigravity.launch.lock" "concurrency=@json:$(antigravity_concurrency_limit)" "agy_bin=$(antigravity_cfg bin)" \
-      "jsonl_path=$dir/review-$n.jsonl" "stderr_path=$dir/review-$n.stderr" "last_path=$dir/review-$n.last.md" "meta_path=$dir/meta.json"
+      "jsonl_path=$dir/review-$n.jsonl" "stderr_path=$dir/review-$n.stderr" "last_path=$dir/review-$n.last.md" "rc_path=$dir/review-$n.rc.pending" "meta_path=$dir/meta.json"
     stage_call "$dir" review "$n" "$wt" "$timeout" "" antigravity -- python3 "$PY_ANTIGRAVITY" run "$dir/review-$n.request.json"
   else
     command -v pi >/dev/null || die "pi 未安装"
@@ -3274,7 +3314,7 @@ doctor_antigravity() {  # 随 doctor_claude 一起打印；agy 不会被执行�
   echo; echo "--- antigravity（beta，五个角色与 review 均可用，显式 --engine antigravity）---"
   local agy="${FOREMAN_AGY_BIN:-$(antigravity_cfg bin)}"; [ -n "$agy" ] || agy="$(command -v agy || true)"
   if [ -n "$agy" ]; then echo "agy:     $agy → $("$agy" --version 2>&1 | head -1)"; else echo "  （没找到 agy；不用反重力可忽略）"; fi
-  if [ -n "$(antigravity_cfg full_access_consent)" ]; then echo "  [OK]  已配置 full_access_consent（本机同意）"
+  if [ -n "$(antigravity_consent_cfg)" ]; then echo "  [OK]  已配置 full_access_consent（本机同意）"
   else echo "  [--]  未配置 full_access_consent（每次 run 需带 --full-access \"<原话>\"；review 须配置此项）"; fi
   local configured="" role
   for role in implement review mechanical research accept; do
@@ -3443,7 +3483,7 @@ foreman <command>            执行器: codex（默认，app-server）| claude�
                            antigravity（beta）：五个角色和 review 均可用、必须显式 --engine antigravity；无沙箱、角色边界仅靠 prompt，需 --full-access "<原话>" 或本机 [engines.antigravity] full_access_consent；
                            并发上限 [engines.antigravity] concurrency（1-3，缺省 1；轮次运行期间别自己开 agy）；--effort 换模型名档位后缀；--writable 放开；不接 steer / --closeout；release 能停
   review <id> [--prompt REVIEW.md] [--out 报告文件] [--title <内容>] [--engine codex|claude|pi|antigravity] [--model m] [--model-consent "<原话>"] [--effort e] [--detach] [--timeout 1800]
-                           对抗性复审：只读沙箱、新线程（ephemeral）、就地审，挑破坏项目 / 仓库约定与最佳实践的地方，只提意见编排者拍板；--prompt 给需求口径；pi 档一次性副本
+                           对抗性复审：只读沙箱、新线程（ephemeral）、就地审，挑破坏项目 / 仓库约定与最佳实践的地方，只提意见编排者拍板；--prompt 给需求口径；pi 档一次性副本；antigravity 无沙箱，只读靠 prompt
   steer <id> [--thread <名>] (<文本> | --file <f> | --from-queue N)
                            口径变化默认立刻通知并用 tail 确认方向；已排队的 run 想立即生效用 --from-queue N
                            turn 已结束则转为新排队轮次，30 秒内等回执；默认线程 implement

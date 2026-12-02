@@ -504,7 +504,8 @@ def run_bridge(request_path: pathlib.Path) -> int:
                               "usage": res.get("usage") or {}, "usage_basis": "session_cumulative",
                               "num_turns": res.get("num_turns"), "attempts": attempts, "retries": retries,
                               "engine_down_kind": down_kind or None, "ended_at": now_iso()})
-        pathlib.Path(str(stem) + ".rc").write_text(str(final_rc), encoding="utf-8")
+        rc_target = pathlib.Path(req.get("rc_path") or (str(stem) + ".rc"))
+        rc_target.write_text(str(final_rc), encoding="utf-8")
     return final_rc
 
 

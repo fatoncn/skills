@@ -6,6 +6,12 @@ antigravity_selftest() {
   cp "$cfg" "$T/config.before-antigravity.toml"
   agy_env=(env FOREMAN_AGY_BIN="$SKILL_DIR/tests/antigravity_replay.py" FOREMAN_SELFTEST=1 FOREMAN_AGY_PROCESS_PATTERN=NO-SUCH-AGY-PROCESS-TOKEN AGY_REPLAY_ARGV="$T/agy.argv")
   local run_agy=("${agy_env[@]}" "$F" run 1 --role implement --engine antigravity --prompt "$T/brief.md" --no-check --timeout 60)
+  agy_expect_reject() {
+    local name="$1" pat="$2" r_out r_rc; shift 2
+    r_out="$("$@" 2>&1)"; r_rc=$?
+    if [ "$r_rc" -ne 0 ] && printf '%s' "$r_out" | grep -q -- "$pat"; then ok "$name"
+    else bad "$name" "rc=${r_rc}，未命中「${pat}」；尾行: $(printf '%s' "$r_out" | tail -1 | cut -c1-120)"; fi
+  }
 
   echo "== antigravity 引擎（beta）=="
   python3 -B "$SKILL_DIR/tests/antigravity_replay.py" --selftest > "$T/agy-replay.out" 2>&1; rc=$?
@@ -13,21 +19,33 @@ antigravity_selftest() {
   while IFS= read -r line; do ok "${line%% PASS}"; done < <(grep ' PASS$' "$T/agy-replay.out")
   grep ' FAIL' "$T/agy-replay.out" | while IFS= read -r line; do bad "$line"; done
 
-  # ---- 范围外 / 无同意：一律明确 die ----
-  expect_grep "antigravity 没有用户同意原话就拒绝" "必须有用户同意原话" "${run_agy[@]}" --thread agy-noconsent --title noconsent
+  # ---- 范围外 / 无同意 / 保留拒绝：非零退出且明确 die ----
+  agy_expect_reject "antigravity 没有用户同意原话就拒绝" "必须有用户同意原话" "${run_agy[@]}" --thread agy-noconsent --title noconsent
   python3 - "$cfg" <<'PY2'
 import pathlib, sys
 p = pathlib.Path(sys.argv[1]); p.write_text(p.read_text().replace("[roles.implement]\n", "[roles.implement]\nfull_access = true\n", 1))
 PY2
-  expect_grep "[roles.implement].full_access = true 不能满足 antigravity 的同意" "必须有用户同意原话" "${run_agy[@]}" --thread agy-rolefull --title rolefull
+  agy_expect_reject "[roles.implement].full_access = true 不能满足 antigravity 的同意" "必须有用户同意原话" "${run_agy[@]}" --thread agy-rolefull --title rolefull
   cp "$T/config.before-antigravity.toml" "$cfg"
-  expect_grep "antigravity 配 --thinking 被拒" "不接 --thinking" "${run_agy[@]}" --thread agy-think --thinking high --full-access "测试同意" --title think
-  expect_grep "antigravity 配 --max-turns 被拒" "不接 --thinking / --max-turns" "${run_agy[@]}" --thread agy-mt --max-turns 5 --full-access "测试同意" --title mt
-  expect_grep "antigravity 配 --max-budget-usd 被拒" "--max-budget-usd" "${run_agy[@]}" --thread agy-mb --max-budget-usd 2 --full-access "测试同意" --title mb
-  expect_grep "antigravity 配 --question-timeout 被拒" "--question-timeout" "${run_agy[@]}" --thread agy-qt --question-timeout 5 --full-access "测试同意" --title qt
-  expect_grep "未配 [roles.mechanical.antigravity] model 时报错提示配置或 --model-consent" "没有 antigravity 档位.*--model-consent" "${agy_env[@]}" "$F" run 1 --role mechanical --engine antigravity --thread agy-nomodel --prompt "$T/brief.md" --full-access "测试同意" --no-check
-  expect_grep "review 未配 [roles.review.antigravity] model 时报错提示配置或 --model-consent" "没有 antigravity 档位.*--model-consent" "${agy_env[@]}" "$F" review 1 --engine antigravity
-  expect_grep "review 配 antigravity 缺少本机 full_access_consent 时被拒" "full_access_consent" "${agy_env[@]}" "$F" review 1 --engine antigravity --model gemini-4-neon-high --model-consent "测试同意"
+  agy_expect_reject "antigravity 配 --thinking 被拒" "不接 --thinking" "${run_agy[@]}" --thread agy-think --thinking high --full-access "测试同意" --title think
+  agy_expect_reject "antigravity 配 --max-turns 被拒" "不接 --thinking / --max-turns" "${run_agy[@]}" --thread agy-mt --max-turns 5 --full-access "测试同意" --title mt
+  agy_expect_reject "antigravity 配 --max-budget-usd 被拒" "--max-budget-usd" "${run_agy[@]}" --thread agy-mb --max-budget-usd 2 --full-access "测试同意" --title mb
+  agy_expect_reject "antigravity 配 --question-timeout 被拒" "--question-timeout" "${run_agy[@]}" --thread agy-qt --question-timeout 5 --full-access "测试同意" --title qt
+  agy_expect_reject "未配 [roles.mechanical.antigravity] model 时报错提示配置或 --model-consent" "没有 antigravity 档位.*--model-consent" "${agy_env[@]}" "$F" run 1 --role mechanical --engine antigravity --thread agy-nomodel --prompt "$T/brief.md" --full-access "测试同意" --no-check
+  agy_expect_reject "review 未配 [roles.review.antigravity] model 时报错提示配置或 --model-consent" "没有 antigravity 档位.*--model-consent" "${agy_env[@]}" "$F" review 1 --engine antigravity
+  agy_expect_reject "review 配 antigravity 缺少本机 full_access_consent 时被拒" "full_access_consent" "${agy_env[@]}" "$F" review 1 --engine antigravity --model gemini-4-neon-high --model-consent "测试同意"
+  # full_access_consent 类型校验：整数 / 布尔 / 空白均当作未配置并拒绝（run 与 review 共用）
+  local bad_val bad_label
+  for bad_val in '1|整数' 'true|布尔' '"   "|空白'; do
+    bad_label="${bad_val#*|}"
+    python3 - "$cfg" "${bad_val%%|*}" <<'PY2'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1]); p.write_text(p.read_text().replace("[engines.antigravity]\n", f"[engines.antigravity]\nfull_access_consent = {sys.argv[2]}\n", 1))
+PY2
+    agy_expect_reject "full_access_consent=${bad_label} 在 run 时被拒" "必须有用户同意原话" "${run_agy[@]}" --thread "agy-badc" --title badc
+    agy_expect_reject "full_access_consent=${bad_label} 在 review 时被拒" "full_access_consent" "${agy_env[@]}" "$F" review 1 --engine antigravity --model gemini-4-neon-high --model-consent "测试同意"
+    cp "$T/config.before-antigravity.toml" "$cfg"
+  done
   python3 - "$cfg" <<'PY2'
 import pathlib, re, sys
 p = pathlib.Path(sys.argv[1]); text = p.read_text()
@@ -35,9 +53,10 @@ new = re.sub(r'(\[roles\.implement\]\n(?:#.*\n)*engine = )"codex"', r'\1"antigra
 new = re.sub(r'(\[roles\.review\]\n(?:#.*\n)*engine = )"codex"', r'\1"antigravity"', new, count=1)
 assert new != text; p.write_text(new)
 PY2
-  expect_grep "antigravity 不会从角色配置里被隐式选中（run）" "必须显式 --engine antigravity" "${agy_env[@]}" "$F" run 1 --role implement --thread agy-implicit --prompt "$T/brief.md" --full-access "测试同意" --no-check
-  expect_grep "antigravity 不会从角色配置里被隐式选中（review）" "必须显式 --engine antigravity" "${agy_env[@]}" "$F" review 1
+  agy_expect_reject "antigravity 不会从角色配置里被隐式选中（run）" "必须显式 --engine antigravity" "${agy_env[@]}" "$F" run 1 --role implement --thread agy-implicit --prompt "$T/brief.md" --full-access "测试同意" --no-check
+  agy_expect_reject "antigravity 不会从角色配置里被隐式选中（review）" "必须显式 --engine antigravity" "${agy_env[@]}" "$F" review 1
   cp "$T/config.before-antigravity.toml" "$cfg"
+  expect_grep "--help 复审行注明 antigravity 无沙箱只读靠 prompt" "antigravity 无沙箱，只读靠 prompt" "$F" --help
 
   # ---- 经 foreman.sh 的完整一轮 ----
   "${agy_env[@]}" AGY_REPLAY_SCENARIO=interrupted "$F" run 1 --role implement --engine antigravity --thread agy-ok --prompt "$T/brief.md" \
@@ -63,11 +82,11 @@ PY2
   expect_grep "status 显示 antigravity 轮次与 !FULL" "agy-ok!FULL" "$F" status 1
   expect_grep "status 末尾列出 antigravity 并发池" "antigravity: 0 / 上限 1" "$F" status 1
   expect_grep "report 横幅展示同意原话" "用户同意原话: 测试用同意原话" "$F" report 1
-  expect_grep "antigravity 线程拒绝 --closeout" "线程不做收尾" "${agy_env[@]}" "$F" run 1 --closeout --thread agy-ok --prompt "$T/brief.md" --full-access "测试同意" --no-check
-  expect_grep "对 antigravity 线程 steer 被拒" "不支持 steer" "$F" steer 1 --thread agy-ok "补充"
-  expect_grep "对 antigravity 线程 steer --from-queue 被拒" "不支持 steer" "$F" steer 1 --thread agy-ok --from-queue 1
+  agy_expect_reject "antigravity 线程拒绝 --closeout" "线程不做收尾" "${agy_env[@]}" "$F" run 1 --closeout --thread agy-ok --prompt "$T/brief.md" --full-access "测试同意" --no-check
+  agy_expect_reject "对 antigravity 线程 steer 被拒" "不支持 steer" "$F" steer 1 --thread agy-ok "补充"
+  agy_expect_reject "对 antigravity 线程 steer --from-queue 被拒" "不支持 steer" "$F" steer 1 --thread agy-ok --from-queue 1
 
-  # ---- 放开其余四个角色、--writable 与 foreman review --engine antigravity ----
+  # ---- 放开其余四个角色、含空格 --writable 与 foreman review --engine antigravity ----
   python3 - "$cfg" <<'PY2'
 import pathlib, sys
 p = pathlib.Path(sys.argv[1]); text = p.read_text()
@@ -76,15 +95,17 @@ for r in ("mechanical", "review", "research", "accept"):
     text += f'\n[roles.{r}.antigravity]\nmodel = "gemini-4-neon-high"\n'
 p.write_text(text)
 PY2
-  mkdir -p "$T/agy-deliver" "$T/agy-evidence"
-  local rname rthr rwr
+  mkdir -p "$T/agy space dir/deliver" "$T/agy-evidence" "$T/agy-mech-deliver" "$T/agy-review-ref"
+  local rname rthr rwr wr_args
   for rname in mechanical research accept review; do
     rthr="agy-role-${rname}"
-    if [ "$rname" = "research" ]; then rwr="$T/agy-deliver"
+    if [ "$rname" = "research" ]; then rwr="$T/agy space dir/deliver"
     elif [ "$rname" = "accept" ]; then rwr="$T/agy-evidence"
-    else rwr=""; fi
+    elif [ "$rname" = "mechanical" ]; then rwr="$T/agy-mech-deliver"
+    else rwr="$T/agy-review-ref"; fi
+    wr_args=(--writable "$rwr")
     "${agy_env[@]}" "$F" run 1 --role "$rname" --engine antigravity --thread "$rthr" --prompt "$T/brief.md" \
-      ${rwr:+--writable "$rwr"} --title "agy-${rname}" --no-check --timeout 60 > "$T/agy-role-${rname}.out" 2>&1; rc=$?
+      "${wr_args[@]}" --title "agy-${rname}" --no-check --timeout 60 > "$T/agy-role-${rname}.out" 2>&1; rc=$?
     if [ "$rc" -eq 6 ] && python3 - "$steer_dir" "$T/agy.argv" "$rname" "$rthr" "$rwr" <<'PY2'
 import json, pathlib, sys
 d, argv_path, role, thr, wr = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5]
@@ -96,10 +117,7 @@ req = json.load(open(str(stem) + ".request.json"))
 assert req["role"] == role and req["model"] == "gemini-4-neon-high" and req["user_explicitly_approved_full_access"] is True
 first_ev = json.loads(open(str(stem) + ".jsonl").readline())["_foreman"]
 assert first_ev["role"] == role
-if wr:
-    assert req["writable_roots"] == [wr] and first_ev["writable_roots"] == [wr], (req["writable_roots"], first_ev["writable_roots"])
-else:
-    assert req["writable_roots"] == [] and first_ev["writable_roots"] == []
+assert req["writable_roots"] == [wr] and first_ev["writable_roots"] == [wr], (req["writable_roots"], first_ev["writable_roots"])
 position = open(str(stem) + ".prompt.md").read().split("\n---")[0]
 argv = [a.decode("utf-8", errors="replace") for a in argv_path.read_bytes().split(b"\0")[:-1]]
 sent_prompt = argv[argv.index("-p") + 1]
@@ -108,21 +126,33 @@ for text in (position, sent_prompt):
     assert f"角色边界（{role}" in text, text
     if role == "review":
         assert "只读，不修改、不创建、不删除任何文件，不 commit；结论写在最后一条消息里" in text
+        assert f"供参考的材料目录（只读）：`{wr}`" in text
+        assert "可写" not in text and "例外" not in text, text
     elif role in ("research", "accept"):
         assert "只往 `--writable` 登记的目录写交付物，不改 worktree 里的文件，不 commit" in text
         assert f"交付目录（额外可写）：`{wr}`" in text
     else:
-        assert "只改本轮 worktree 里的文件" in text
+        assert "只改本轮 worktree 里的文件；`--writable` 登记的目录只用来写交付物" in text
+        assert f"交付目录（额外可写）：`{wr}`" in text
 PY2
     then ok "antigravity 角色 ${rname} 可派发，请求 / 位置块 / prompt 边界句与 --writable 正确"
     else bad "antigravity 角色 ${rname} 派发" "rc=${rc} $(tail -2 "$T/agy-role-${rname}.out")"; fi
   done
 
-  "${agy_env[@]}" "$F" review 1 --engine antigravity --effort xhigh --title "agy复审" --timeout 60 > "$T/agy-review.out" 2>&1; rc=$?
-  if [ "$rc" -eq 6 ] && python3 - "$steer_dir" "$T/agy.argv" <<'PY2'
+  # foreman review --engine antigravity 成功路径（rc=0）+ --detach --out：首次看到 DONE 时 --out 文件已就绪且逐字一致
+  local rev_out_file="$T/agy-review-out/report.md" rev_n rev_seen_done=0 rev_st
+  "${agy_env[@]}" AGY_REPLAY_SCENARIO=review_success "$F" review 1 --engine antigravity --effort xhigh --detach --out "$rev_out_file" --title "agy复审成功" --timeout 60 > "$T/agy-review.out" 2>&1; rc=$?
+  rev_n="$(ls "$steer_dir" | sed -n 's/^review-\([0-9]*\)\.engine$/\1/p' | sort -n | tail -1)"
+  for i in $(seq 1 200); do
+    rev_st="$("$F" status 1 2>&1 | grep -E "^1 +review#${rev_n} " || true)"
+    if printf '%s' "$rev_st" | grep -q ' DONE '; then rev_seen_done=1; break; fi
+    sleep 0.05
+  done
+  if [ "$rc" -eq 0 ] && [ "$rev_seen_done" -eq 1 ] && [ -f "$rev_out_file" ] && cmp -s "$rev_out_file" "$steer_dir/review-$rev_n.last.md" && \
+     [ "$(cat "$steer_dir/review-$rev_n.rc" 2>/dev/null)" = 0 ] && [ ! -f "$steer_dir/review-$rev_n.rc.pending" ] && \
+     python3 - "$steer_dir" "$T/agy.argv" "$rev_n" <<'PY2'
 import json, pathlib, sys
-d, argv_path = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
-n = max(int(p.name[7:-len(".request.json")]) for p in d.glob("review-*.request.json"))
+d, argv_path, n = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), int(sys.argv[3])
 stem = d / f"review-{n}"
 assert (stem.with_suffix(".engine")).read_text() == "antigravity"
 assert (stem.with_suffix(".role")).read_text() == "review"
@@ -140,9 +170,22 @@ for text in (prompt_md, sent_prompt):
     assert "角色边界（review" in text
     assert "只读，不修改、不创建、不删除任何文件，不 commit；结论写在最后一条消息里" in text
     assert "没有只读沙箱" in text and "不改写 git 历史" in text and "git revert" in text
+    assert "可写" not in text and "例外" not in text, text
 PY2
-  then ok "foreman review --engine antigravity 可派发（新线程、无 --conversation、带只读边界句与 --effort 换档）"
-  else bad "foreman review --engine antigravity" "rc=${rc} $(tail -2 "$T/agy-review.out")"; fi
+  then ok "foreman review --engine antigravity 成功（rc=0，首次见 DONE 时 --out 已就绪，新线程、无可写/例外措辞与 --effort 换档）"
+  else bad "foreman review --engine antigravity" "rc=${rc} done=${rev_seen_done} rev_rc=$(cat "$steer_dir/review-$rev_n.rc" 2>/dev/null) out_exists=$([ -f "$rev_out_file" ] && echo yes || echo no)"; fi
+
+  # release 能停掉正在跑的 antigravity 复审轮次（--thread review-N，停下后 rc=143）
+  rm -f "$T/agy-rev-rel.pids"
+  "${agy_env[@]}" AGY_REPLAY_SCENARIO=hang AGY_REPLAY_PIDS="$T/agy-rev-rel.pids" "$F" review 1 --engine antigravity --title "agy复审停" --timeout 120 --detach > "$T/agy-rev-rel.out" 2>&1
+  for i in $(seq 1 100); do [ -f "$T/agy-rev-rel.pids" ] && [ "$(wc -w < "$T/agy-rev-rel.pids")" -ge 2 ] && break; sleep 0.1; done
+  local rev_rel_n rev_rel_agy rev_rel_child rev_rel_out; read -r rev_rel_agy rev_rel_child < "$T/agy-rev-rel.pids"
+  rev_rel_n="$(ls "$steer_dir" | sed -n 's/^review-\([0-9]*\)\.engine$/\1/p' | sort -n | tail -1)"
+  rev_rel_out="$("$F" release 1 --thread "review-$rev_rel_n" 2>&1)"
+  if printf '%s' "$rev_rel_out" | grep -q "已停止 antigravity 轮次" && [ "$(cat "$steer_dir/review-$rev_rel_n.rc" 2>/dev/null)" = 143 ] && \
+     ! kill -0 "$rev_rel_agy" 2>/dev/null && ! kill -0 "$rev_rel_child" 2>/dev/null; then
+    ok "release --thread review-N 停 antigravity 复审轮次（rc=143，无残留进程）"
+  else bad "release 停 antigravity 复审轮次" "rc=$(cat "$steer_dir/review-$rev_rel_n.rc" 2>/dev/null) out=$(printf '%s' "$rev_rel_out" | tail -1)"; fi
   cp "$T/config.before-antigravity.toml" "$cfg"
   # 续跑：本机配置给同意原话（不带 --full-access），第二轮 argv 带 --conversation <第一轮 id>
   python3 - "$cfg" <<'PY2'
