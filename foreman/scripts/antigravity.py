@@ -457,7 +457,7 @@ def run_bridge(request_path: pathlib.Path) -> int:
             raise InterruptedError
 
         facts = ("\n\n---\n\n# Antigravity 引擎事实\n\n"
-                 f"- 改文件不受目录限制，边界严格按「本轮位置」里的角色边界说明执行；命令默认在 agy 终端沙箱里运行，没网且读不到 `~/.codex`、`~/.config`、`~/Library` 等。需要联网或读沙箱外配置时可以申请 `BypassSandbox`；本轮带 `--dangerously-skip-permissions`，确认自动放行；本轮实际 cwd 是 `{req['work_dir']}`，相对路径以它为准。\n"
+                 f"- 本轮带 `--dangerously-skip-permissions`，所有需要确认的动作自动放行；实测命令能联网、能读沙箱外的配置（例如 `~/.codex`）。改文件不受目录限制，边界完全靠本轮说明；不要读取或输出任何凭证或密钥的值；本轮实际 cwd 是 `{req['work_dir']}`，相对路径以它为准。\n"
                  "- 一轮一进程：这个 turn 结束就是本轮结束。命令前台跑完再继续，不要后台等待。\n"
                  "- 没有提问工具；需要澄清时写进交付报告（实现角色写进「需要澄清」一节，STATUS 按实际情况用 PARTIAL 或 BLOCKED）。\n")
         prompt = (pathlib.Path(req["dev_instructions_path"]).read_text(encoding="utf-8") + facts

@@ -30,7 +30,7 @@
 
 编排者默认按「推荐引擎」一列派，换引擎先跟用户说一声（只是约定，脚本不设闸）。
 
-反重力（`antigravity`，Google Antigravity CLI `agy`）目前是 beta，需显式指定 `--engine antigravity`。适合试用任务书写清楚、中途大概率不用改口径的实现（implement）或轻活（mechanical），做完一律交 codex 复审；beta 期间 foreman 给 agy 传 `--dangerously-skip-permissions`，需要人工确认的动作（含绕过沙箱）都会自动放行。在上述适用范围内，编排者可以自行选用反重力试用，不必先问用户（这是上方「换引擎先跟用户说一声」的例外），但要在汇报里写明本轮用了反重力和结果，超出范围仍须先跟用户说一声。暂不建议用于复审、调研、验收等只读或只写交付目录的角色（改文件不限目录，边界只靠 prompt），也不建议用于可能中途改口径或需要执行者提问的任务（尚不支持 steer 和提问），收尾仍然拒绝。失败时（ENGINE_DOWN、软拒绝、结果不达标等）回退到 codex：用 `--engine codex` 另起线程重派，并把前一轮上下文补进任务书。本机同时最多 3 个反重力轮次；反重力轮次在跑时，不要手动开 agy。用法与限制见 [外派操作手册](foreman-operations.md#antigravity反重力beta引擎)。
+反重力（`antigravity`，Google Antigravity CLI `agy`）目前是 beta，需显式指定 `--engine antigravity`。适合试用任务书写清楚、中途大概率不用改口径的实现（implement）或轻活（mechanical），做完一律交 codex 复审；beta 期间 foreman 给 agy 传 `--dangerously-skip-permissions`，所有需要确认的动作都会自动放行；实测命令能联网、能读沙箱外的配置（如 `~/.codex`），改文件不受目录限制，边界完全靠本轮说明。不要读取或输出任何凭证或密钥的值。在上述适用范围内，编排者可以自行选用反重力试用，不必先问用户（这是上方「换引擎先跟用户说一声」的例外），但要在汇报里写明本轮用了反重力和结果，超出范围仍须先跟用户说一声。暂不建议用于复审、调研、验收等只读或只写交付目录的角色（改文件不限目录，边界只靠 prompt），也不建议用于可能中途改口径或需要执行者提问的任务（尚不支持 steer 和提问），收尾仍然拒绝。失败时（ENGINE_DOWN、软拒绝、结果不达标等）回退到 codex：用 `--engine codex` 另起线程重派，并把前一轮上下文补进任务书。本机同时最多 3 个反重力轮次；反重力轮次在跑时，不要手动开 agy。用法与限制见 [外派操作手册](foreman-operations.md#antigravity反重力beta引擎)。
 
 ## 分工：编排层统筹，执行层干活；派给谁由用户定
 

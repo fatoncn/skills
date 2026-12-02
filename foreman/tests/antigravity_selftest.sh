@@ -87,7 +87,7 @@ assert (stem.with_suffix(".full-access")).read_text() == "测试用同意原话"
 req = json.load(open(str(stem) + ".request.json"))
 assert req["model"] == "gemini-4-neon-high" and req["user_explicitly_approved_full_access"] is True and not req.get("effort")
 position = open(str(stem) + ".prompt.md").read().split("\n---")[0]
-assert "命令默认在 agy 终端沙箱里运行" in position and "--dangerously-skip-permissions" in position  # 位置块 cwd 是工作树
+assert all(text in position for text in ("--dangerously-skip-permissions", "所有需要确认的动作自动放行", "实测命令能联网", "能读沙箱外的配置", "改文件不受目录限制", "边界完全靠本轮说明", "不要读取或输出任何凭证或密钥的值"))
 assert "角色边界（implement" in position and "只改本轮 worktree 里的文件" in position
 assert "git revert" in position and "reset --hard" in position and "不改写 git 历史" in position  # 派发契约：不改写历史
 assert req["slot_prefix"].endswith("/antigravity.slot") and req["launch_lock_path"].endswith("/antigravity.launch.lock")

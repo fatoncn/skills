@@ -167,7 +167,7 @@ concurrency = 20
 concurrency = 3
 
 [engines.antigravity]
-# 反重力 agy（beta）：五个角色和 review 均可用，必须显式 --engine antigravity（不会从角色配置或默认引擎里选中）。改文件不限目录，角色边界仅靠 prompt；命令默认在 agy 终端沙箱内，确认由跳过权限参数自动放行。
+# 反重力 agy（beta）：五个角色和 review 均可用，必须显式 --engine antigravity（不会从角色配置或默认引擎里选中）。改文件不限目录，边界完全靠本轮说明；跳过权限参数自动放行所有需确认的动作，实测命令可联网、可读沙箱外配置。
 # concurrency：本机同时跑的 agy 轮次数，1-3（缺省 1；实测只覆盖到 3，超过直接报错）。启动串行、运行并发。
 # 残留风险：foreman 轮次运行期间不要自己启动 agy（#1884 原帖那种形态）——foreman 只能在派发时拦住先开着的 agy，拦不住后开的。
 # concurrency = 1
@@ -1139,7 +1139,7 @@ position_block() {
   echo "# 本轮位置（foreman 生成，以此为准；规矩见角色文件）"; echo
   if [ "$POSITION_ENGINE" = "antigravity" ]; then
     echo "- cwd：\`${PR_WT}\`（工作目录；不改写 git 历史：不用 \`reset --hard\`、\`push -f\`、\`rebase -i\`，要撤销已提交的改动用 \`git revert\`）"
-    echo "- **反重力权限**：改文件不受目录限制，边界只靠本说明；命令默认在 agy 终端沙箱里运行，没网且读不到 \`~/.codex\`、\`~/.config\`、\`~/Library\` 等。需要联网或读取沙箱外配置时可以申请 \`BypassSandbox\`；本轮带 \`--dangerously-skip-permissions\`，确认自动放行。"
+    echo "- **反重力权限**：本轮带 \`--dangerously-skip-permissions\`，所有需要确认的动作自动放行；实测命令能联网、能读沙箱外的配置（例如 \`~/.codex\`）。改文件不受目录限制，边界完全靠本轮说明；不要读取或输出任何凭证或密钥的值。"
     case "${POSITION_ROLE:-}" in
       review)
         echo "- **角色边界（review · 仅靠本说明约束）**：只读，不修改、不创建、不删除任何文件，不 commit；结论写在最后一条消息里。改文件工具不受目录限制，只读完全靠你自觉遵守。" ;;
@@ -3473,7 +3473,7 @@ foreman <command>            执行器: codex（默认，app-server）| claude�
                            --model 偏离指定模型须经用户同意，用 --model-consent 记录原话；--effort 可调
                            写码角色 rc=0 后自动 detached 跑 check；--no-check 只跳过本轮
                            codex 与 claude 使用独立并发池；claude 档位来自 [roles.<名>.claude]，池上限来自 [engines.claude] concurrency（默认 3）
-                           antigravity（beta）：五个角色和 review 均可用、必须显式 --engine antigravity；改文件不限目录、角色边界仅靠 prompt；命令默认在终端沙箱内，确认自动放行；需 --full-access "<原话>" 或本机 [engines.antigravity] full_access_consent；
+                           antigravity（beta）：五个角色和 review 均可用、必须显式 --engine antigravity；改文件不限目录、边界完全靠本轮说明；所有需确认的动作自动放行，实测命令可联网、可读沙箱外配置；不要读取或输出凭证或密钥的值；需 --full-access "<原话>" 或本机 [engines.antigravity] full_access_consent；
                            并发上限 [engines.antigravity] concurrency（1-3，缺省 1；轮次运行期间别自己开 agy）；--effort 换模型名档位后缀；--writable 放开；不接 steer / --closeout；release 能停
   review <id> [--prompt REVIEW.md] [--out 报告文件] [--title <内容>] [--engine codex|claude|pi|antigravity] [--model m] [--model-consent "<原话>"] [--effort e] [--detach] [--timeout 1800]
                            对抗性复审：只读沙箱、新线程（ephemeral）、就地审，挑破坏项目 / 仓库约定与最佳实践的地方，只提意见编排者拍板；--prompt 给需求口径；pi 档一次性副本；antigravity 改文件不限目录，只读靠 prompt，命令确认自动放行

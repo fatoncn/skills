@@ -34,7 +34,7 @@ skill 以**仓库内的票**为工作单位；票下挂若干线程；每条线�
 | **PR** | 票下若干个，每个 = 一个 worktree + 一条分支 + 一个基线（`here` 登记的检出也算一个）。是框架对编排者的约束，线程感觉不到它 | `bootstrap <id> --pr <名>` 建，`cleanup <id> --pr <名>` 删；只有一个时各命令不用 `--pr` |
 | **线程** | 票下若干条。建立时绑定角色 + 引擎，记引擎内引用和轮次；cwd 永远是项目根，每轮针对票下的一个 PR 干活（`--pr`）；默认按角色命名，`--thread <名>` 另起，同角色可多条 | `run` 开或续，`review` 开复审线程，`threads <id>` 查 |
 | **角色** | 线程干什么活、用什么档位：implement / review / mechanical 必需，再多的自定；每个角色一份角色文件（契约） | 本机 `~/.foreman/config.toml`，项目可覆盖 |
-| **引擎** | 线程属于且只属于一个：codex（app-server）/ claude（Claude Code CLI，beta）/ antigravity（反重力 agy，beta，五个角色与 review 均可用，改文件不限目录，命令默认在终端沙箱内）/ pi | 角色默认引擎，`--engine` 只在新开线程时可指定；codex / claude / antigravity 各用独立并发池 |
+| **引擎** | 线程属于且只属于一个：codex（app-server）/ claude（Claude Code CLI，beta）/ antigravity（反重力 agy，beta，五个角色与 review 均可用，改文件不限目录，需确认的动作自动放行）/ pi | 角色默认引擎，`--engine` 只在新开线程时可指定；codex / claude / antigravity 各用独立并发池 |
 
 脚本强制的几条：**跨引擎绝不共用一条线程**；**线程角色不中途换**（续线程时角色、引擎自动取记录，显式给的不一致直接拒绝，要换就 `--thread` 另起）；实现与收尾续同一条线程；复审永远新线程；PR 之间不共用目录；**同一 PR 同时只跑一条线程**（另一条还在跑就拒绝派发）。**真源是另一回事**：真源是需求从哪来（issue、文档、用户口径），写在任务书首段和 PR 描述里；票只把一份活和它的目录、分支、线程绑在一起。
 
@@ -205,7 +205,7 @@ HEAD 已进入 `origin/<base>` 时一律按「无新提交」判断，跳过 PR 
 
 ## antigravity（反重力）beta 引擎
 
-Google Antigravity 官方 CLI `agy` 的接入，五个角色（`implement`、`mechanical`、`review`、`research`、`accept`）和 `foreman review --engine antigravity` 均可用。行为依据是 2026-12-01 在本机对 agy 1.5.20 的实测（见 CHANGELOG 1.5.45 / 1.5.47）。
+Google Antigravity 官方 CLI `agy` 的接入，五个角色（`implement`、`mechanical`、`review`、`research`、`accept`）和 `foreman review --engine antigravity` 均可用。行为依据包括 2026-12-01 和 2026-12-02 在本机对 agy 1.5.20 的实测（见 CHANGELOG 1.5.45 / 1.5.47 / 1.5.49）。
 
 **怎么用**
 
@@ -215,7 +215,8 @@ Google Antigravity 官方 CLI `agy` 的接入，五个角色（`implement`、`me
   - `research`、`accept`：只往 `--writable` 登记的目录写交付物，不改 worktree 里的文件，不 commit。
   - `implement`、`mechanical`：只改本轮 worktree 里的文件；带 `--writable` 时注明该目录只用来写交付物。
   - 所有角色都保留「不改写 git 历史（不用 `reset --hard` / `push -f` / `rebase -i`），撤销已提交的改动用 `git revert`」。
-- **命令沙箱与确认**：命令默认在 agy 终端沙箱内运行，可写工作区、临时目录和常见构建缓存，但没有网络，无法读取 `~/.ssh`、`~/.codex`、`~/.config`、`~/Library/Application Support` 等沙箱外目录。需要联网或读沙箱外配置时可申请 `BypassSandbox`；按用户对 beta 期间的口径，foreman 每轮传 `--dangerously-skip-permissions`，需要确认的动作自动放行。
+- **命令与确认**：foreman 每轮传 `--dangerously-skip-permissions`，所有需要确认的动作自动放行。实测命令能联网、能读沙箱外的配置（例如 `~/.codex`）；改文件不受目录限制，边界完全靠本轮说明。不要读取或输出任何凭证或密钥的值。安全审查（monitor）仍给出风险判断，但不会挡住执行。
+  - 背景：1.5.48 之前不带这个参数时，命令在沙箱里，出沙箱需要人工确认；无人值守时会整轮取消。
 - **`--writable` 放开**：登记方式与 codex / claude 一致（写进 `request.json`、事件流首行标记和本轮位置说明），`report` 照常把它当作内部目录（不标越界，不混入代码改动列表）。
 - 模型来自 `[roles.<角色>.antigravity] model`（默认模板只预置了 `[roles.implement.antigravity]` 的 `gemini-4-neon-high`；模型名的 `-low` / `-medium` / `-high` / `-xhigh` 后缀就是默认推理档）；未配时报错提示去配置或用 `--model` 加 `--model-consent`。`--model` 偏离要 `--model-consent`，和其他引擎一致。**推理档**：`--effort low|medium|high|xhigh`（缺省取 `[roles.<角色>.antigravity] effort`）把后缀换成新档位，如 `gemini-4-neon-high` + `--effort xhigh` → `gemini-4-neon-xhigh`；agy 的 `--model` 带后缀时再传 `--effort` 会冲突，所以桥只传换好的模型名。模型名不带后缀、档位不在四档内时在派发前明确报错；只改档位不需要 `--model-consent`。本账号 `agy models` 已核实 neon 四档都存在，别的模型族没有的档位由 agy 自己报 invalid model（rc 1）。
 - **改文件不限目录，必须有用户同意原话**：agy 没法把写入限制在工作目录内。`run` 二选一：本次 `run --full-access "<原话>"`，或本机 `[engines.antigravity] full_access_consent = "<原话>"`；`review` 不接 `--full-access`，必须先配本机 `[engines.antigravity] full_access_consent`。`[roles.<名>].full_access = true` 不算（它只对 codex 生效）。同意原话写进 `run-N.full-access` / `review-N.full-access`，`status` 显示 `!FULL`，`report` 横幅展示原话。仓库模板不预置同意。
