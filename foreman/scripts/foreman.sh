@@ -1078,13 +1078,15 @@ release_antigravity_runs() {  # <票目录> [线程名]
     [ -z "$tname" ] || [ "$(cat "$f.thread" 2>/dev/null || true)" = "$tname" ] || continue
     pid="$(cat "$pf" 2>/dev/null || true)"; [[ "$pid" =~ ^[1-9][0-9]*$ ]] || continue
     lock_runs "$dir"
-    if python3 "$PY_ANTIGRAVITY" verify "$f.request.json" "$pid" TERM; then
+    local vrc=0; python3 "$PY_ANTIGRAVITY" verify "$f.request.json" "$pid" TERM || vrc=$?
+    if [ "$vrc" -eq 0 ]; then
       unlock_runs; rc=0
-      for i in $(seq 1 "$HOLD_TERM_GRACE"); do [ -f "$f.rc" ] || kill -0 "$pid" 2>/dev/null || break; sleep 1; done
+      for i in $(seq 1 "$HOLD_TERM_GRACE"); do { [ -f "$f.rc" ] || ! kill -0 "$pid" 2>/dev/null; } && break; sleep 1; done
       if [ -f "$f.rc" ] || ! kill -0 "$pid" 2>/dev/null; then echo "  已停止 antigravity 轮次（${f##*/}，TERM → rc $(cat "$f.rc" 2>/dev/null || echo '?')）"
       else echo "  已向 antigravity 轮次（${f##*/}）发 TERM，但 ${HOLD_TERM_GRACE} 秒内还没退出；桥自己会在宽限期后 SIGKILL agy，稍后看 foreman status"; fi
     else
       unlock_runs
+      if [ "$vrc" -eq 2 ]; then echo "  无法核实该 antigravity 轮次（${f##*/}）的桥进程身份，未发信号"; rc=0; fi
     fi
   done
   return $rc
@@ -1397,6 +1399,7 @@ cmd_run() {
   local specified_model; specified_model="$(specified_role_model "$role" "$engine")"
   require_model_consent "$model" "$specified_model" "$model_consent"
   require_role "$role"
+  local model_explicit="$model"
   [ -n "$model" ] || model="$specified_model"
   if [ "$engine" != "claude" ] && [ -n "$max_turns$max_budget_usd" ]; then die "run: --max-turns / --max-budget-usd 只对 claude 引擎有效"; fi
   if [ "$engine" = "claude" ]; then
@@ -1413,7 +1416,8 @@ cmd_run() {
     [ -n "$model" ] || die "角色 ${role} 没有 antigravity 档位，在 [roles.${role}.antigravity] 配 model"
     # 推理档 = 模型名的档位后缀：--effort（缺省 [roles.<角色>.antigravity] effort）换掉后缀。agy 的 --model 与 --effort 冲突，所以不传 --effort。
     # 换后缀不是换模型，不需要 --model-consent（上面的同意检查比的是换之前的名字）。必须在 begin_dispatch 之前报错。
-    [ -n "$effort" ] || effort="$(role_cfg "$role" antigravity.effort)"
+    # 显式 --model 时不套角色配置的 effort（否则会跑成用户没同意的那个模型）；显式 --effort 照旧生效
+    [ -n "$effort" ] || [ -n "$model_explicit" ] || effort="$(role_cfg "$role" antigravity.effort)"
     if [ -n "$effort" ]; then
       case "$effort" in low|medium|high|xhigh) ;; *) die "run: antigravity --effort 只接受 low / medium / high / xhigh（收到 '$effort'）" ;; esac
       [[ "$model" =~ -(low|medium|high|xhigh)$ ]] || die "run: antigravity 模型 '${model}' 不带档位后缀（-low / -medium / -high / -xhigh），无法套用 --effort ${effort}；把 [roles.${role}.antigravity] model 配成带后缀的 slug"
@@ -1445,7 +1449,7 @@ cmd_run() {
   if [ "$closeout" -eq 1 ]; then report_marker="$(report_marker_from_file "$ASSETS_DIR/CLOSEOUT.md")"; fi
   [ -n "$report_marker" ] || report_marker="$(report_marker_from_file "$(role_prompt_file "$rf_role")")"
   [ -n "$report_marker" ] || die "角色 ${rf_role} 的输出格式段没有二级标题，无法生成报告标记"
-  [ "$engine" != antigravity ] || require_antigravity_slot   # 先于 begin_dispatch：被拒时不分配轮号、不在票上留 CANCELLED 轮次（真正的互斥在桥里的全机锁）
+  [ "$engine" != antigravity ] || require_antigravity_slot   # 先于 begin_dispatch：被拒时不分配轮号、不在票上留 CANCELLED 轮次（真正的互斥在桥里的槽位锁和启动锁）
   begin_dispatch "$dir" run
   local n="${DISPATCH_STEM##*-}"
   printf '%s' "$tname" > "$DISPATCH_STEM.thread"

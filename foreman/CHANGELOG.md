@@ -10,6 +10,7 @@
 - 推理档：`run --effort low|medium|high|xhigh`（缺省取 `[roles.<角色>.antigravity] effort`）把模型名的档位后缀换成新档位（`gemini-4-neon-high` + `--effort xhigh` → `gemini-4-neon-xhigh`），桥仍只传 `--model`（agy 的 `--model` 带后缀再传 `--effort` 会冲突）；模型名不带后缀、档位非法在 `begin_dispatch` 之前报错；只改档位不需要 `--model-consent`。`--effort` 移出反重力的拒绝列表。
 - `foreman release` 能停反重力轮次：核实 `run-N.pid` 是跑这份 request 的桥（argv 身份，防 pid 复用误杀）后发 SIGTERM，走桥的清理（整组结束，rc 143）；新增内部子命令 `antigravity.py verify <request> <pid> [TERM]`。claude 引擎不变。
 - 派发契约：反重力的位置块加一句「不改写 git 历史（不用 `reset --hard` / `push -f` / `rebase -i`），撤销已提交的改动用 `git revert`」（第二轮实测里 agent 自己执行了 `git reset --hard HEAD~1`）。
+- 复审返工 r1：`release` 等 rc 文件出现就返回（原先白等满 25 秒）；认证快速失败的监视只管开跑之前（init / step_update 出现即停）；显式 `--model` 时不套角色配置的 effort；登记的 agy 要求父进程是登记它的桥，每次尝试结束把槽位里的 agy pid 写回空；request 缺 `slot_prefix` / `launch_lock_path` 直接失败；`release` 无法核实桥身份时明确提示；文档对齐（rc 列表、重试等待计入 `--timeout`）。
 - 自测：假 agy 新增 seq 场景（按调用次数回放不同场景）、启动计时、auth 干等、exec 成独特路径 sleep 等；新增夹具 `eligibility-500` / `auth-required` / `late-error`；覆盖槽位 N=1 / N=3、第 N+1 个被拒不分配轮号、外来进程拒绝、已登记不算外来、过期槽位复用、启动锁串行、重试 / 认证快速失败 / init 后失败不重试 / 等待期 SIGTERM、推理档映射与报错、`release` 停轮次。
 
 ## 1.5.45 — 2026-12-01

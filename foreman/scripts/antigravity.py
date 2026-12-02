@@ -3,7 +3,7 @@
 
 每轮一个 ``agy -p`` 进程；stdout 的 NDJSON 原样写入 jsonl，首尾补 foreman 账本事件。
 agy 的退出码不透传：成功只看 result 事件，再按 claude 桥的 rc 语义映射
-（0 成功 / 1 agy 跑了但失败 / 3 未开跑 / 143 被 foreman 终止）。
+（0 成功 / 1 agy 跑了但失败 / 3 未开跑 / 4 引擎不可用 / 6 缺报告标记 / 143 被 foreman 终止）。
 并发：全机最多 N 个槽位（flock，N 由 request.concurrency 给，1-3）；启动串行（启动锁，持有到 init 事件或最多 15 秒）、运行并发。
 #1884：并发启动会接管别的进程正在跑的会话，所以启动锁内先查有没有外来 agy（不在任何槽位登记里的存活 agy CLI 进程）。
 失败：只在本次尝试没出现 init 事件时、只对瞬时原因重试（最多 2 次，间隔 30 / 60 秒）；认证失败、额度用尽、重试用尽判 rc 4。
@@ -111,14 +111,14 @@ def write_slot(fd: int, **info: object) -> None:
     os.pwrite(fd, json.dumps(info).encode(), 0)
 
 
-def registered_agy_pids(prefix: str) -> set[int]:
-    """槽位文件里登记的 agy pid；登记它的桥已死的槽位（flock 已随进程释放）内容按过期处理。"""
-    pids: set[int] = set()
+def registered_agy_pids(prefix: str) -> dict[int, int]:
+    """槽位文件里登记的 {agy pid: 桥 pid}；登记它的桥已死的槽位（flock 已随进程释放）内容按过期处理。"""
+    pids: dict[int, int] = {}
     for i in range(SLOT_MAX):
         try:
             info = json.loads(pathlib.Path(f"{prefix}.{i}").read_text())
             if pid_alive(info["bridge_pid"]) and isinstance(info.get("agy_pid"), int):
-                pids.add(info["agy_pid"])
+                pids[info["agy_pid"]] = info["bridge_pid"]
         except (OSError, ValueError, KeyError, TypeError):
             continue
     return pids
@@ -139,8 +139,9 @@ def take_launch_lock(path: str, stop: threading.Event) -> int | None:
             time.sleep(0.1)
 
 
-def live_agy_processes(registered: set[int] | frozenset = frozenset()) -> list[str]:
-    """本机存活的外来 agy CLI 进程（含用户自己开的）：pid 不在槽位登记里、祖先也不在登记里。查不出来就抛异常，由调用方按未开跑处理。"""
+def live_agy_processes(registered: dict[int, int] | None = None) -> list[str]:
+    """本机存活的外来 agy CLI 进程（含用户自己开的）：不是「登记的 agy（父进程必须是登记它的桥）或它的子孙」。查不出来就抛异常，由调用方按未开跑处理。"""
+    registered = registered or {}
     pattern = os.environ.get("FOREMAN_AGY_PROCESS_PATTERN") if SELFTEST else None
     rx = re.compile(pattern or PROCESS_PATTERN)
     # 只认可执行文件路径（comm），不认整条命令行：别的进程只是在参数里提到这个路径不算 agy
@@ -155,7 +156,7 @@ def live_agy_processes(registered: set[int] | frozenset = frozenset()) -> list[s
 
     def registered_lineage(pid: int) -> bool:
         for _ in range(64):
-            if pid in registered:
+            if pid in registered and parent.get(pid) == registered[pid]:
                 return True
             pid = parent.get(pid, 0)
             if pid <= 1:
@@ -306,8 +307,8 @@ def run_bridge(request_path: pathlib.Path) -> int:
             fh.seek(offset)
             return fh.read().decode("utf-8", errors="replace")
 
-    def watch_auth(p: subprocess.Popen, offset: int) -> None:
-        while p.poll() is None:
+    def watch_auth(p: subprocess.Popen, offset: int, started: threading.Event) -> None:
+        while p.poll() is None and not started.is_set():  # 只管开跑之前；开跑后的认证失败由 engine_failure 按 result 判
             if AUTH_FAST_RX.search(stderr_since(offset)):
                 auth_killed.set()
                 with proc_lock:
@@ -319,6 +320,7 @@ def run_bridge(request_path: pathlib.Path) -> int:
         """起一次 agy 并读到它退出。返回 (出现过 init 事件, 本次尝试的 stderr)。拒绝起跑抛 RuntimeError。"""
         nonlocal proc, raw_rc, result_event, launch_fd, init_conv
         result_event, init_seen = None, False
+        started = threading.Event()  # 本次尝试出现 init / step_update
         auth_killed.clear()
         if n > 1:
             stderr_fh.write(f"\n--- attempt {n} ---\n".encode())
@@ -351,7 +353,7 @@ def run_bridge(request_path: pathlib.Path) -> int:
             timer = threading.Timer(launch_wait, release_launch)
             timer.daemon = True
             timer.start()
-            threading.Thread(target=watch_auth, args=(proc, offset), daemon=True).start()
+            threading.Thread(target=watch_auth, args=(proc, offset, started), daemon=True).start()
             if interrupted:
                 with proc_lock:
                     term_group()
@@ -367,6 +369,7 @@ def run_bridge(request_path: pathlib.Path) -> int:
                     continue
                 if event.get("event") == "init":
                     init_seen = True
+                    started.set()
                     release_launch()
                     if event.get("conversation_id") and not init_conv:
                         init_conv = event["conversation_id"]
@@ -374,6 +377,7 @@ def run_bridge(request_path: pathlib.Path) -> int:
                             update_thread_ref(pathlib.Path(req["meta_path"]), str(req["thread"]), init_conv)
                 elif event.get("event") == "step_update":
                     init_seen = True
+                    started.set()
                 elif event.get("event") == "result":
                     result_event = event
             try:
@@ -384,6 +388,9 @@ def run_bridge(request_path: pathlib.Path) -> int:
             timer.cancel()
         finally:
             release_launch()
+            started.set()
+            if slot_fd is not None:
+                write_slot(slot_fd, bridge_pid=os.getpid(), agy_pid=None)  # 尝试结束：旧 pid 作废，等待期间被复用也不会误豁免
         return init_seen, stderr_since(offset)
 
     old_term = signal.signal(signal.SIGTERM, on_term)  # 在创建任何轮次文件前安装
@@ -410,6 +417,9 @@ def run_bridge(request_path: pathlib.Path) -> int:
         limit = int(req.get("concurrency") or 1)
         if not 1 <= limit <= SLOT_MAX:
             reason = f"antigravity 并发上限只能是 1-{SLOT_MAX}（收到 {limit}；实测只覆盖到 {SLOT_MAX}）"
+            raise RuntimeError(reason)
+        if not slot_prefix or not req.get("launch_lock_path"):
+            reason = "request 缺 slot_prefix 或 launch_lock_path，拒绝起跑"
             raise RuntimeError(reason)
         slot_fd = take_slot(slot_prefix, limit)
         if slot_fd is None:

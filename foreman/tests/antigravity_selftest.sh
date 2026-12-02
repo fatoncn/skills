@@ -98,6 +98,14 @@ import sys
 argv = open(sys.argv[1], "rb").read().split(b"\0")[:-1]
 assert argv[argv.index(b"--model") + 1] == b"gemini-4-neon-low", argv
 PY2
+  # 显式 --model（经同意）时不套角色配置的 effort：跑的就是用户同意的那个模型
+  "${agy_env[@]}" "$F" run 1 --role implement --engine antigravity --thread agy-eff4 --prompt "$T/brief.md" --model gemini-4-neon-xhigh --model-consent "测试" \
+    --full-access "测试同意" --title eff4 --no-check --timeout 60 > "$T/agy-eff4.out" 2>&1
+  python3 - "$T/agy.argv" <<'PY2' && ok "显式 --model 时忽略角色配置的 effort（仍是 -xhigh，没被改成 -low）" || bad "显式 --model 被角色 effort 改写"
+import sys
+argv = open(sys.argv[1], "rb").read().split(b"\0")[:-1]
+assert argv[argv.index(b"--model") + 1] == b"gemini-4-neon-xhigh", argv
+PY2
   cp "$T/config.before-antigravity.toml" "$cfg"
 
   # ---- 预检：antigravity 并发上限（[engines.antigravity] concurrency，缺省 1，最多 3）----
@@ -141,7 +149,9 @@ PY2
   local rel_n rel_agy rel_child; read -r rel_agy rel_child < "$T/agy-rel.pids"
   rel_n="$(ls "$steer_dir" | sed -n 's/^run-\([0-9]*\)\.engine$/\1/p' | sort -n | tail -1)"
   sleep 60 & pid=$!; printf '%s' "$pid" > "$steer_dir/run-98.pid"; printf 'antigravity' > "$steer_dir/run-98.engine"; printf 'agy-rel' > "$steer_dir/run-98.thread"
-  expect_grep "release 停反重力轮次" "已停止 antigravity 轮次" "$F" release 1 --thread agy-rel
+  local rel_t0=$SECONDS rel_out; rel_out="$("$F" release 1 --thread agy-rel 2>&1)"
+  if printf '%s' "$rel_out" | grep -q "已停止 antigravity 轮次" && [ $((SECONDS - rel_t0)) -lt 10 ]; then ok "release 停反重力轮次，且 rc 文件一出现就返回（没白等满宽限期）"
+  else bad "release 停反重力轮次" "耗时 $((SECONDS - rel_t0))s: $(printf '%s' "$rel_out" | tail -1)"; fi
   if [ "$(cat "$steer_dir/run-$rel_n.rc" 2>/dev/null)" = 143 ] && ! kill -0 "$rel_agy" 2>/dev/null && ! kill -0 "$rel_child" 2>/dev/null; then
     ok "release 后轮次 rc 143，假 agy 及其子进程无残留"
   else bad "release 后轮次状态" "rc=$(cat "$steer_dir/run-$rel_n.rc" 2>/dev/null) agy=$rel_agy child=$rel_child"; fi
