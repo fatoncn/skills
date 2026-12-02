@@ -17,6 +17,7 @@ import pathlib
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -55,6 +56,31 @@ def write_json(path: pathlib.Path, value: object) -> None:
             json.dump(value, fh, ensure_ascii=False, indent=2)
             fh.write("\n")
         os.replace(tmp, path)
+    finally:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+
+
+def write_out_file(dst: pathlib.Path, content: str) -> None:
+    """原子写入 --out 目标：符号链接写其指向文件、保留已有权限、失败不留残余临时文件且不动旧目标。"""
+    target = pathlib.Path(os.path.realpath(dst)) if dst.is_symlink() else dst
+    try:
+        existing_mode = stat.S_IMODE(target.stat().st_mode)
+    except FileNotFoundError:
+        existing_mode = None
+    fd, tmp = tempfile.mkstemp(prefix=f".{target.name}.", dir=target.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            if existing_mode is not None:
+                os.fchmod(fh.fileno(), existing_mode)
+            else:
+                umask = os.umask(0o022)
+                os.umask(umask)
+                os.fchmod(fh.fileno(), 0o666 & ~umask)
+            fh.write(content)
+        os.replace(tmp, target)
     finally:
         try:
             os.unlink(tmp)
@@ -494,18 +520,23 @@ def run_bridge(request_path: pathlib.Path) -> int:
         if interrupted:
             final_rc, subtype, reason = 143, "interrupted", "收到超时或终止信号"
         res = (result_event or {}).get("result") or {}
+        response = str(res.get("response") or "")
+        body = response if final_rc == 0 else (f"## foreman：antigravity 本轮失败（rc={final_rc} {subtype}）\n\n{reason}\n"
+                                                 + (f"\n---\n\n{response}\n" if response.strip() else ""))
         if req.get("last_path"):
-            response = str(res.get("response") or "")
-            body = response if final_rc == 0 else (f"## foreman：antigravity 本轮失败（rc={final_rc} {subtype}）\n\n{reason}\n"
-                                                     + (f"\n---\n\n{response}\n" if response.strip() else ""))
             pathlib.Path(req["last_path"]).write_text(body, encoding="utf-8")
+        if req.get("out_path") and body:
+            try:
+                write_out_file(pathlib.Path(req["out_path"]), body)
+            except OSError as exc:
+                if final_rc == 0:
+                    final_rc, subtype, reason = 1, "out_copy_failed", f"无法写入 --out 目标 {req['out_path']}：{exc}"
         foreman_event(jsonl, {"type": "turn_summary", "rc": final_rc, "raw_rc": raw_rc, "subtype": subtype,
                               "terminal_reason": reason, "conversation_id": res.get("conversation_id") or None,
                               "usage": res.get("usage") or {}, "usage_basis": "session_cumulative",
                               "num_turns": res.get("num_turns"), "attempts": attempts, "retries": retries,
                               "engine_down_kind": down_kind or None, "ended_at": now_iso()})
-        rc_target = pathlib.Path(req.get("rc_path") or (str(stem) + ".rc"))
-        rc_target.write_text(str(final_rc), encoding="utf-8")
+        pathlib.Path(str(stem) + ".rc").write_text(str(final_rc), encoding="utf-8")
     return final_rc
 
 

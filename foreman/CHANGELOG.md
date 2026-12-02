@@ -7,11 +7,11 @@
 - `foreman run` 去掉「只接 implement 角色」的限制：`implement`、`mechanical`、`review`、`research`、`accept`（及自定义角色）均可显式 `--engine antigravity` 派发；仍不会从角色配置或默认引擎里隐式选中。模型取 `[roles.<角色>.antigravity] model`，未配时报错提示去配置或用 `--model` 加 `--model-consent`。
 - `foreman review` 支持 `--engine antigravity`：每次照旧开新线程（`conversation_id = null`），交付报告为最后一条消息；没有只读沙箱，须先在本机配置 `[engines.antigravity] full_access_consent`，只读要求写进 prompt 与位置块；复审轮次纳入反重力并发计数、`require_antigravity_slot` 预检和 `foreman release` 停止范围。
 - `--writable` 对 antigravity 放开且改用数组保留含空格的完整路径（codex / claude / antigravity 共用，codex 快照不变）：写入 `request.json`、`jsonl` 首行 `_foreman` 标记和位置块，`report`（`summarize.py`）照常把它当作内部目录。
-- 位置块 `position_block` 给 antigravity 按角色写醒目边界说明：`review` 只读不改不建不删不 commit、结论放最后一条消息，并去掉「额外可写」与临时文件例外（登记目录仅标为「供参考的材料目录（只读）」）；`research` / `accept` 只往 `--writable` 登记的目录写交付物、不改 worktree、不 commit；`implement` / `mechanical` 只改本轮 worktree 里的文件（带 `--writable` 时注明该目录只用来写交付物）；全角色保留「不改写 git 历史（撤销用 `git revert`）」。同步更新 `antigravity.py` 引擎事实。
-- 复审返工 r1：`project_config.py get --nonempty-str` 校验 `full_access_consent` 的 TOML 类型必须是非空字符串（run / review / doctor 共用，拒绝整数 / 布尔 / 空白）；`antigravity.py` 支持 `rc_path`，`foreman.sh` 改为拷贝完 `--out` 后再原子发布 `.rc`，避免 `--detach --out` 先见 DONE 再落文件；`--help` 复审行补注 antigravity 无沙箱只读靠 prompt。
+- 位置块 `position_block` 给 antigravity 按角色写醒目边界说明：`review` 只读不改不建不删不 commit、结论放最后一条消息，注明无沙箱且角色文件里关于 OS 拒写的说法不适用，并去掉「额外可写」与临时文件例外（登记目录仅标为「供参考的材料目录（只读）」）；`research` / `accept` 只往 `--writable` 登记的目录写交付物、不改 worktree、不 commit；`implement` / `mechanical` 只改本轮 worktree 里的文件（带 `--writable` 时注明该目录只用来写交付物）；全角色保留「不改写 git 历史（撤销用 `git revert`）」。同步更新 `antigravity.py` 引擎事实。
+- 复审返工 r1 / r2：`project_config.py get --consent-str` 校验 `full_access_consent` 必须是非空且非大小写 `true`/`false` 字面量的字符串，项目级显式配 `false` 视为关闭且不回退全局（run / review / doctor 共用）；`antigravity.py` 支持 `out_path`，在写 `.rc` 前同目录临时文件原子写入目标（符号链接写指向文件、保留已有权限、失败判 rc 1 `out_copy_failed` 且不动旧目标），`exec_call` 恢复基线实现仅跳过 antigravity 的重复拷贝；`--help` 复审行补注 antigravity 无沙箱只读靠 prompt。
 - 保留拒绝：`--closeout`、`steer`（含 `--from-queue`）、`--thinking`、`--max-turns`、`--max-budget-usd`、`--question-timeout` 仍明确拒绝。
 - 文档同步：`references/foreman-operations.md`、`references/project-config.md`、`SKILL.md`（版本号 1.5.47）、`doctor` / `usage` 文案；不动 `references/orchestration-guide.md` 和 `assets/roles/`。
-- 自测：改写 `tests/antigravity_selftest.sh` 并补 `tests/antigravity_replay.py` 用例，覆盖五个角色和 `review`（含 rc=0 + `--detach --out` 原子发布）、含空格 `--writable` 正反例、`full_access_consent` 类型校验、复审 prompt 无可写/例外措辞、`release` 停复审轮次，以及全部保留拒绝项（含非零退出码校验）。
+- 自测：改写 `tests/antigravity_selftest.sh` 并补 `tests/antigravity_replay.py` 用例，覆盖五个角色和 `review`（含 rc=0 + `--detach --out` 全程无 DEAD、符号链接保留、写失败 `out_copy_failed`、缺报告标记 rc=6）、含空格 `--writable` 正反例、`full_access_consent` 类型/字面量/项目级关闭校验、复审 prompt 无可写/例外措辞、`release` 停复审轮次、claude `--out` 符号链接回归，以及全部保留拒绝项（含非零退出码校验）。
 
 ## 1.5.46 — 2026-12-01
 

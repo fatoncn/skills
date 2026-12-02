@@ -345,15 +345,15 @@ PY2
 role_cfg() { local v; v="$(cfg_opt "roles.$1.$2")"; if [ -n "$v" ]; then printf '%s' "$v"; else gcfg "roles.$1.$2" ""; fi; }
 claude_role_cfg() { role_cfg "$1" "claude.$2"; }
 antigravity_cfg() { local v; v="$(cfg_opt "engines.antigravity.$1")"; [ -n "$v" ] || v="$(gcfg "engines.antigravity.$1" "")"; printf '%s' "$v"; }
-antigravity_consent_cfg() {  # 校验 TOML 类型为非空字符串（排除整数 / 布尔 / 空白），否则当作未配置
-  local v=""
+antigravity_consent_cfg() {  # 校验 TOML 类型为非空且非 true/false 字面量的字符串；项目级显式配置（含 false）覆盖全局不回退
+  local v="" rc=0
   if [ -n "$PROJECT_TOML" ] && [ -f "$PROJECT_TOML" ]; then
-    v="$(python3 "$PY_CONFIG" get --path "$PROJECT_TOML" --repo "$REPO_SLUG" --nonempty-str engines.antigravity.full_access_consent --default "" 2>/dev/null || true)"
+    v="$(python3 "$PY_CONFIG" get --path "$PROJECT_TOML" --repo "$REPO_SLUG" --consent-str engines.antigravity.full_access_consent 2>/dev/null)" && { printf '%s' "$v"; return 0; } || rc=$?
+    [ "$rc" -eq 3 ] && return 0
   fi
-  if [ -z "$v" ] && [ -f "$GLOBAL_TOML" ]; then
-    v="$(python3 "$PY_CONFIG" get --path "$GLOBAL_TOML" --nonempty-str engines.antigravity.full_access_consent --default "" 2>/dev/null || true)"
+  if [ -f "$GLOBAL_TOML" ]; then
+    v="$(python3 "$PY_CONFIG" get --path "$GLOBAL_TOML" --consent-str engines.antigravity.full_access_consent 2>/dev/null)" && printf '%s' "$v" || true
   fi
-  printf '%s' "$v"
 }
 role_defined() { [ -n "$(role_cfg "$1" model)" ]; }
 require_role() { role_defined "$1" || die "角色 '$1' 未定义。在 $GLOBAL_TOML 的 [roles.$1] 里定义 engine / model / effort（跨项目），或在 $PROJECT_TOML 里覆盖"; }
@@ -822,7 +822,7 @@ stage_call() {
   : > "$f.argv"
   for a in "$@"; do printf '%s\0' "$a" >> "$f.argv"; done
   : > "$f.jsonl"
-  rm -f "$f.rc" "$f.rc.pending" "$f.pid"
+  rm -f "$f.rc" "$f.pid"
 }
 
 exec_call() {
@@ -838,7 +838,7 @@ exec_call() {
   local argv=() a
   while IFS= read -r -d '' a; do argv[${#argv[@]}]="$a"; done < "$f.argv"
   mark_dispatched "$f"
-  rm -f "$f.rc" "$f.rc.pending"
+  rm -f "$f.rc"
   local rc=0 pid wd
   if [ "$engine" = "pi" ]; then
     ( cd "$cwd" && exec "${argv[@]}" >"$f.jsonl" 2>"$f.stderr" ) &
@@ -852,19 +852,9 @@ exec_call() {
   wd=$!
   wait "$pid" || rc=$?
   { kill "$wd" && wait "$wd"; } >/dev/null 2>&1 || true
-  # review --out：复审者只读写不了文件，由脚本把报告（最后一条消息）拷到编排者指定的位置；先拷再发 .rc，status/wait 看到 DONE 时文件已在
-  if [ -s "$f.out" ] && [ -s "$f.last.md" ]; then
-    local out_dst out_tmp; out_dst="$(cat "$f.out")"
-    out_tmp="$(mktemp "$(dirname "$out_dst")/.foreman-out.XXXXXX" 2>/dev/null || true)"
-    if [ -n "$out_tmp" ] && cp "$f.last.md" "$out_tmp" 2>/dev/null; then
-      mv -f "$out_tmp" "$out_dst" 2>/dev/null || rm -f "$out_tmp"
-    else
-      rm -f "${out_tmp:-}" 2>/dev/null || true
-      cp "$f.last.md" "$out_dst" 2>/dev/null || true
-    fi
-  fi
-  rm -f "$f.rc.pending"
-  publish_marker "$f.rc" "$rc"
+  # review --out：复审者只读写不了文件，由脚本把报告（最后一条消息）拷到编排者指定的位置；先拷再写 rc，wait 看到结束时文件已在（antigravity 由桥自己在写 .rc 前完成）
+  if [ "$engine" != "antigravity" ] && [ -s "$f.out" ] && [ -s "$f.last.md" ]; then cp "$f.last.md" "$(cat "$f.out")" 2>/dev/null || true; fi
+  printf '%s' "$rc" > "$f.rc"
   rm -f "$f.pid"
   if [ -n "$rmwt" ] && [ -d "$rmwt" ]; then
     git -C "$MAIN_REPO" worktree remove --force "$rmwt" || echo "!! 一次性副本未能删除: $rmwt" >&2
@@ -1101,14 +1091,7 @@ release_antigravity_runs() {  # <票目录> [线程名]
     local vrc=0; python3 "$PY_ANTIGRAVITY" verify "$f.request.json" "$pid" TERM || vrc=$?
     if [ "$vrc" -eq 0 ]; then
       unlock_runs; rc=0
-      for i in $(seq 1 "$HOLD_TERM_GRACE"); do
-        [ -f "$f.rc" ] && break
-        if ! kill -0 "$pid" 2>/dev/null; then
-          local j; for j in 1 2 3 4 5 6 7 8 9 10; do [ -f "$f.rc" ] && break; sleep 0.1; done
-          break
-        fi
-        sleep 1
-      done
+      for i in $(seq 1 "$HOLD_TERM_GRACE"); do { [ -f "$f.rc" ] || ! kill -0 "$pid" 2>/dev/null; } && break; sleep 1; done
       if [ -f "$f.rc" ] || ! kill -0 "$pid" 2>/dev/null; then echo "  已停止 antigravity 轮次（${f##*/}，TERM → rc $(cat "$f.rc" 2>/dev/null || echo '?')）"
       else echo "  已向 antigravity 轮次（${f##*/}）发 TERM，但 ${HOLD_TERM_GRACE} 秒内还没退出；桥自己会在宽限期后 SIGKILL agy，稍后看 foreman status"; fi
     else
@@ -1158,7 +1141,7 @@ position_block() {
     echo "- cwd：\`${PR_WT}\`（工作目录；本轮完全权限无沙箱；不改写 git 历史：不用 \`reset --hard\`、\`push -f\`、\`rebase -i\`，要撤销已提交的改动用 \`git revert\`）"
     case "${POSITION_ROLE:-}" in
       review)
-        echo "- **角色边界（review · 仅靠本说明约束，无沙箱）**：只读，不修改、不创建、不删除任何文件，不 commit；结论写在最后一条消息里。" ;;
+        echo "- **角色边界（review · 仅靠本说明约束，无沙箱）**：只读，不修改、不创建、不删除任何文件，不 commit；结论写在最后一条消息里。本引擎没有沙箱，角色文件里关于沙箱、OS 拒写的说法对本轮不适用，只读完全靠你自觉遵守。" ;;
       research|accept)
         echo "- **角色边界（${POSITION_ROLE} · 仅靠本说明约束，无沙箱）**：只往 \`--writable\` 登记的目录写交付物，不改 worktree 里的文件，不 commit。" ;;
       *)
@@ -1633,7 +1616,7 @@ EOF
         "user_explicitly_approved_full_access=@json:true" "full_access_reason=$full_access_reason" \
         "closeout=@json:$([ "$closeout" -eq 1 ] && echo true || echo false)" "report_marker=$report_marker" \
         "slot_prefix=$FOREMAN_ROOT/antigravity.slot" "launch_lock_path=$FOREMAN_ROOT/antigravity.launch.lock" "concurrency=@json:$(antigravity_concurrency_limit)" "agy_bin=$(antigravity_cfg bin)" \
-        "jsonl_path=$dir/run-$n.jsonl" "stderr_path=$dir/run-$n.stderr" "last_path=$dir/run-$n.last.md" "rc_path=$dir/run-$n.rc.pending" "meta_path=$dir/meta.json"
+        "jsonl_path=$dir/run-$n.jsonl" "stderr_path=$dir/run-$n.stderr" "last_path=$dir/run-$n.last.md" "meta_path=$dir/meta.json"
       echo "    cwd=$wt  PR=${PR_NAME:-无}  timeout=${timeout}s"
       stage_call "$dir" run "$n" "$wt" "$timeout" "" antigravity -- python3 "$PY_ANTIGRAVITY" run "$dir/run-$n.request.json"
       ;;
@@ -1896,6 +1879,8 @@ EOF
     prepend_position "$dir/review-$n.prompt.md"
     POSITION_TIMEOUT=""; POSITION_ENGINE=""; POSITION_ROLE=""
     thread_set "$issue" "review-$n" engine antigravity; thread_set "$issue" "review-$n" role review; thread_set "$issue" "review-$n" kind review; thread_set "$issue" "review-$n" ephemeral "@json:true" >/dev/null 2>&1 || true; thread_set "$issue" "review-$n" runs "review-$n"
+    local out_kv=()
+    [ -z "$out" ] || out_kv=("out_path=$out")
     write_request "$dir/review-$n.request.json" \
       "issue=$issue" "thread=review-$n" "role=review" "model=$model" "effort=$effort" \
       "prompt_path=$dir/review-$n.prompt.md" "dev_instructions_path=$dir/review-$n.dev.md" \
@@ -1903,7 +1888,8 @@ EOF
       "user_explicitly_approved_full_access=@json:true" "full_access_reason=$full_access_reason" \
       "closeout=@json:false" "report_marker=$report_marker" \
       "slot_prefix=$FOREMAN_ROOT/antigravity.slot" "launch_lock_path=$FOREMAN_ROOT/antigravity.launch.lock" "concurrency=@json:$(antigravity_concurrency_limit)" "agy_bin=$(antigravity_cfg bin)" \
-      "jsonl_path=$dir/review-$n.jsonl" "stderr_path=$dir/review-$n.stderr" "last_path=$dir/review-$n.last.md" "rc_path=$dir/review-$n.rc.pending" "meta_path=$dir/meta.json"
+      "jsonl_path=$dir/review-$n.jsonl" "stderr_path=$dir/review-$n.stderr" "last_path=$dir/review-$n.last.md" "meta_path=$dir/meta.json" \
+      ${out_kv[@]+"${out_kv[@]}"}
     stage_call "$dir" review "$n" "$wt" "$timeout" "" antigravity -- python3 "$PY_ANTIGRAVITY" run "$dir/review-$n.request.json"
   else
     command -v pi >/dev/null || die "pi 未安装"

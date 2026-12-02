@@ -12,6 +12,7 @@ import json
 import os
 import pathlib
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -121,7 +122,7 @@ class Case:
     def __init__(self, root: pathlib.Path, scenario: str, *, conversation: str | None = None, consent: bool = True,
                  pattern: str = NO_MATCH, grace: str = "5", marker: str = "", locks: pathlib.Path | None = None,
                  concurrency: int = 1, waits: str = "0.3,0.3", extra_env: dict | None = None,
-                 writable_roots: list[str] | None = None, role: str = "implement", rc_path: str | None = None):
+                 writable_roots: list[str] | None = None, role: str = "implement", out_path: str | None = None):
         self.root = root
         self.work = root / "wt"
         self.work.mkdir()
@@ -141,8 +142,8 @@ class Case:
                "launch_lock_path": str(self.locks / "antigravity.launch.lock"), "concurrency": concurrency,
                "jsonl_path": str(root / "run-1.jsonl"), "stderr_path": str(root / "run-1.stderr"),
                "last_path": str(root / "run-1.last.md"), "meta_path": str(root / "meta.json")}
-        if rc_path is not None:
-            req["rc_path"] = rc_path
+        if out_path is not None:
+            req["out_path"] = out_path
         (root / "run-1.request.json").write_text(json.dumps(req))
         self.env = dict(os.environ, FOREMAN_SELFTEST="1", FOREMAN_AGY_BIN=str(HERE), AGY_REPLAY_SCENARIO=scenario,
                         AGY_REPLAY_ARGV=str(self.argv_file), AGY_REPLAY_PIDS=str(self.pids_file),
@@ -748,13 +749,37 @@ def selftest() -> int:
         out2 = summarize(c)
         assert "工作目录之外的改动" in out2 and "/workspace/deliver/oops.txt" in out2 and "/workspace/deliver dir2/oops2.txt" in out2, out2
 
-    @case("rc_path_defers_terminal_rc_file")
+    @case("out_path_symlink_preserves_link_and_mode")
     def _(root):
-        pending = root / "run-1.rc.pending"
-        c = Case(root, "review_success", marker="## 总体印象", role="review", rc_path=str(pending))
-        assert c.run() == 0
-        assert pending.read_text() == "0" and not (root / "run-1.rc").exists()
-        assert "## 总体印象" in c.last
+        archive_dir = root / "archive"
+        archive_dir.mkdir()
+        target = archive_dir / "old.md"
+        target.write_text("old-archive", encoding="utf-8")
+        target.chmod(0o644)
+        link = root / "report-link.md"
+        link.symlink_to(target)
+        c = Case(root, "review_success", marker="## 总体印象", role="review", out_path=str(link))
+        assert c.run() == 0 and (root / "run-1.rc").read_text() == "0"
+        assert link.is_symlink() and os.path.realpath(link) == os.path.realpath(target)
+        assert target.read_text(encoding="utf-8") == c.last and "## 总体印象" in target.read_text(encoding="utf-8")
+        assert stat.S_IMODE(target.stat().st_mode) == 0o644
+
+    @case("out_path_write_failure_is_rc1_out_copy_failed")
+    def _(root):
+        ro = root / "ro_dir"
+        ro.mkdir()
+        keep = ro / "keep.md"
+        keep.write_text("old-keep", encoding="utf-8")
+        ro.chmod(0o555)
+        try:
+            c = Case(root, "review_success", marker="## 总体印象", role="review", out_path=str(keep))
+            assert c.run() == 1 and (root / "run-1.rc").read_text() == "1"
+            assert c.summary["subtype"] == "out_copy_failed", c.summary
+            assert keep.read_text(encoding="utf-8") == "old-keep"
+            out = summarize(c)
+            assert "out_copy_failed" in out and "需要人工/编排者判断" in out, out
+        finally:
+            ro.chmod(0o755)
 
     case("term_forwarded_no_orphan")(term_case("hang", "5"))
     case("term_ignored_then_sigkill")(term_case("hang_ignore_term", "1"))

@@ -34,9 +34,9 @@ PY2
   agy_expect_reject "未配 [roles.mechanical.antigravity] model 时报错提示配置或 --model-consent" "没有 antigravity 档位.*--model-consent" "${agy_env[@]}" "$F" run 1 --role mechanical --engine antigravity --thread agy-nomodel --prompt "$T/brief.md" --full-access "测试同意" --no-check
   agy_expect_reject "review 未配 [roles.review.antigravity] model 时报错提示配置或 --model-consent" "没有 antigravity 档位.*--model-consent" "${agy_env[@]}" "$F" review 1 --engine antigravity
   agy_expect_reject "review 配 antigravity 缺少本机 full_access_consent 时被拒" "full_access_consent" "${agy_env[@]}" "$F" review 1 --engine antigravity --model gemini-4-neon-high --model-consent "测试同意"
-  # full_access_consent 类型校验：整数 / 布尔 / 空白均当作未配置并拒绝（run 与 review 共用）
-  local bad_val bad_label
-  for bad_val in '1|整数' 'true|布尔' '"   "|空白'; do
+  # full_access_consent 校验：非字符串 / 空白 / 不区分大小写的 true / false 字面量均被拒；项目级显式 false 关闭授权不回退全局
+  local bad_val bad_label proj_cfg="$FOREMAN_HOME/projects/proj/foreman.toml"
+  for bad_val in '1|整数' 'true|布尔true' 'false|布尔false' '"   "|空白' '"true"|字符串true' '"TRUE"|大写TRUE' '"false"|字符串false' '"False"|混合False'; do
     bad_label="${bad_val#*|}"
     python3 - "$cfg" "${bad_val%%|*}" <<'PY2'
 import pathlib, sys
@@ -46,6 +46,20 @@ PY2
     agy_expect_reject "full_access_consent=${bad_label} 在 review 时被拒" "full_access_consent" "${agy_env[@]}" "$F" review 1 --engine antigravity --model gemini-4-neon-high --model-consent "测试同意"
     cp "$T/config.before-antigravity.toml" "$cfg"
   done
+  cp "$proj_cfg" "$T/proj-foreman.before-antigravity.toml"
+  python3 - "$cfg" <<'PY2'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1]); p.write_text(p.read_text().replace("[engines.antigravity]\n", '[engines.antigravity]\nfull_access_consent = "全局有效原话"\n', 1))
+PY2
+  for bad_val in 'false|项目级布尔false' '"false"|项目级字符串false'; do
+    bad_label="${bad_val#*|}"
+    cp "$T/proj-foreman.before-antigravity.toml" "$proj_cfg"
+    printf '\n[engines.antigravity]\nfull_access_consent = %s\n' "${bad_val%%|*}" >> "$proj_cfg"
+    agy_expect_reject "${bad_label} 关闭授权不回退全局（run）" "必须有用户同意原话" "${run_agy[@]}" --thread "agy-proj-off" --title proj-off
+    agy_expect_reject "${bad_label} 关闭授权不回退全局（review）" "full_access_consent" "${agy_env[@]}" "$F" review 1 --engine antigravity --model gemini-4-neon-high --model-consent "测试同意"
+  done
+  cp "$T/proj-foreman.before-antigravity.toml" "$proj_cfg"
+  cp "$T/config.before-antigravity.toml" "$cfg"
   python3 - "$cfg" <<'PY2'
 import pathlib, re, sys
 p = pathlib.Path(sys.argv[1]); text = p.read_text()
@@ -126,6 +140,7 @@ for text in (position, sent_prompt):
     assert f"角色边界（{role}" in text, text
     if role == "review":
         assert "只读，不修改、不创建、不删除任何文件，不 commit；结论写在最后一条消息里" in text
+        assert "本引擎没有沙箱，角色文件里关于沙箱、OS 拒写的说法对本轮不适用，只读完全靠你自觉遵守" in text
         assert f"供参考的材料目录（只读）：`{wr}`" in text
         assert "可写" not in text and "例外" not in text, text
     elif role in ("research", "accept"):
@@ -139,20 +154,25 @@ PY2
     else bad "antigravity 角色 ${rname} 派发" "rc=${rc} $(tail -2 "$T/agy-role-${rname}.out")"; fi
   done
 
-  # foreman review --engine antigravity 成功路径（rc=0）+ --detach --out：首次看到 DONE 时 --out 文件已就绪且逐字一致
-  local rev_out_file="$T/agy-review-out/report.md" rev_n rev_seen_done=0 rev_st
-  "${agy_env[@]}" AGY_REPLAY_SCENARIO=review_success "$F" review 1 --engine antigravity --effort xhigh --detach --out "$rev_out_file" --title "agy复审成功" --timeout 60 > "$T/agy-review.out" 2>&1; rc=$?
-  rev_n="$(ls "$steer_dir" | sed -n 's/^review-\([0-9]*\)\.engine$/\1/p' | sort -n | tail -1)"
+  # foreman review --engine antigravity 成功路径（rc=0）+ --detach --out：独立干净票测全程无 DEAD、首次见 DONE 时 --out 已就绪、再 wait 返回 0
+  "$F" here agy-rev-wait >/dev/null 2>&1
+  local agy_wait_dir; agy_wait_dir="$(dirname "$steer_dir")/agy-rev-wait"
+  local rev_out_file="$T/agy-review-out/report.md" rev_n rev_seen_done=0 rev_saw_dead=0 rev_st rev_wait_rc
+  "${agy_env[@]}" AGY_REPLAY_SCENARIO=review_success "$F" review agy-rev-wait --engine antigravity --effort xhigh --detach --out "$rev_out_file" --title "agy复审成功" --timeout 60 > "$T/agy-review.out" 2>&1; rc=$?
+  rev_n="$(ls "$agy_wait_dir" | sed -n 's/^review-\([0-9]*\)\.engine$/\1/p' | sort -n | tail -1)"
   for i in $(seq 1 200); do
-    rev_st="$("$F" status 1 2>&1 | grep -E "^1 +review#${rev_n} " || true)"
+    rev_st="$("$F" status agy-rev-wait 2>&1 | grep -E "^agy-rev-wait +review#${rev_n} " || true)"
+    if printf '%s' "$rev_st" | grep -q ' DEAD '; then rev_saw_dead=1; fi
     if printf '%s' "$rev_st" | grep -q ' DONE '; then rev_seen_done=1; break; fi
     sleep 0.05
   done
-  if [ "$rc" -eq 0 ] && [ "$rev_seen_done" -eq 1 ] && [ -f "$rev_out_file" ] && cmp -s "$rev_out_file" "$steer_dir/review-$rev_n.last.md" && \
-     [ "$(cat "$steer_dir/review-$rev_n.rc" 2>/dev/null)" = 0 ] && [ ! -f "$steer_dir/review-$rev_n.rc.pending" ] && \
-     python3 - "$steer_dir" "$T/agy.argv" "$rev_n" <<'PY2'
-import json, pathlib, sys
-d, argv_path, n = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), int(sys.argv[3])
+  "$F" wait agy-rev-wait --timeout 10 --no-report >/dev/null 2>&1; rev_wait_rc=$?
+  if [ "$rc" -eq 0 ] && [ "$rev_saw_dead" -eq 0 ] && [ "$rev_seen_done" -eq 1 ] && [ "$rev_wait_rc" -eq 0 ] && \
+     [ -f "$rev_out_file" ] && cmp -s "$rev_out_file" "$agy_wait_dir/review-$rev_n.last.md" && \
+     [ "$(cat "$agy_wait_dir/review-$rev_n.rc" 2>/dev/null)" = 0 ] && \
+     python3 - "$agy_wait_dir" "$T/agy.argv" "$rev_n" "$rev_out_file" <<'PY2'
+import json, os, pathlib, sys
+d, argv_path, n, out_file = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), int(sys.argv[3]), sys.argv[4]
 stem = d / f"review-{n}"
 assert (stem.with_suffix(".engine")).read_text() == "antigravity"
 assert (stem.with_suffix(".role")).read_text() == "review"
@@ -160,6 +180,7 @@ assert (stem.with_suffix(".full-access")).read_text() == "全角色自测本机�
 req = json.load(open(str(stem) + ".request.json"))
 assert req["role"] == "review" and req["conversation_id"] is None and req["model"] == "gemini-4-neon-xhigh" and req["effort"] == "xhigh"
 assert req["user_explicitly_approved_full_access"] is True and req["full_access_reason"] == "全角色自测本机同意"
+assert os.path.realpath(req["out_path"]) == os.path.realpath(out_file) and req["report_marker"] == "## 总体印象"
 meta = json.load(open(d / "meta.json"))["threads"][f"review-{n}"]
 assert meta["engine"] == "antigravity" and meta["role"] == "review" and meta["kind"] == "review" and meta.get("ephemeral")
 prompt_md = open(str(stem) + ".prompt.md").read()
@@ -169,11 +190,64 @@ sent_prompt = argv[argv.index("-p") + 1]
 for text in (prompt_md, sent_prompt):
     assert "角色边界（review" in text
     assert "只读，不修改、不创建、不删除任何文件，不 commit；结论写在最后一条消息里" in text
+    assert "本引擎没有沙箱，角色文件里关于沙箱、OS 拒写的说法对本轮不适用，只读完全靠你自觉遵守" in text
     assert "没有只读沙箱" in text and "不改写 git 历史" in text and "git revert" in text
     assert "可写" not in text and "例外" not in text, text
 PY2
-  then ok "foreman review --engine antigravity 成功（rc=0，首次见 DONE 时 --out 已就绪，新线程、无可写/例外措辞与 --effort 换档）"
-  else bad "foreman review --engine antigravity" "rc=${rc} done=${rev_seen_done} rev_rc=$(cat "$steer_dir/review-$rev_n.rc" 2>/dev/null) out_exists=$([ -f "$rev_out_file" ] && echo yes || echo no)"; fi
+  then ok "foreman review --engine antigravity 成功（rc=0，全程无 DEAD，首次见 DONE 时 --out 已就绪，wait=0，无可写/例外措辞）"
+  else bad "foreman review --engine antigravity" "rc=${rc} dead=${rev_saw_dead} done=${rev_seen_done} wait=${rev_wait_rc} rev_rc=$(cat "$agy_wait_dir/review-$rev_n.rc" 2>/dev/null)"; fi
+  "$F" cleanup agy-rev-wait --force >/dev/null 2>&1 || true
+
+  # --out 指向符号链接：保留符号链接本身、更新指向文件并保留权限
+  mkdir -p "$T/agy-sym-archive"
+  printf 'old-archive' > "$T/agy-sym-archive/target.md"; chmod 644 "$T/agy-sym-archive/target.md"
+  ln -s "$T/agy-sym-archive/target.md" "$T/agy-sym-link.md"
+  "${agy_env[@]}" AGY_REPLAY_SCENARIO=review_success "$F" review 1 --engine antigravity --out "$T/agy-sym-link.md" --title "agy复审符号链接" --timeout 60 > "$T/agy-review-sym.out" 2>&1; rc=$?
+  rev_n="$(ls "$steer_dir" | sed -n 's/^review-\([0-9]*\)\.engine$/\1/p' | sort -n | tail -1)"
+  if [ "$rc" -eq 0 ] && [ -L "$T/agy-sym-link.md" ] && cmp -s "$T/agy-sym-archive/target.md" "$steer_dir/review-$rev_n.last.md" && \
+     python3 -c 'import os,stat,sys; assert stat.S_IMODE(os.stat(sys.argv[1]).st_mode)==0o644' "$T/agy-sym-archive/target.md"; then
+    ok "antigravity review --out 指向符号链接时保留链接本身、更新目标文件且不收窄权限"
+  else bad "antigravity review --out 符号链接" "rc=${rc} islink=$([ -L "$T/agy-sym-link.md" ] && echo yes || echo no)"; fi
+
+  # --out 目标目录不可写：rc=1、subtype=out_copy_failed、旧目标文件保持不动、report 展示失败原因
+  mkdir -p "$T/agy-ro"
+  printf 'old-keep-report' > "$T/agy-ro/keep.md"; chmod 555 "$T/agy-ro"
+  "${agy_env[@]}" AGY_REPLAY_SCENARIO=review_success "$F" review 1 --engine antigravity --out "$T/agy-ro/keep.md" --title "agy复审写失败" --timeout 60 > "$T/agy-review-ro.out" 2>&1; rc=$?
+  chmod 755 "$T/agy-ro"
+  rev_n="$(ls "$steer_dir" | sed -n 's/^review-\([0-9]*\)\.engine$/\1/p' | sort -n | tail -1)"
+  local ro_report; ro_report="$("$F" report 1 "review$rev_n" 2>&1 || true)"
+  if [ "$rc" -eq 1 ] && [ "$(cat "$T/agy-ro/keep.md")" = "old-keep-report" ] && \
+     printf '%s' "$ro_report" | grep -q 'out_copy_failed' && printf '%s' "$ro_report" | grep -q '需要人工/编排者判断' && \
+     python3 - "$steer_dir/review-$rev_n.jsonl" <<'PY2'
+import json, sys
+last = json.loads(open(sys.argv[1], encoding="utf-8").read().splitlines()[-1])["_foreman"]
+assert last["rc"] == 1 and last["subtype"] == "out_copy_failed", last
+PY2
+  then ok "antigravity review --out 写失败判 rc=1 / out_copy_failed，旧目标文件不变，report 展示失败"
+  else bad "antigravity review --out 写失败" "rc=${rc} keep=$(cat "$T/agy-ro/keep.md")"; fi
+
+  # 专用 foreman review 入口缺报告标记负例：rc=6 且 request 带 report_marker（不传 --out 时无 out_path）
+  "${agy_env[@]}" AGY_REPLAY_SCENARIO=success "$F" review 1 --engine antigravity --title "agy复审缺标记" --timeout 60 > "$T/agy-review-nomark.out" 2>&1; rc=$?
+  rev_n="$(ls "$steer_dir" | sed -n 's/^review-\([0-9]*\)\.engine$/\1/p' | sort -n | tail -1)"
+  if [ "$rc" -eq 6 ] && python3 - "$steer_dir/review-$rev_n.request.json" <<'PY2'
+import json, sys
+req = json.load(open(sys.argv[1]))
+assert req["report_marker"] == "## 总体印象" and "out_path" not in req, req
+PY2
+  then ok "foreman review --engine antigravity 缺报告标记判 rc=6，请求带 report_marker 且无 out_path"
+  else bad "foreman review 缺报告标记负例" "rc=${rc}"; fi
+
+  # 回归：claude 路径下 --out 指向符号链接保持基线行为（保留符号链接、更新目标文件）
+  mkdir -p "$T/claude-sym-archive"
+  printf 'old-claude' > "$T/claude-sym-archive/target.md"; chmod 644 "$T/claude-sym-archive/target.md"
+  ln -s "$T/claude-sym-archive/target.md" "$T/claude-sym-link.md"
+  env FOREMAN_SELFTEST=1 CLAUDE_BIN="$SKILL_DIR/tests/claude_replay.py" CLAUDE_REPLAY_SCENARIO=success \
+    "$F" review 1 --engine claude --model sonnet --model-consent "同意复审回归" --effort low --timeout 30 --out "$T/claude-sym-link.md" > "$T/claude-review-sym.out" 2>&1; rc=$?
+  rev_n="$(ls "$steer_dir" | sed -n 's/^review-\([0-9]*\)\.engine$/\1/p' | sort -n | tail -1)"
+  if [ "$rc" -eq 0 ] && [ -L "$T/claude-sym-link.md" ] && cmp -s "$T/claude-sym-archive/target.md" "$steer_dir/review-$rev_n.last.md" && \
+     python3 -c 'import os,stat,sys; assert stat.S_IMODE(os.stat(sys.argv[1]).st_mode)==0o644' "$T/claude-sym-archive/target.md"; then
+    ok "回归：claude review --out 指向符号链接保持基线行为（保留链接与权限）"
+  else bad "claude review --out 符号链接回归" "rc=${rc} islink=$([ -L "$T/claude-sym-link.md" ] && echo yes || echo no)"; fi
 
   # release 能停掉正在跑的 antigravity 复审轮次（--thread review-N，停下后 rc=143）
   rm -f "$T/agy-rev-rel.pids"
