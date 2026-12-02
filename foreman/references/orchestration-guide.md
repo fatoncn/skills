@@ -30,6 +30,8 @@
 
 编排者默认按「推荐引擎」一列派，换引擎先跟用户说一声（只是约定，脚本不设闸）。
 
+反重力（`antigravity`，Google Antigravity CLI `agy`）目前是 beta，可以显式 `--engine antigravity` 试用。轮次失败时（ENGINE_DOWN、软拒绝、结果不达标等），建议回退到 codex：用 `--engine codex` 另起线程重派，因为换引擎只能另起线程，前一轮的上下文要补进任务书。用法与限制见 [外派操作手册](foreman-operations.md#antigravity反重力beta引擎)。
+
 ## 分工：编排层统筹，执行层干活；派给谁由用户定
 
 分工是**两级决定**。
