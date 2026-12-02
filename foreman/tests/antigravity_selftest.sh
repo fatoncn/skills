@@ -70,7 +70,7 @@ PY2
   agy_expect_reject "antigravity 不会从角色配置里被隐式选中（run）" "必须显式 --engine antigravity" "${agy_env[@]}" "$F" run 1 --role implement --thread agy-implicit --prompt "$T/brief.md" --full-access "测试同意" --no-check
   agy_expect_reject "antigravity 不会从角色配置里被隐式选中（review）" "必须显式 --engine antigravity" "${agy_env[@]}" "$F" review 1
   cp "$T/config.before-antigravity.toml" "$cfg"
-  expect_grep "--help 复审行注明 antigravity 无沙箱只读靠 prompt" "antigravity 无沙箱，只读靠 prompt" "$F" --help
+  expect_grep "--help 复审行注明 antigravity 改文件不限目录只读靠 prompt" "antigravity 改文件不限目录，只读靠 prompt" "$F" --help
 
   # ---- 经 foreman.sh 的完整一轮 ----
   "${agy_env[@]}" AGY_REPLAY_SCENARIO=interrupted "$F" run 1 --role implement --engine antigravity --thread agy-ok --prompt "$T/brief.md" \
@@ -87,7 +87,7 @@ assert (stem.with_suffix(".full-access")).read_text() == "测试用同意原话"
 req = json.load(open(str(stem) + ".request.json"))
 assert req["model"] == "gemini-4-neon-high" and req["user_explicitly_approved_full_access"] is True and not req.get("effort")
 position = open(str(stem) + ".prompt.md").read().split("\n---")[0]
-assert "本轮完全权限无沙箱" in position  # 位置块 cwd 是工作树
+assert "命令默认在 agy 终端沙箱里运行" in position and "--dangerously-skip-permissions" in position  # 位置块 cwd 是工作树
 assert "角色边界（implement" in position and "只改本轮 worktree 里的文件" in position
 assert "git revert" in position and "reset --hard" in position and "不改写 git 历史" in position  # 派发契约：不改写历史
 assert req["slot_prefix"].endswith("/antigravity.slot") and req["launch_lock_path"].endswith("/antigravity.launch.lock")
@@ -134,13 +134,14 @@ assert first_ev["role"] == role
 assert req["writable_roots"] == [wr] and first_ev["writable_roots"] == [wr], (req["writable_roots"], first_ev["writable_roots"])
 position = open(str(stem) + ".prompt.md").read().split("\n---")[0]
 argv = [a.decode("utf-8", errors="replace") for a in argv_path.read_bytes().split(b"\0")[:-1]]
+assert "--dangerously-skip-permissions" in argv
 sent_prompt = argv[argv.index("-p") + 1]
 for text in (position, sent_prompt):
     assert "不改写 git 历史" in text and "git revert" in text
     assert f"角色边界（{role}" in text, text
     if role == "review":
         assert "只读，不修改、不创建、不删除任何文件，不 commit；结论写在最后一条消息里" in text
-        assert "本引擎没有沙箱，角色文件里关于沙箱、OS 拒写的说法对本轮不适用，只读完全靠你自觉遵守" in text
+        assert "改文件工具不受目录限制，只读完全靠你自觉遵守" in text
         assert f"供参考的材料目录（只读）：`{wr}`" in text
         assert "可写" not in text and "例外" not in text, text
     elif role in ("research", "accept"):
@@ -186,11 +187,12 @@ assert meta["engine"] == "antigravity" and meta["role"] == "review" and meta["ki
 prompt_md = open(str(stem) + ".prompt.md").read()
 argv = [a.decode("utf-8", errors="replace") for a in argv_path.read_bytes().split(b"\0")[:-1]]
 assert "--conversation" not in argv and argv[argv.index("--model") + 1] == "gemini-4-neon-xhigh", argv
+assert "--dangerously-skip-permissions" in argv
 sent_prompt = argv[argv.index("-p") + 1]
 for text in (prompt_md, sent_prompt):
     assert "角色边界（review" in text
     assert "只读，不修改、不创建、不删除任何文件，不 commit；结论写在最后一条消息里" in text
-    assert "本引擎没有沙箱，角色文件里关于沙箱、OS 拒写的说法对本轮不适用，只读完全靠你自觉遵守" in text
+    assert "改文件工具不受目录限制，只读完全靠你自觉遵守" in text
     assert "没有只读沙箱" in text and "不改写 git 历史" in text and "git revert" in text
     assert "可写" not in text and "例外" not in text, text
 PY2

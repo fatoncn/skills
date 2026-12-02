@@ -233,8 +233,8 @@ def selftest() -> int:
         assert c.run() == 0 and (root / "run-1.rc").read_text() == "0"
         argv = c.agy_argv()
         assert argv[0] == "-p" and "改点东西" in argv[1] and "角色契约" in argv[1]
-        assert argv[2:] == ["--output-format", "stream-json", "--model", "gemini-4-neon-high"], argv
-        assert not {"--effort", "--mode", "--sandbox", "--print-timeout", "--dangerously-skip-permissions", "--conversation"} & set(argv)
+        assert argv[2:] == ["--output-format", "stream-json", "--model", "gemini-4-neon-high", "--dangerously-skip-permissions"], argv
+        assert not {"--effort", "--mode", "--sandbox", "--print-timeout", "--conversation"} & set(argv)
         assert os.path.realpath((root / "agy.argv.cwd").read_text()) == os.path.realpath(c.work)
         assert c.thread_ref == fixture_conv("success") != ""
         assert "OK" in c.last and c.summary["usage_basis"] == "session_cumulative" and c.summary["rc"] == 0

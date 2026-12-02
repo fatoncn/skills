@@ -34,7 +34,7 @@ skill 以**仓库内的票**为工作单位；票下挂若干线程；每条线�
 | **PR** | 票下若干个，每个 = 一个 worktree + 一条分支 + 一个基线（`here` 登记的检出也算一个）。是框架对编排者的约束，线程感觉不到它 | `bootstrap <id> --pr <名>` 建，`cleanup <id> --pr <名>` 删；只有一个时各命令不用 `--pr` |
 | **线程** | 票下若干条。建立时绑定角色 + 引擎，记引擎内引用和轮次；cwd 永远是项目根，每轮针对票下的一个 PR 干活（`--pr`）；默认按角色命名，`--thread <名>` 另起，同角色可多条 | `run` 开或续，`review` 开复审线程，`threads <id>` 查 |
 | **角色** | 线程干什么活、用什么档位：implement / review / mechanical 必需，再多的自定；每个角色一份角色文件（契约） | 本机 `~/.foreman/config.toml`，项目可覆盖 |
-| **引擎** | 线程属于且只属于一个：codex（app-server）/ claude（Claude Code CLI，beta）/ antigravity（反重力 agy，beta，五个角色与 review 均可用，无沙箱）/ pi | 角色默认引擎，`--engine` 只在新开线程时可指定；codex / claude / antigravity 各用独立并发池 |
+| **引擎** | 线程属于且只属于一个：codex（app-server）/ claude（Claude Code CLI，beta）/ antigravity（反重力 agy，beta，五个角色与 review 均可用，改文件不限目录，命令默认在终端沙箱内）/ pi | 角色默认引擎，`--engine` 只在新开线程时可指定；codex / claude / antigravity 各用独立并发池 |
 
 脚本强制的几条：**跨引擎绝不共用一条线程**；**线程角色不中途换**（续线程时角色、引擎自动取记录，显式给的不一致直接拒绝，要换就 `--thread` 另起）；实现与收尾续同一条线程；复审永远新线程；PR 之间不共用目录；**同一 PR 同时只跑一条线程**（另一条还在跑就拒绝派发）。**真源是另一回事**：真源是需求从哪来（issue、文档、用户口径），写在任务书首段和 PR 描述里；票只把一份活和它的目录、分支、线程绑在一起。
 
@@ -210,14 +210,15 @@ Google Antigravity 官方 CLI `agy` 的接入，五个角色（`implement`、`me
 **怎么用**
 
 - 五个角色和 `review` 都可用，但仍只在显式 `--engine antigravity`（或续已有的 antigravity 线程）时使用；角色配置和默认引擎不会选中它。`--closeout`、`steer`（含 `--from-queue`）、`--thinking` / `--max-turns` / `--max-budget-usd` / `--question-timeout` 一律明确拒绝（`--effort` 见下）。
-- **无沙箱，角色边界只靠 prompt**：agy 无法限制写入范围，也不做按角色的权限兜底、不新增事后写入核对。角色约束完全依赖角色文件加上「本轮位置」里的角色边界说明：
+- **改文件不限目录，角色边界只靠 prompt**：agy 无法限制写入范围，也不做按角色的权限兜底、不新增事后写入核对。角色约束完全依赖角色文件加上「本轮位置」里的角色边界说明：
   - `review`（含 `foreman review --engine antigravity`）：只读，不修改、不创建、不删除任何文件，不 commit；结论写在最后一条消息里。每次 `review` 照旧开新线程，无只读沙箱；位置说明去掉可写措辞与临时文件例外。
   - `research`、`accept`：只往 `--writable` 登记的目录写交付物，不改 worktree 里的文件，不 commit。
   - `implement`、`mechanical`：只改本轮 worktree 里的文件；带 `--writable` 时注明该目录只用来写交付物。
   - 所有角色都保留「不改写 git 历史（不用 `reset --hard` / `push -f` / `rebase -i`），撤销已提交的改动用 `git revert`」。
+- **命令沙箱与确认**：命令默认在 agy 终端沙箱内运行，可写工作区、临时目录和常见构建缓存，但没有网络，无法读取 `~/.ssh`、`~/.codex`、`~/.config`、`~/Library/Application Support` 等沙箱外目录。需要联网或读沙箱外配置时可申请 `BypassSandbox`；按用户对 beta 期间的口径，foreman 每轮传 `--dangerously-skip-permissions`，需要确认的动作自动放行。
 - **`--writable` 放开**：登记方式与 codex / claude 一致（写进 `request.json`、事件流首行标记和本轮位置说明），`report` 照常把它当作内部目录（不标越界，不混入代码改动列表）。
 - 模型来自 `[roles.<角色>.antigravity] model`（默认模板只预置了 `[roles.implement.antigravity]` 的 `gemini-4-neon-high`；模型名的 `-low` / `-medium` / `-high` / `-xhigh` 后缀就是默认推理档）；未配时报错提示去配置或用 `--model` 加 `--model-consent`。`--model` 偏离要 `--model-consent`，和其他引擎一致。**推理档**：`--effort low|medium|high|xhigh`（缺省取 `[roles.<角色>.antigravity] effort`）把后缀换成新档位，如 `gemini-4-neon-high` + `--effort xhigh` → `gemini-4-neon-xhigh`；agy 的 `--model` 带后缀时再传 `--effort` 会冲突，所以桥只传换好的模型名。模型名不带后缀、档位不在四档内时在派发前明确报错；只改档位不需要 `--model-consent`。本账号 `agy models` 已核实 neon 四档都存在，别的模型族没有的档位由 agy 自己报 invalid model（rc 1）。
-- **无沙箱，必须有用户同意原话**：agy 没法把写入限制在工作目录内。`run` 二选一：本次 `run --full-access "<原话>"`，或本机 `[engines.antigravity] full_access_consent = "<原话>"`；`review` 不接 `--full-access`，必须先配本机 `[engines.antigravity] full_access_consent`。`[roles.<名>].full_access = true` 不算（它只对 codex 生效）。同意原话写进 `run-N.full-access` / `review-N.full-access`，`status` 显示 `!FULL`，`report` 横幅展示原话。仓库模板不预置同意。
+- **改文件不限目录，必须有用户同意原话**：agy 没法把写入限制在工作目录内。`run` 二选一：本次 `run --full-access "<原话>"`，或本机 `[engines.antigravity] full_access_consent = "<原话>"`；`review` 不接 `--full-access`，必须先配本机 `[engines.antigravity] full_access_consent`。`[roles.<名>].full_access = true` 不算（它只对 codex 生效）。同意原话写进 `run-N.full-access` / `review-N.full-access`，`status` 显示 `!FULL`，`report` 横幅展示原话。仓库模板不预置同意。
 - **并发：最多 N 个，启动串行、运行并发**。`[engines.antigravity] concurrency` 取 1-3（缺省 1；实测只覆盖到 3，超过直接报错）。已知 bug google-antigravity/antigravity-cli#1884：agy 启动时会恢复别的会话，并发启动 `agy -p` 可能接管别的进程正在跑的会话、失控扣额度。桥的做法：
   - **槽位**：`$FOREMAN_HOME/antigravity.slot.<i>` 加 flock(LOCK_NB)，逐个尝试，都占满就判 rc 3「并发已满」（不排队）；槽位文件登记桥 pid 和 agy pid，持有者已死的槽位不算占用（flock 随进程释放，登记按过期处理）。
   - **启动锁** `$FOREMAN_HOME/antigravity.launch.lock`（带上限的阻塞锁）：持有到 init 事件出现、agy 退出或最多 15 秒。锁内先查有没有**外来 agy 进程**（`ps` 的可执行文件路径含 `/antigravity-cli/`，只认可执行文件、不认命令行里提到该路径；不在任何有效槽位登记里、祖先也不在登记里的才算外来，用户自己开的交互式 agy 就是），有就拒绝（rc 3）并提示先关掉；再启动 agy、**立刻**把 agy pid 登记进本槽位。这样同秒启动、日志撞名（`cli-<秒>.log`）和 #1956 的竞争都被串行化挡掉。
@@ -237,16 +238,16 @@ Google Antigravity 官方 CLI `agy` 的接入，五个角色（`implement`、`me
 
 **已知限制**
 
-- **无沙箱、无工作目录隔离**：agy 始终以完全权限运行；各角色行为与写入范围只靠角色文件和「本轮位置」里的角色边界说明约束，不做按角色的权限兜底。`report` 仍会照常呈现写文件工具调用、禁用命令探针和 `--writable` 内部目录判定。
+- **改文件没有工作目录隔离**：各角色行为与写入范围只靠角色文件和「本轮位置」里的角色边界说明约束，不做按角色的权限兜底。`report` 仍会照常呈现写文件工具调用、禁用命令探针和 `--writable` 内部目录判定。
 - 工作区 `AGENTS.md` 和全局 skills 自动加载，每轮固定约 1.5 万输入 token 的开销；关不掉。
 - 会话文件累积在 `~/.gemini/antigravity-cli/`，foreman 不清理。CLI 日志含账号邮箱，foreman 不拷贝。
 - 不支持 steer 和提问桥；需要澄清的写进交付报告。
-- headless 下需要审批的动作会被软拒绝，**整轮被取消**（agy 仍退出 0、response 为空）；report 横幅会标出，之后的 tool DONE 事件不代表已执行。
+- 1.5.48 之前，headless 下需要审批的动作会被软拒绝并**取消整轮**（agy 仍退出 0、response 为空）；例如 run-38 因申请绕过沙箱而 rc=1 / `soft_denied`。report 横幅会标出软拒绝，之后的 tool DONE 事件不代表已执行。
 - 只检测 Homebrew 安装路径的 agy 进程（`/antigravity-cli/`）；其他安装方式的 agy 不会被识别。
 - 桥被 SIGKILL 时 agy 可能残留（不是孤儿清理的保证范围）：它不在任何有效槽位登记里，下一轮会被外来进程检查拦住。
 - 失败细分：额度用尽的判定只按文档文本，未实测；agy 根本没起轮次、又不属于上面的瞬时 / 认证 / 额度原因时，仍记成 rc 1。
 - 如果 init 事件已经带了会话 id，但 result 里的 `conversation_id` 为空，线程 id 已经写入，而这一轮判为失败。
-- antigravity 线程不做 `--closeout`（完全权限、无审批层，不做 push 和开 PR）：用 `--closeout --engine codex --thread <新线程名>` 收尾，或由编排者手动收尾。
+- antigravity 线程不做 `--closeout`（改文件不限目录、确认自动放行，不做 push 和开 PR）：用 `--closeout --engine codex --thread <新线程名>` 收尾，或由编排者手动收尾。
 
 ## 边界与成本
 

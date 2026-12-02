@@ -539,8 +539,8 @@ def report(log_path: str, stderr_path: str | None, last_path: str | None = None,
         if state.get("permission_mode") == "bypassPermissions":
             print("!FULL ⚠ 本轮使用完全权限（无沙箱、无审批）")
     if eng == "antigravity":
-        print(f"conversation={state['id'] or '—'} model={state['model'] or '—'} sandbox_scope=none（agy 无法限制在工作目录内）")
-        print(f"!FULL ⚠ 本轮使用完全权限（无沙箱、无审批）。用户同意原话: {marker.get('full_access_reason') or '—'}")
+        print(f"conversation={state['id'] or '—'} model={state['model'] or '—'} sandbox_scope=commands_only（命令默认在 agy 终端沙箱内；改文件不受目录限制）")
+        print(f"!FULL ⚠ 本轮使用完全权限（改文件不限目录；--dangerously-skip-permissions，需确认的动作自动放行）。用户同意原话: {marker.get('full_access_reason') or '—'}")
     for note in state["notices"]:
         if note.startswith("⚠ 本轮使用完全权限"):
             print(note)

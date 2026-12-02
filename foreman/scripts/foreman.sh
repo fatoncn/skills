@@ -167,7 +167,7 @@ concurrency = 20
 concurrency = 3
 
 [engines.antigravity]
-# 反重力 agy（beta）：五个角色和 review 均可用，必须显式 --engine antigravity（不会从角色配置或默认引擎里选中）。角色边界仅靠 prompt，无沙箱。
+# 反重力 agy（beta）：五个角色和 review 均可用，必须显式 --engine antigravity（不会从角色配置或默认引擎里选中）。改文件不限目录，角色边界仅靠 prompt；命令默认在 agy 终端沙箱内，确认由跳过权限参数自动放行。
 # concurrency：本机同时跑的 agy 轮次数，1-3（缺省 1；实测只覆盖到 3，超过直接报错）。启动串行、运行并发。
 # 残留风险：foreman 轮次运行期间不要自己启动 agy（#1884 原帖那种形态）——foreman 只能在派发时拦住先开着的 agy，拦不住后开的。
 # concurrency = 1
@@ -1138,17 +1138,18 @@ POSITION_MAX_BUDGET_USD=""
 position_block() {
   echo "# 本轮位置（foreman 生成，以此为准；规矩见角色文件）"; echo
   if [ "$POSITION_ENGINE" = "antigravity" ]; then
-    echo "- cwd：\`${PR_WT}\`（工作目录；本轮完全权限无沙箱；不改写 git 历史：不用 \`reset --hard\`、\`push -f\`、\`rebase -i\`，要撤销已提交的改动用 \`git revert\`）"
+    echo "- cwd：\`${PR_WT}\`（工作目录；不改写 git 历史：不用 \`reset --hard\`、\`push -f\`、\`rebase -i\`，要撤销已提交的改动用 \`git revert\`）"
+    echo "- **反重力权限**：改文件不受目录限制，边界只靠本说明；命令默认在 agy 终端沙箱里运行，没网且读不到 \`~/.codex\`、\`~/.config\`、\`~/Library\` 等。需要联网或读取沙箱外配置时可以申请 \`BypassSandbox\`；本轮带 \`--dangerously-skip-permissions\`，确认自动放行。"
     case "${POSITION_ROLE:-}" in
       review)
-        echo "- **角色边界（review · 仅靠本说明约束，无沙箱）**：只读，不修改、不创建、不删除任何文件，不 commit；结论写在最后一条消息里。本引擎没有沙箱，角色文件里关于沙箱、OS 拒写的说法对本轮不适用，只读完全靠你自觉遵守。" ;;
+        echo "- **角色边界（review · 仅靠本说明约束）**：只读，不修改、不创建、不删除任何文件，不 commit；结论写在最后一条消息里。改文件工具不受目录限制，只读完全靠你自觉遵守。" ;;
       research|accept)
-        echo "- **角色边界（${POSITION_ROLE} · 仅靠本说明约束，无沙箱）**：只往 \`--writable\` 登记的目录写交付物，不改 worktree 里的文件，不 commit。" ;;
+        echo "- **角色边界（${POSITION_ROLE} · 仅靠本说明约束）**：只往 \`--writable\` 登记的目录写交付物，不改 worktree 里的文件，不 commit。" ;;
       *)
         if [ "${#POSITION_WRITABLE[@]}" -gt 0 ]; then
-          echo "- **角色边界（${POSITION_ROLE:-implement} · 仅靠本说明约束，无沙箱）**：只改本轮 worktree 里的文件；\`--writable\` 登记的目录只用来写交付物，不要写进项目根或主检出。"
+          echo "- **角色边界（${POSITION_ROLE:-implement} · 仅靠本说明约束）**：只改本轮 worktree 里的文件；\`--writable\` 登记的目录只用来写交付物，不要写进项目根或主检出。"
         else
-          echo "- **角色边界（${POSITION_ROLE:-implement} · 仅靠本说明约束，无沙箱）**：只改本轮 worktree 里的文件，不要写进项目根或主检出。"
+          echo "- **角色边界（${POSITION_ROLE:-implement} · 仅靠本说明约束）**：只改本轮 worktree 里的文件，不要写进项目根或主检出。"
         fi ;;
     esac
   else echo "- cwd：\`${PROJECT_ROOT}\`（项目根）"; fi
@@ -1391,7 +1392,6 @@ cmd_run() {
   fi
   if [ -n "$full_access_reason" ]; then
     full_access=1
-    echo "!! 本轮按用户明确要求使用完全权限（无沙箱、无审批）。理由记录: $full_access_reason" >&2
   fi
 
   local dir wt; dir="$(issue_dir "$issue")"
@@ -1435,11 +1435,18 @@ cmd_run() {
   local engine_arg="$engine"
   [ -n "$engine" ] || engine="$(role_cfg "$role" engine)"; [ -n "$engine" ] || engine="$(cfg engines.default codex)"
   case "$engine" in codex|pi|claude|antigravity) ;; *) die "run: --engine 只能是 codex / pi / claude / antigravity（收到 '$engine'）" ;; esac
+  if [ -n "$full_access_reason" ]; then
+    if [ "$engine" = antigravity ]; then
+      echo "!! 本轮按用户明确要求使用完全权限（改文件不限目录；需确认的动作自动放行）。理由记录: $full_access_reason" >&2
+    else
+      echo "!! 本轮按用户明确要求使用完全权限（无沙箱、无审批）。理由记录: $full_access_reason" >&2
+    fi
+  fi
   # antigravity（beta）只在显式 --engine antigravity 或续已有 antigravity 线程时用；其余路径一律明确拒绝，不留半通的路
   if [ "$engine" = "antigravity" ]; then
     [ -n "$engine_arg" ] || [ "$rec_engine" = "antigravity" ] || die "run: antigravity 是 beta 引擎，必须显式 --engine antigravity（不会从角色配置或默认引擎里选中）"
     [ -z "$thinking$max_turns$max_budget_usd$qtimeout" ] || die "run: antigravity 不接 --thinking / --max-turns / --max-budget-usd / --question-timeout（推理档用 --effort low|medium|high|xhigh，换模型名后缀）"
-    [ "$closeout" -eq 0 ] || die "run: antigravity（beta）线程不做收尾（完全权限、无审批层，不做 push 和开 PR）：用 --closeout --engine codex --thread <新线程名> 收尾，或由编排者手动收尾"
+    [ "$closeout" -eq 0 ] || die "run: antigravity（beta）线程不做收尾（改文件不限目录、确认自动放行，不做 push 和开 PR）：用 --closeout --engine codex --thread <新线程名> 收尾，或由编排者手动收尾"
     [ -n "$wt" ] || die "run: antigravity 必须在 PR 工作树里跑（本轮没有工作目录；先 bootstrap / here）"
   fi
   local specified_model; specified_model="$(specified_role_model "$role" "$engine")"
@@ -1468,7 +1475,7 @@ cmd_run() {
       [ -n "$full_access_reason" ] ||
         die "run: antigravity 无法把写入限制在工作目录内，每轮都是完全权限，必须有用户同意原话：run --full-access \"<原话>\"，或本机配置 [engines.antigravity] full_access_consent"
       full_access=1
-      echo "!! 本轮按本机配置里的用户同意使用完全权限（无沙箱、无审批）。原话记录: $full_access_reason" >&2
+      echo "!! 本轮按本机配置里的用户同意使用完全权限（改文件不限目录；需确认的动作自动放行）。原话记录: $full_access_reason" >&2
     fi
   else
     [ -n "$effort" ] || effort="$(role_cfg "$role" effort)"
@@ -1608,7 +1615,7 @@ EOF
       if [ -n "$thread" ]; then thread_json="$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$thread")"; else thread_json=null; fi
       roots_json="$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1:]))' ${writable[@]+"${writable[@]}"})"
       local how="新开"; [ -z "$thread" ] || how="续 ${thread:0:8}…"
-      echo "==> antigravity run #$n  issue=$issue  线程=$tname role=$role$([ "$closeout" -eq 1 ] && echo '(收尾)')  ${how}  model=$model${effort:+ effort=$effort}  !!完全权限（无沙箱）"
+      echo "==> antigravity run #$n  issue=$issue  线程=$tname role=$role$([ "$closeout" -eq 1 ] && echo '(收尾)')  ${how}  model=$model${effort:+ effort=$effort}  !!完全权限（改文件不限目录；需确认的动作自动放行）"
       write_request "$dir/run-$n.request.json" \
         "issue=$issue" "thread=$tname" "role=$role" "model=$model" "effort=$effort" \
         "prompt_path=$prompt_file" "dev_instructions_path=$dir/run-$n.dev.md" \
@@ -1704,7 +1711,7 @@ cmd_review() {
     full_access_reason="$(antigravity_consent_cfg)"
     [ -n "$full_access_reason" ] ||
       die "review: antigravity 没有只读沙箱，每轮都是完全权限，必须先在本机配置 [engines.antigravity] full_access_consent = \"<用户原话>\""
-    echo "!! 本轮按本机配置里的用户同意使用完全权限（无沙箱、无审批）。原话记录: $full_access_reason" >&2
+    echo "!! 本轮按本机配置里的用户同意使用完全权限（改文件不限目录；需确认的动作自动放行）。原话记录: $full_access_reason" >&2
   else
     [ -n "$effort" ] || effort="$(role_cfg review effort)"
   fi
@@ -1769,7 +1776,7 @@ $unclean"
   elif [ -f "$dir/run-$last.jsonl" ]; then python3 "$PY_SUMMARIZE" --final "$dir/run-$last.jsonl" > "$inbox/REVIEW_REPORT.md"
   else echo "(没有留存交付报告)" > "$inbox/REVIEW_REPORT.md"; fi
 
-  echo "==> $engine 复审 #$n  model=$model${effort:+ effort=$effort}  diff=$(wc -l < "$inbox/REVIEW_DIFF.patch") 行$([ "$engine" = antigravity ] && echo '  !!完全权限（无沙箱）')"
+  echo "==> $engine 复审 #$n  model=$model${effort:+ effort=$effort}  diff=$(wc -l < "$inbox/REVIEW_DIFF.patch") 行$([ "$engine" = antigravity ] && echo '  !!完全权限（改文件不限目录；需确认的动作自动放行）')"
   record_model_consent "$dir/review-$n" "$model_consent"
   printf 'review' > "$dir/review-$n.role"
   if [ "$engine" = antigravity ]; then printf '%s' "$full_access_reason" > "$dir/review-$n.full-access"; else rm -f "$dir/review-$n.full-access"; fi
@@ -3466,10 +3473,10 @@ foreman <command>            执行器: codex（默认，app-server）| claude�
                            --model 偏离指定模型须经用户同意，用 --model-consent 记录原话；--effort 可调
                            写码角色 rc=0 后自动 detached 跑 check；--no-check 只跳过本轮
                            codex 与 claude 使用独立并发池；claude 档位来自 [roles.<名>.claude]，池上限来自 [engines.claude] concurrency（默认 3）
-                           antigravity（beta）：五个角色和 review 均可用、必须显式 --engine antigravity；无沙箱、角色边界仅靠 prompt，需 --full-access "<原话>" 或本机 [engines.antigravity] full_access_consent；
+                           antigravity（beta）：五个角色和 review 均可用、必须显式 --engine antigravity；改文件不限目录、角色边界仅靠 prompt；命令默认在终端沙箱内，确认自动放行；需 --full-access "<原话>" 或本机 [engines.antigravity] full_access_consent；
                            并发上限 [engines.antigravity] concurrency（1-3，缺省 1；轮次运行期间别自己开 agy）；--effort 换模型名档位后缀；--writable 放开；不接 steer / --closeout；release 能停
   review <id> [--prompt REVIEW.md] [--out 报告文件] [--title <内容>] [--engine codex|claude|pi|antigravity] [--model m] [--model-consent "<原话>"] [--effort e] [--detach] [--timeout 1800]
-                           对抗性复审：只读沙箱、新线程（ephemeral）、就地审，挑破坏项目 / 仓库约定与最佳实践的地方，只提意见编排者拍板；--prompt 给需求口径；pi 档一次性副本；antigravity 无沙箱，只读靠 prompt
+                           对抗性复审：只读沙箱、新线程（ephemeral）、就地审，挑破坏项目 / 仓库约定与最佳实践的地方，只提意见编排者拍板；--prompt 给需求口径；pi 档一次性副本；antigravity 改文件不限目录，只读靠 prompt，命令确认自动放行
   steer <id> [--thread <名>] (<文本> | --file <f> | --from-queue N)
                            口径变化默认立刻通知并用 tail 确认方向；已排队的 run 想立即生效用 --from-queue N
                            turn 已结束则转为新排队轮次，30 秒内等回执；默认线程 implement
