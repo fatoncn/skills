@@ -174,7 +174,7 @@ def blank_state() -> dict:
 
 
 def _extra_writable_roots(log_path):
-    """编排者用 run --writable 放开的目录（run-N.request.json 的 config_overrides）：调研线程的交付目录就靠它，探针把这些目录当作内部。"""
+    """编排者用 run --writable 放开的目录（run-N.request.json 的 config_overrides 或 writable_roots）：调研线程的交付目录就靠它，探针把这些目录当作内部。"""
     import os, json
     if not log_path.endswith(".jsonl"):
         return []
@@ -185,6 +185,7 @@ def _extra_writable_roots(log_path):
         r = json.load(open(req, encoding="utf-8"))
         ov = dict(r.get("config_overrides") or [])
         roots = json.loads(ov.get("sandbox_workspace_write.writable_roots") or "[]")
+        roots += [x for x in (r.get("writable_roots") or []) if isinstance(x, str) and x]
         return [os.path.realpath(x) for x in roots if isinstance(x, str) and x]
     except Exception:
         return []

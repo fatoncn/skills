@@ -48,6 +48,7 @@ def scan_antigravity(events, state, probe_forbidden, role=None):
     state["permission_mode"] = marker.get("permission_mode")
     state["cwd"] = marker.get("cwd")
     state["work_dir"] = marker.get("work_dir")
+    state["writable_roots"] = marker.get("writable_roots") or []
     state["antigravity_meta"] = {"marker": marker, "turn_summary": {}, "denied_actions": [], "usage_basis": "session_cumulative"}
     role = role or marker.get("role")
     meta = state["antigravity_meta"]

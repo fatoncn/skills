@@ -114,7 +114,8 @@ class Case:
 
     def __init__(self, root: pathlib.Path, scenario: str, *, conversation: str | None = None, consent: bool = True,
                  pattern: str = NO_MATCH, grace: str = "5", marker: str = "", locks: pathlib.Path | None = None,
-                 concurrency: int = 1, waits: str = "0.3,0.3", extra_env: dict | None = None):
+                 concurrency: int = 1, waits: str = "0.3,0.3", extra_env: dict | None = None,
+                 writable_roots: list[str] | None = None, role: str = "implement"):
         self.root = root
         self.work = root / "wt"
         self.work.mkdir()
@@ -126,8 +127,9 @@ class Case:
         self.slot_prefix = self.locks / "antigravity.slot"
         self.argv_file = root / "agy.argv"
         self.pids_file = root / "agy.pids"
-        req = {"thread": "implement", "role": "implement", "model": "gemini-4-neon-high", "prompt_path": str(root / "brief.md"),
+        req = {"thread": role, "role": role, "model": "gemini-4-neon-high", "prompt_path": str(root / "brief.md"),
                "dev_instructions_path": str(root / "dev.md"), "cwd": str(root), "work_dir": str(self.work),
+               "writable_roots": writable_roots or [],
                "conversation_id": conversation, "report_marker": marker, "user_explicitly_approved_full_access": consent,
                "full_access_reason": "测试用同意原话" if consent else "", "slot_prefix": str(self.slot_prefix),
                "launch_lock_path": str(self.locks / "antigravity.launch.lock"), "concurrency": concurrency,
@@ -714,6 +716,27 @@ def selftest() -> int:
         rows = subprocess.run([sys.executable, "-B", str(BRIDGE.parent / "summarize.py"), "--tail", str(root_jsonl(c)), "20"],
                               capture_output=True, text=True).stdout
         assert "[run_command ACTIVE] git push origin HEAD" in rows and "[result] SUCCESS" in rows, rows
+
+    @case("summarize_writable_roots_treated_as_internal")
+    def _(root):
+        c = Case(root, "success", writable_roots=["/workspace/deliver"], role="research")
+        assert c.run() == 0
+        marker = c.events[0]["_foreman"]
+        assert marker["role"] == "research" and marker["writable_roots"] == ["/workspace/deliver"], marker
+        in_deliver = {"event": "step_update", "step_update": {"conversation_id": "x", "step_index": 80, "state": "DONE",
+                      "step_type": "tool", "tool_name": "write_file",
+                      "tool_info": {"name": "write_file", "parameters": {"Path": "/workspace/deliver/findings.md"}}}}
+        with root_jsonl(c).open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(in_deliver) + "\n")
+        out = summarize(c)
+        assert "工作目录之外的改动" not in out and "findings.md" not in out and "files=0" in out, out
+        outside = {"event": "step_update", "step_update": {"conversation_id": "x", "step_index": 81, "state": "DONE",
+                   "step_type": "tool", "tool_name": "write_file",
+                   "tool_info": {"name": "write_file", "parameters": {"Path": "/workspace/other/oops.txt"}}}}
+        with root_jsonl(c).open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(outside) + "\n")
+        out2 = summarize(c)
+        assert "工作目录之外的改动" in out2 and "/workspace/other/oops.txt" in out2, out2
 
     case("term_forwarded_no_orphan")(term_case("hang", "5"))
     case("term_ignored_then_sigkill")(term_case("hang_ignore_term", "1"))

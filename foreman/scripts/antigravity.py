@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Antigravity CLI（agy）非交互桥（beta，只接实现角色）。
+"""Antigravity CLI（agy）非交互桥（beta）。
 
 每轮一个 ``agy -p`` 进程；stdout 的 NDJSON 原样写入 jsonl，首尾补 foreman 账本事件。
 agy 的退出码不透传：成功只看 result 事件，再按 claude 桥的 rc 语义映射
@@ -398,10 +398,11 @@ def run_bridge(request_path: pathlib.Path) -> int:
     try:
         jsonl.write_text("", encoding="utf-8")
         full_ok = req.get("user_explicitly_approved_full_access") is True and str(req.get("full_access_reason") or "").strip()
+        writable_roots = [x for x in (req.get("writable_roots") or []) if isinstance(x, str) and x]
         foreman_event(jsonl, {"engine": "antigravity", "conversation_id": expected, "role": req.get("role"),
                               "model": req.get("model"), "permission_mode": "full_access", "cwd": req.get("cwd"),
-                              "work_dir": req.get("work_dir") or None, "full_access_reason": req.get("full_access_reason"),
-                              "started_at": now_iso()})
+                              "work_dir": req.get("work_dir") or None, "writable_roots": writable_roots,
+                              "full_access_reason": req.get("full_access_reason"), "started_at": now_iso()})
         if interrupted:
             raise InterruptedError
         if not full_ok:
@@ -430,9 +431,9 @@ def run_bridge(request_path: pathlib.Path) -> int:
             raise InterruptedError
 
         facts = ("\n\n---\n\n# Antigravity 引擎事实\n\n"
-                 f"- 本轮按完全权限运行，没有沙箱也没有审批：只改工作目录 `{req['work_dir']}` 内的文件，不碰别处；本轮实际 cwd 就是它，相对路径以它为准。\n"
+                 f"- 本轮按完全权限运行，没有沙箱也没有审批：写入边界严格按「本轮位置」里的角色边界说明执行；本轮实际 cwd 是 `{req['work_dir']}`，相对路径以它为准。\n"
                  "- 一轮一进程：这个 turn 结束就是本轮结束。命令前台跑完再继续，不要后台等待。\n"
-                 "- 没有提问工具；需要澄清时写进交付报告的「需要澄清」一节，STATUS 按实际情况用 PARTIAL 或 BLOCKED。\n")
+                 "- 没有提问工具；需要澄清时写进交付报告（实现角色写进「需要澄清」一节，STATUS 按实际情况用 PARTIAL 或 BLOCKED）。\n")
         prompt = (pathlib.Path(req["dev_instructions_path"]).read_text(encoding="utf-8") + facts
                   + "\n\n---\n\n" + pathlib.Path(req["prompt_path"]).read_text(encoding="utf-8"))
         argv = [agy, "-p", prompt, "--output-format", "stream-json", "--model", str(req["model"])]
