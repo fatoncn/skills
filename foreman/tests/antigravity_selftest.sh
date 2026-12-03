@@ -297,8 +297,8 @@ PY2
   agy_expect_reject "Opus 简写拒绝 xhigh" "claude-opus-5-5' 不支持档位 'xhigh'，可用档位：low medium high" "${run_agy[@]}" --thread agy-alias-reject --model opus --model-consent "测试" --effort xhigh
   agy_expect_reject "Sonnet 完整名拒绝 --effort xhigh" "claude-sonnet-5-5' 不支持档位 'xhigh'" "${run_agy[@]}" --thread agy-alias-reject --model claude-sonnet-5-5-medium --model-consent "测试" --effort xhigh
   agy_expect_reject "直接指定 Opus 完整名也校验最终档位" "可用档位：low medium high" "${run_agy[@]}" --thread agy-alias-reject --model claude-opus-5-5-xhigh --model-consent "测试"
-  agy_expect_reject "指定 Opus 换族须同意" "用别的模型须经用户同意" "${run_agy[@]}" --thread agy-alias-reject --model opus
-  agy_expect_reject "未配角色模型时简写须同意" "未配置.*用别的模型须经用户同意" "${run_agy[@]}" --thread agy-alias-reject --role research --model sonnet
+  agy_expect_reject "指定 Opus 换族须同意" "指定模型族是 gemini-4-neon；用别的模型族须经用户同意" "${run_agy[@]}" --thread agy-alias-reject --model opus
+  agy_expect_reject "未配角色模型时简写须同意" "指定模型族是 （未配置）；用别的模型族须经用户同意" "${run_agy[@]}" --thread agy-alias-reject --role research --model sonnet
   [ "$files_eff" = "$(ls "$steer_dir" | grep -E '^run-[0-9]+\.' | sort | tr '\n' ' ')" ] && ok "档位报错发生在 begin_dispatch 之前：不分配轮号" || bad "档位报错后票上留下了轮次"
   "${agy_env[@]}" "$F" run 1 --role implement --engine antigravity --thread agy-eff2 --prompt "$T/brief.md" --effort xhigh --full-access "测试同意" --title eff2 --no-check --timeout 60 > "$T/agy-eff2.out" 2>&1
   if python3 - "$T/agy.argv" "$steer_dir" <<'PY2'

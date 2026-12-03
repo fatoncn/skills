@@ -35,7 +35,7 @@ LAUNCH_LOCK_CAP = 120  # 排队等启动锁的上限
 RETRY_WAITS = (30, 60)
 AUTH_FAST_RX = re.compile(r"Authentication required")  # 无终端时 agy 打出它后会干等 60 秒才报超时
 AUTH_RX = re.compile(r"Authentication required|authentication (?:timed out|failed)|Please sign in|UNAUTHENTICATED", re.I)
-# 额度用尽：只按文档 / issue 文本判，未实测（1.5.20）。不看 AGY_ERROR 的 retryable：额度用尽时它也是 true（#1018）
+# 额度用尽：只按文档 / issue 文本判，未实测（截至 1.5.22）。不看 AGY_ERROR 的 retryable：额度用尽时它也是 true（#1018）
 QUOTA_RX = re.compile(r"RESOURCE_EXHAUSTED|Individual quota reached|credits balance is too low", re.I)
 TRANSIENT_RX = re.compile(r"Eligibility check failed|initialized by another opener|empty conversation id|unexpected EOF|\bEOF\b"
                           r"|\b5\d\d (?:Internal Server Error|Bad Gateway|Service Unavailable|Gateway Timeout)|code 5\d\d", re.I)

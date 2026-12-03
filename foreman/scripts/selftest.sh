@@ -1356,8 +1356,18 @@ m=json.load(open(p.parent/'meta.json')); assert m['threads']['claude-haiku']['re
 a=pathlib.Path(stem+'.argv').read_bytes().split(b'\0'); assert b'claude_replay.py' in a[0] and b'--permission-mode' in a and b'auto' in a
 PY2
 expect_grep "Claude 位置块写轮数与美元预算" 'Claude 预算：工具调用轮数上限 80、预算 \$5' cat "${claude_req%.request.json}.prompt.md"
-expect_rc "Claude resume 轮次成功" 0 env FOREMAN_SELFTEST=1 CLAUDE_BIN="$SKILL_DIR/tests/claude_replay.py" CLAUDE_REPLAY_SCENARIO=success "$F" run 1 --thread claude-haiku --prompt "$T/brief.md" --title resume --timeout 30 --no-check
+cat > "$T/mixed-title.md" <<'TITLE'
+# 续：用真 agy 1.5.22 验证 `--model opus / sonnet` 简写，检查中英混排的派发标题在第六十个字符之后截断。
+TITLE
+expect_rc "Claude resume 轮次成功" 0 env FOREMAN_SELFTEST=1 CLAUDE_BIN="$SKILL_DIR/tests/claude_replay.py" CLAUDE_REPLAY_SCENARIO=success "$F" run 1 --thread claude-haiku --prompt "$T/mixed-title.md" --timeout 30 --no-check
 claude_resume_req="$(find "$steer_dir" -maxdepth 1 -name 'run-*.request.json' -print | sort -V | tail -1)"
+python3 - "$claude_resume_req" "$T/mixed-title.md" <<'PY2' && ok "续跑未指定 --title：混排标题保留前 60 个字符，请求是合法 UTF-8 JSON" || bad "混排任务书标题截断"
+import json, pathlib, sys
+request = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+title = pathlib.Path(sys.argv[2]).read_text(encoding="utf-8").strip()[2:]
+assert len(title) > 60
+assert request["thread_title"].split(": ", 1)[1] == title[:60]
+PY2
 python3 - "$claude_resume_req" <<'PY2' && ok "Claude resume argv 带同一 session" || bad "Claude resume argv"
 import pathlib,sys
 p=pathlib.Path(sys.argv[1]); a=pathlib.Path(str(p)[:-len('.request.json')]+'.argv').read_bytes().split(b'\0')

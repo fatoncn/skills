@@ -1274,9 +1274,17 @@ thread_ids() {
   printf '%s' "$out"
 }
 prompt_title() {   # 任务书首个 markdown 标题，去掉 # 与前导票号，截 60 字
-  local f="$1" t
-  t="$(grep -m1 -E '^#{1,3} ' "$f" 2>/dev/null | sed -E 's/^#{1,3} +//; s/^#?[0-9A-Za-z-]+[：: ]+//' | cut -c1-60)"
-  printf '%s' "$t"
+  python3 -X utf8 - "$1" <<'PY'
+import re, sys
+
+with open(sys.argv[1], encoding="utf-8") as prompt:
+    for line in prompt:
+        heading = re.match(r"^#{1,3} +(.*)", line)
+        if heading:
+            title = re.sub(r"^#?[0-9A-Za-z-]+[：: ]+", "", heading[1])
+            print(title[:60], end="")
+            break
+PY
 }
 build_thread_name() {   # $1 issue $2 显式标题 $3 任务书路径 $4 阶段默认
   local issue="$1" title="$2" f="$3" dflt="$4"
@@ -1322,7 +1330,7 @@ specified_role_model() {
   case "$2" in claude) claude_role_cfg "$1" model ;; antigravity) role_cfg "$1" antigravity.model ;; *) role_cfg "$1" model ;; esac
 }
 AGY_MODEL=""; AGY_EFFORT=""
-# 本账号 agy models 实测（2026-12-03，agy 1.5.20）。未知族交给 agy 判断。
+# 本账号 agy models 实测：1.5.20，2026-12-03 在 1.5.22 复核。未知族交给 agy 判断。
 antigravity_efforts() {
   case "$1" in
     gemini-4-neon) echo "low medium high xhigh" ;;
@@ -1362,13 +1370,13 @@ resolve_antigravity_model_effort() {  # <cmd> <role> <explicit model> <specified
     die "${cmd}: antigravity 模型 '$model' 不带档位后缀，可用档位：$allowed"
   fi
   if [ -n "$explicit" ]; then
-    require_model_consent "$(antigravity_family "$model")" "$(antigravity_family "$specified")" "$consent"
+    require_model_consent "$(antigravity_family "$model")" "$(antigravity_family "$specified")" "$consent" 模型族
   fi
   AGY_MODEL="$model"; AGY_EFFORT="$effort"
 }
-require_model_consent() { # <覆盖模型> <指定模型> <用户原话>
+require_model_consent() { # <覆盖值> <指定值> <用户原话> [模型|模型族]
   [ -z "$1" ] || [ "$1" = "$2" ] || [[ "$3" = *[![:space:]]* ]] ||
-    die "指定模型是 ${2:-（未配置）}；用别的模型须经用户同意，带 --model-consent \"<原话>\""
+    die "指定${4:-模型}是 ${2:-（未配置）}；用别的${4:-模型}须经用户同意，带 --model-consent \"<原话>\""
 }
 record_model_consent() { # <轮次文件前缀> <用户原话>
   if [[ "$2" = *[![:space:]]* ]]; then
