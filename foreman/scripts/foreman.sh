@@ -1282,7 +1282,7 @@ with open(sys.argv[1], encoding="utf-8") as prompt:
         heading = re.match(r"^#{1,3} +(.*)", line)
         if heading:
             title = re.sub(r"^#?[0-9A-Za-z-]+[：: ]+", "", heading[1])
-            print(title[:60], end="")
+            sys.stdout.buffer.write(title[:60].encode("utf-8"))
             break
 PY
 }
@@ -3582,6 +3582,7 @@ case "$sub" in
   __auto_check) auto_check_wait "$@" ;;
   __start_auto_check) [ "${FOREMAN_SELFTEST:-}" = 1 ] || die "内部自测命令"; start_auto_check "$@" ;;
   __cleanup_failed_dispatch) [ "${FOREMAN_SELFTEST:-}" = 1 ] || die "内部自测命令"; cleanup_failed_dispatch "$@" ;;
+  __prompt_title) [ "${FOREMAN_SELFTEST:-}" = 1 ] || die "内部自测命令"; prompt_title "$@" ;;
   __check_state) [ "${FOREMAN_SELFTEST:-}" = 1 ] || die "内部自测命令"; check_state "$@" ;;
   __call_state) [ "${FOREMAN_SELFTEST:-}" = 1 ] || die "内部自测命令"; call_state "$@" ;;
   __check_report) [ "${FOREMAN_SELFTEST:-}" = 1 ] || die "内部自测命令"; print_check_report "$@" ;;

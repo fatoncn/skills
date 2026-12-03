@@ -96,12 +96,19 @@ def fake_agy(argv: list[str]) -> int:
         print("error: boom", file=sys.stderr)
         return 2
     if scenario == "review_success":
-        print(json.dumps({"event": "init", "conversation_id": "conv-review-ok", "init": {"model": "gemini-4-neon-high"}}), flush=True)
+        model = os.environ.get("AGY_REPLAY_INIT_MODEL", argv[argv.index("--model") + 1])
+        print(json.dumps({"event": "init", "conversation_id": "conv-review-ok", "init": {"model": model}}), flush=True)
         print(json.dumps({"event": "result", "result": {"status": "SUCCESS", "conversation_id": "conv-review-ok",
                                                         "response": "## 总体印象\n\n本次改动符合约定，无阻塞意见。\n",
                                                         "num_turns": 1, "usage": {"input_tokens": 10, "output_tokens": 20, "total_tokens": 30}}}), flush=True)
         return 0
-    sys.stdout.write((FIXTURES / f"{scenario}.out").read_text(encoding="utf-8"))
+    stdout = (FIXTURES / f"{scenario}.out").read_text(encoding="utf-8")
+    if scenario == "success":
+        first, rest = stdout.split("\n", 1)
+        init = json.loads(first)
+        init["init"]["model"] = argv[argv.index("--model") + 1]
+        stdout = json.dumps(init, ensure_ascii=False) + "\n" + rest
+    sys.stdout.write(stdout)
     sys.stderr.write((FIXTURES / f"{scenario}.err").read_text(encoding="utf-8"))
     return int((FIXTURES / f"{scenario}.exit").read_text())
 
@@ -241,7 +248,8 @@ def selftest() -> int:
         marker = c.events[0]["_foreman"]
         assert marker["engine"] == "antigravity" and marker["full_access_reason"] == "测试用同意原话"
         # stdout 原样落盘：fixture 的每一行都在 jsonl 里
-        assert (FIXTURES / "success.out").read_text() in (root / "run-1.jsonl").read_text()
+        fixture = (FIXTURES / "success.out").read_text().replace('"model": "gemini-4-carbon-medium"', '"model": "gemini-4-neon-high"', 1)
+        assert fixture in (root / "run-1.jsonl").read_text()
         fd = os.open(f"{c.slot_prefix}.0", os.O_RDWR)
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)  # 轮次结束后槽位已释放，登记已清空
         assert os.read(fd, 100) == b""
@@ -695,6 +703,15 @@ def selftest() -> int:
         assert "=== antigravity run" in out and "PROBE-MARK" in out
         assert "会话累计" in out and "!FULL" in out and "测试用同意原话" in out
         assert "正常收尾" in out and "软拒绝" not in out, out
+        assert "model=gemini-4-neon-high" in out and "启动模型与请求不一致" not in out
+
+    @case("summarize_model_mismatch")
+    def _(root):
+        c = Case(root, "review_success", extra_env={"AGY_REPLAY_INIT_MODEL": "claude-sonnet-5-5-high"})
+        assert c.run() == 0
+        out = summarize(c)
+        assert "model=claude-sonnet-5-5-high" in out
+        assert "⚠ 启动模型与请求不一致：启动 claude-sonnet-5-5-high，请求 gemini-4-neon-high" in out
 
     @case("summarize_edit_file_counts_as_write")
     def _(root):

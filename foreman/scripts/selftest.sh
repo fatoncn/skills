@@ -1359,6 +1359,13 @@ expect_grep "Claude 位置块写轮数与美元预算" 'Claude 预算：工具�
 cat > "$T/mixed-title.md" <<'TITLE'
 # 续：用真 agy 1.5.22 验证 `--model opus / sonnet` 简写，检查中英混排的派发标题在第六十个字符之后截断。
 TITLE
+if FOREMAN_SELFTEST=1 PYTHONIOENCODING=ascii "$F" __prompt_title "$T/mixed-title.md" > "$T/title.utf8" &&
+   python3 - "$T/mixed-title.md" "$T/title.utf8" <<'PY2'
+import pathlib, sys
+heading = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8").strip()[2:]
+assert pathlib.Path(sys.argv[2]).read_bytes() == heading[:60].encode("utf-8")
+PY2
+then ok "PYTHONIOENCODING=ascii 时仍输出完整 UTF-8 标题"; else bad "ASCII 环境下的 UTF-8 标题"; fi
 expect_rc "Claude resume 轮次成功" 0 env FOREMAN_SELFTEST=1 CLAUDE_BIN="$SKILL_DIR/tests/claude_replay.py" CLAUDE_REPLAY_SCENARIO=success "$F" run 1 --thread claude-haiku --prompt "$T/mixed-title.md" --timeout 30 --no-check
 claude_resume_req="$(find "$steer_dir" -maxdepth 1 -name 'run-*.request.json' -print | sort -V | tail -1)"
 python3 - "$claude_resume_req" "$T/mixed-title.md" <<'PY2' && ok "续跑未指定 --title：混排标题保留前 60 个字符，请求是合法 UTF-8 JSON" || bad "混排任务书标题截断"
