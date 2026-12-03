@@ -1,5 +1,10 @@
 # foreman 版本记录
 
+## 1.5.51 — 2026-12-14
+
+- 反重力 `run` / `review` 支持 `--model opus|sonnet|gemini`，默认沿用角色模型的档位后缀，未配置时取 `medium`。换族或角色未配置时仍须逐轮记录模型同意原话。
+- 已知模型族的档位在分配轮号前校验。Opus / Sonnet 最高为 high，Gemini Neon 支持 xhigh。请求、横幅、状态和报告都展示完整模型名。
+
 ## 1.5.50 — 2026-12-13
 
 - Codex 的 `implement`、`review` 和 `research` 角色默认使用 `gpt-6.3-astra`，推理档依次为 medium、high、medium。

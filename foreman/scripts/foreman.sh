@@ -196,6 +196,7 @@ model = "claude-sonnet-5-5"
 effort = "medium"
 
 [roles.implement.antigravity]
+# run / review 的 --model opus|sonnet|gemini 可简写，缺省沿用本角色 model 的档位后缀
 # model 的档位后缀（-low / -medium / -high / -xhigh）是默认档；run --effort 或这里的 effort 会换掉后缀（模型名必须带后缀）
 model = "gemini-4-neon-high"
 # effort = "high"
@@ -1321,17 +1322,47 @@ specified_role_model() {
   case "$2" in claude) claude_role_cfg "$1" model ;; antigravity) role_cfg "$1" antigravity.model ;; *) role_cfg "$1" model ;; esac
 }
 AGY_MODEL=""; AGY_EFFORT=""
-resolve_antigravity_model_effort() {  # <cmd> <role> <model> <model_explicit> <effort>
-  local cmd="$1" role="$2" model="$3" model_explicit="$4" effort="$5"
+# 本账号 agy models 实测（2026-12-03，agy 1.5.20）。未知族交给 agy 判断。
+antigravity_efforts() {
+  case "$1" in
+    gemini-4-neon) echo "low medium high xhigh" ;;
+    claude-opus-5-5|claude-sonnet-5-5) echo "low medium high" ;;
+  esac
+}
+antigravity_family() {
+  case "$1" in ?*-low|?*-medium|?*-high|?*-xhigh) printf '%s\n' "${1%-*}" ;; *) printf '%s\n' "$1" ;; esac
+}
+resolve_antigravity_model_effort() {  # <cmd> <role> <explicit model> <specified model> <effort> <consent>
+  local cmd="$1" role="$2" explicit="$3" specified="$4" effort="$5" consent="$6"
+  local model="${explicit:-$specified}" alias_family="" tier allowed
   [ -n "$model" ] || die "角色 ${role} 没有 antigravity 档位，在 [roles.${role}.antigravity] 配 model，或用 --model 加 --model-consent"
-  # 推理档 = 模型名的档位后缀：--effort（缺省 [roles.<角色>.antigravity] effort）换掉后缀。agy 的 --model 与 --effort 冲突，所以不传 --effort。
-  # 换后缀不是换模型，不需要 --model-consent（上面的同意检查比的是换之前的名字）。必须在 begin_dispatch 之前报错。
-  # 显式 --model 时不套角色配置的 effort（否则会跑成用户没同意的那个模型）；显式 --effort 照旧生效
-  [ -n "$effort" ] || [ -n "$model_explicit" ] || effort="$(role_cfg "$role" antigravity.effort)"
+  case "$explicit" in
+    opus|sonnet) alias_family="claude-${explicit}-5-5" ;;
+    gemini) alias_family="gemini-4-neon" ;;
+  esac
+  if [ -n "$alias_family" ]; then
+    tier="${effort:-medium}"
+    if [ -z "$effort" ] && [ -n "$specified" ]; then
+      [[ "$specified" =~ -(low|medium|high|xhigh)$ ]] || die "${cmd}: 角色模型 '${specified}' 不带档位后缀，请用 --effort 指定档位"
+      tier="${specified##*-}"
+    fi
+    model="${alias_family}-${tier}"
+  fi
+  [ -n "$effort" ] || [ -n "$explicit" ] || effort="$(role_cfg "$role" antigravity.effort)"
   if [ -n "$effort" ]; then
     case "$effort" in low|medium|high|xhigh) ;; *) die "${cmd}: antigravity --effort 只接受 low / medium / high / xhigh（收到 '$effort'）" ;; esac
     [[ "$model" =~ -(low|medium|high|xhigh)$ ]] || die "${cmd}: antigravity 模型 '${model}' 不带档位后缀（-low / -medium / -high / -xhigh），无法套用 --effort ${effort}；把 [roles.${role}.antigravity] model 配成带后缀的 slug"
     model="${model%-*}-${effort}"
+  fi
+  allowed="$(antigravity_efforts "${model%-*}")"
+  if [ -n "$allowed" ]; then
+    tier="${model##*-}"
+    [[ "$tier" =~ ^[a-z]+$ && " $allowed " == *" $tier "* ]] || die "${cmd}: antigravity 模型族 '${model%-*}' 不支持档位 '$tier'，可用档位：$allowed"
+  elif allowed="$(antigravity_efforts "$model")"; [ -n "$allowed" ]; then
+    die "${cmd}: antigravity 模型 '$model' 不带档位后缀，可用档位：$allowed"
+  fi
+  if [ -n "$explicit" ]; then
+    require_model_consent "$(antigravity_family "$model")" "$(antigravity_family "$specified")" "$consent"
   fi
   AGY_MODEL="$model"; AGY_EFFORT="$effort"
 }
@@ -1380,7 +1411,7 @@ cmd_run() {
       *) [ -z "$issue" ] && issue="$1" || die "run: 多余参数 $1"; shift ;;
     esac
   done
-  [ -n "$issue" ] || die "用法: foreman run <票 id> --role <名> --prompt <file> [--thread <线程名>] [--closeout] [--engine codex|pi|claude|antigravity] [--model m] [--model-consent \"<原话>\"] [--effort e] [--detach] [--timeout 1800] [--no-check] [--writable <dir>] [--context <file>] [--full-access \"<原话>\"]"
+  [ -n "$issue" ] || die "用法: foreman run <票 id> --role <名> --prompt <file> [--thread <线程名>] [--closeout] [--engine codex|pi|claude|antigravity] [--model m（反重力可用 opus|sonnet|gemini）] [--model-consent \"<原话>\"] [--effort e] [--detach] [--timeout 1800] [--no-check] [--writable <dir>] [--context <file>] [--full-access \"<原话>\"]"
   [ -n "$prompt_file" ] || die "必须给 --prompt <file>"
   [ -f "$prompt_file" ] || die "prompt 文件不存在: $prompt_file"
   # 完全权限的口子：只有用户在本会话明确要求时才用，且必须把用户原话作为理由传进来（进日志、进摘要横幅）。
@@ -1450,10 +1481,14 @@ cmd_run() {
     [ -n "$wt" ] || die "run: antigravity 必须在 PR 工作树里跑（本轮没有工作目录；先 bootstrap / here）"
   fi
   local specified_model; specified_model="$(specified_role_model "$role" "$engine")"
-  require_model_consent "$model" "$specified_model" "$model_consent"
+  if [ "$engine" = antigravity ]; then
+    resolve_antigravity_model_effort run "$role" "$model" "$specified_model" "$effort" "$model_consent"
+    model="$AGY_MODEL"; effort="$AGY_EFFORT"
+  else
+    require_model_consent "$model" "$specified_model" "$model_consent"
+    [ -n "$model" ] || model="$specified_model"
+  fi
   require_role "$role"
-  local model_explicit="$model"
-  [ -n "$model" ] || model="$specified_model"
   if [ "$engine" != "claude" ] && [ -n "$max_turns$max_budget_usd" ]; then die "run: --max-turns / --max-budget-usd 只对 claude 引擎有效"; fi
   if [ "$engine" = "claude" ]; then
     local claude_effort; claude_effort="$(claude_role_cfg "$role" effort)"
@@ -1466,8 +1501,6 @@ cmd_run() {
     case "$max_turns" in ''|*[!0-9]*|0) die "run: --max-turns 必须是正整数" ;; esac
     python3 -c 'import sys; assert float(sys.argv[1]) > 0' "$max_budget_usd" 2>/dev/null || die "run: --max-budget-usd 必须是正数"
   elif [ "$engine" = "antigravity" ]; then
-    resolve_antigravity_model_effort run "$role" "$model" "$model_explicit" "$effort"
-    model="$AGY_MODEL"; effort="$AGY_EFFORT"
     # agy 无法限制在工作目录内：必须有用户同意原话（run --full-access，或本机 [engines.antigravity] full_access_consent）。
     # [roles.<名>].full_access 只对 codex 生效，不算数。
     if [ "$full_access" -eq 0 ]; then
@@ -1681,7 +1714,7 @@ cmd_review() {
       *) [ -z "$issue" ] && issue="$1" || die "review: 多余参数 $1"; shift ;;
     esac
   done
-  [ -n "$issue" ] || die "用法: foreman review <票 id> [--prompt REVIEW.md] [--out 报告文件] [--engine codex|pi|claude|antigravity] [--model m] [--model-consent \"<原话>\"] [--effort e] [--detach] [--timeout 1800]"
+  [ -n "$issue" ] || die "用法: foreman review <票 id> [--prompt REVIEW.md] [--out 报告文件] [--engine codex|pi|claude|antigravity] [--model m（反重力可用 opus|sonnet|gemini）] [--model-consent \"<原话>\"] [--effort e] [--detach] [--timeout 1800]"
   if [ -n "$focus" ]; then [ -f "$focus" ] || die "review: --prompt 文件不存在: ${focus}"; focus="$(cd "$(dirname "$focus")" && pwd)/$(basename "$focus")"; fi
   init_repo_context; require_git; require_project; require_issue "$issue"
   require_roles_confirmed
@@ -1692,10 +1725,14 @@ cmd_review() {
     [ -n "$engine_arg" ] || die "review: antigravity 是 beta 引擎，必须显式 --engine antigravity（不会从角色配置或默认引擎里选中）"
   fi
   local specified_model; specified_model="$(specified_role_model review "$engine")"
-  require_model_consent "$model" "$specified_model" "$model_consent"
+  if [ "$engine" = antigravity ]; then
+    resolve_antigravity_model_effort review review "$model" "$specified_model" "$effort" "$model_consent"
+    model="$AGY_MODEL"; effort="$AGY_EFFORT"
+  else
+    require_model_consent "$model" "$specified_model" "$model_consent"
+    [ -n "$model" ] || model="$specified_model"
+  fi
   require_role review
-  local model_explicit="$model"
-  [ -n "$model" ] || model="$specified_model"
   local review_role_file report_marker
   review_role_file="$(role_prompt_file review)"
   report_marker="$(report_marker_from_file "$review_role_file")"
@@ -1706,8 +1743,6 @@ cmd_review() {
     case "$model" in sonnet|fable|opus|best|haiku|claude-*) ;; *) die "review: Claude --model 非法（收到 '$model'）" ;; esac
     case "$effort" in low|medium|high|xhigh|max) ;; *) die "review: Claude --effort 非法（收到 '$effort'）" ;; esac
   elif [ "$engine" = antigravity ]; then
-    resolve_antigravity_model_effort review review "$model" "$model_explicit" "$effort"
-    model="$AGY_MODEL"; effort="$AGY_EFFORT"
     full_access_reason="$(antigravity_consent_cfg)"
     [ -n "$full_access_reason" ] ||
       die "review: antigravity 没有只读沙箱，每轮都是完全权限，必须先在本机配置 [engines.antigravity] full_access_consent = \"<用户原话>\""
@@ -2632,15 +2667,20 @@ EOF
       local tn; tn="$(cat "$f.thread" 2>/dev/null || true)"; [ -n "$tn" ] && [ "$tn" != "$role" ] && role="$role@$tn"
       [ -f "$f.full-access" ] && role="$role!FULL"
       if [ "$eng" = "claude" ] && find "$(issue_dir "$id")/hold-${tn:-implement}/steer" -maxdepth 1 -name 'claude-*.json' -type f -print -quit 2>/dev/null | grep -q .; then role="$role+NEXT"; fi
+      local model_detail=""
+      if [ "$eng" = antigravity ] && [ -f "$f.request.json" ]; then
+        model_detail="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("model") or "")' "$f.request.json" 2>/dev/null || true)"
+        model_detail="${model_detail:+  model=$model_detail}"
+      fi
       case "$st" in
-        DEAD)            echo "$id  $kind#$n  $eng  DEAD  $(lost_reason "$f")" ;;
-        CANCELLED)       printf '%-16s %-9s %-6s %-10s %-8s %-8s %s  %s\n' "$id" "$kind#$n" "$eng" "$role" "$st" "$check" "$(elapsed_of "$f")" "$(cat "$f.cancelled")" ;;
-        RUNNING|WAITING) printf '%-16s %-9s %-6s %-10s %-8s %-8s %s  pid %s\n' "$id" "$kind#$n" "$eng" "$role" "$st" "$check" "$(elapsed_of "$f")" "$(cat "$f.pid")" ;;
-        CHECKING)        printf '%-16s %-9s %-6s %-10s %-8s %-8s %s  check 中\n' "$id" "$kind#$n" "$eng" "$role" "$st" "$check" "$(elapsed_of "$f")" ;;
-        DONE)            printf '%-16s %-9s %-6s %-10s %-8s %-8s %s  rc=%s\n' "$id" "$kind#$n" "$eng" "$role" "$st" "$check" "$(elapsed_of "$f")" "$(cat "$f.rc")" ;;
-        ENGINE_DOWN)     printf '%-16s %-9s %-6s %-10s %-8s %-8s %s  执行器暂时不可用（看 report 顶部的原始报错），告知用户\n' "$id" "$kind#$n" "$eng" "$role" "$st" "$check" "$(elapsed_of "$f")" ;;
-        THREAD_BUSY)     printf '%-16s %-9s %-6s %-10s %-8s %-8s %s  线程被别的客户端占着（桌面端打开了它），关掉再续，急就 release 后 run --role <角色> --thread <新名> 另起\n' "$id" "$kind#$n" "$eng" "$role" "$st" "$check" "$(elapsed_of "$f")" ;;
-        *)               printf '%-16s %-9s %-6s %-10s %-8s %-8s %s\n' "$id" "$kind#$n" "$eng" "$role" "$st" "$check" "$(elapsed_of "$f")" ;;
+        DEAD)            echo "$id  $kind#$n  $eng  DEAD  $(lost_reason "$f")$model_detail" ;;
+        CANCELLED)       printf '%-16s %-9s %-6s %-10s %-8s %-8s %s  %s\n' "$id" "$kind#$n" "$eng" "$role" "$st" "$check" "$(elapsed_of "$f")$model_detail" "$(cat "$f.cancelled")" ;;
+        RUNNING|WAITING) printf '%-16s %-9s %-6s %-10s %-8s %-8s %s  pid %s\n' "$id" "$kind#$n" "$eng" "$role" "$st" "$check" "$(elapsed_of "$f")$model_detail" "$(cat "$f.pid")" ;;
+        CHECKING)        printf '%-16s %-9s %-6s %-10s %-8s %-8s %s  check 中\n' "$id" "$kind#$n" "$eng" "$role" "$st" "$check" "$(elapsed_of "$f")$model_detail" ;;
+        DONE)            printf '%-16s %-9s %-6s %-10s %-8s %-8s %s  rc=%s\n' "$id" "$kind#$n" "$eng" "$role" "$st" "$check" "$(elapsed_of "$f")$model_detail" "$(cat "$f.rc")" ;;
+        ENGINE_DOWN)     printf '%-16s %-9s %-6s %-10s %-8s %-8s %s  执行器暂时不可用（看 report 顶部的原始报错），告知用户\n' "$id" "$kind#$n" "$eng" "$role" "$st" "$check" "$(elapsed_of "$f")$model_detail" ;;
+        THREAD_BUSY)     printf '%-16s %-9s %-6s %-10s %-8s %-8s %s  线程被别的客户端占着（桌面端打开了它），关掉再续，急就 release 后 run --role <角色> --thread <新名> 另起\n' "$id" "$kind#$n" "$eng" "$role" "$st" "$check" "$(elapsed_of "$f")$model_detail" ;;
+        *)               printf '%-16s %-9s %-6s %-10s %-8s %-8s %s\n' "$id" "$kind#$n" "$eng" "$role" "$st" "$check" "$(elapsed_of "$f")$model_detail" ;;
       esac
     done
     local steer_file steer_thread steer_count
@@ -3461,7 +3501,7 @@ foreman <command>            执行器: codex（默认，app-server）| claude�
   硬规矩: 线程 cwd 永远 = 项目根（编排者的工作目录），worktree / 交付目录写进每轮 prompt 顶部的「本轮位置」；
           沙箱：复审 read-only（只看 diff）；其余角色（实现 / 轻活 / 调研 / 验收）workspace-write；审批默认「替我审批」(on-request + auto_review)。
           完全权限只有一个口子: run --full-access "<用户明确要求的原话>"（无沙箱无审批，原话进日志与摘要横幅；review 没有这个口子）
-  run <id> --role <名> --prompt <f> [--title <线程名内容>] [--thread <名>] [--closeout] [--engine codex|pi|claude|antigravity] [--model m] [--model-consent "<原话>"] [--effort e]
+  run <id> --role <名> --prompt <f> [--title <线程名内容>] [--thread <名>] [--closeout] [--engine codex|pi|claude|antigravity] [--model m（反重力可用 opus|sonnet|gemini）] [--model-consent "<原话>"] [--effort e]
            [--detach] [--timeout 1800] [--no-check] [--writable <dir>] [--context <f>] [--question-timeout s]
            [--max-turns n] [--max-budget-usd usd]
            [--full-access "<用户要求原话>"]
@@ -3474,8 +3514,8 @@ foreman <command>            执行器: codex（默认，app-server）| claude�
                            写码角色 rc=0 后自动 detached 跑 check；--no-check 只跳过本轮
                            codex 与 claude 使用独立并发池；claude 档位来自 [roles.<名>.claude]，池上限来自 [engines.claude] concurrency（默认 3）
                            antigravity（beta）：五个角色和 review 均可用、必须显式 --engine antigravity；改文件不限目录、边界完全靠本轮说明；所有需确认的动作自动放行，实测命令可联网、可读沙箱外配置；不要读取或输出凭证或密钥的值；需 --full-access "<原话>" 或本机 [engines.antigravity] full_access_consent；
-                           并发上限 [engines.antigravity] concurrency（1-3，缺省 1；轮次运行期间别自己开 agy）；--effort 换模型名档位后缀；--writable 放开；不接 steer / --closeout；release 能停
-  review <id> [--prompt REVIEW.md] [--out 报告文件] [--title <内容>] [--engine codex|claude|pi|antigravity] [--model m] [--model-consent "<原话>"] [--effort e] [--detach] [--timeout 1800]
+                           并发上限 [engines.antigravity] concurrency（1-3，缺省 1；轮次运行期间别自己开 agy）；--model opus|sonnet|gemini 展开为完整名，换族须 --model-consent；--effort 换模型名档位后缀；--writable 放开；不接 steer / --closeout；release 能停
+  review <id> [--prompt REVIEW.md] [--out 报告文件] [--title <内容>] [--engine codex|claude|pi|antigravity] [--model m（反重力可用 opus|sonnet|gemini）] [--model-consent "<原话>"] [--effort e] [--detach] [--timeout 1800]
                            对抗性复审：只读沙箱、新线程（ephemeral）、就地审，挑破坏项目 / 仓库约定与最佳实践的地方，只提意见编排者拍板；--prompt 给需求口径；pi 档一次性副本；antigravity 改文件不限目录，只读靠 prompt，命令确认自动放行
   steer <id> [--thread <名>] (<文本> | --file <f> | --from-queue N)
                            口径变化默认立刻通知并用 tail 确认方向；已排队的 run 想立即生效用 --from-queue N

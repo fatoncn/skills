@@ -204,12 +204,20 @@ PY2
   mkdir -p "$T/agy-sym-archive"
   printf 'old-archive' > "$T/agy-sym-archive/target.md"; chmod 644 "$T/agy-sym-archive/target.md"
   ln -s "$T/agy-sym-archive/target.md" "$T/agy-sym-link.md"
-  "${agy_env[@]}" AGY_REPLAY_SCENARIO=review_success "$F" review 1 --engine antigravity --out "$T/agy-sym-link.md" --title "agy复审符号链接" --timeout 60 > "$T/agy-review-sym.out" 2>&1; rc=$?
+  "${agy_env[@]}" AGY_REPLAY_SCENARIO=review_success "$F" review 1 --engine antigravity --model sonnet --model-consent "复审用 Sonnet" --out "$T/agy-sym-link.md" --title "agy复审符号链接" --timeout 60 > "$T/agy-review-sym.out" 2>&1; rc=$?
   rev_n="$(ls "$steer_dir" | sed -n 's/^review-\([0-9]*\)\.engine$/\1/p' | sort -n | tail -1)"
   if [ "$rc" -eq 0 ] && [ -L "$T/agy-sym-link.md" ] && cmp -s "$T/agy-sym-archive/target.md" "$steer_dir/review-$rev_n.last.md" && \
      python3 -c 'import os,stat,sys; assert stat.S_IMODE(os.stat(sys.argv[1]).st_mode)==0o644' "$T/agy-sym-archive/target.md"; then
     ok "antigravity review --out 指向符号链接时保留链接本身、更新目标文件且不收窄权限"
   else bad "antigravity review --out 符号链接" "rc=${rc} islink=$([ -L "$T/agy-sym-link.md" ] && echo yes || echo no)"; fi
+
+  if [ "$rc" -eq 0 ] && grep -Fq 'model=claude-sonnet-5-5-high' "$T/agy-review-sym.out" &&
+     [ "$(cat "$steer_dir/review-$rev_n.model-consent")" = "复审用 Sonnet" ] &&
+     python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))["model"] == "claude-sonnet-5-5-high"' "$steer_dir/review-$rev_n.request.json"; then
+    ok "review --model sonnet → claude-sonnet-5-5-high，记录用户原话"
+  else bad "review 的 Sonnet 简写或同意记录" "rc=$rc"; fi
+  expect_grep "status 展示 review 的完整模型名" "review#$rev_n .*model=claude-sonnet-5-5-high" "$F" status 1
+  expect_grep "report 展示 review 的完整模型名" "model=claude-sonnet-5-5-high" "$F" report 1 "review$rev_n"
 
   # --out 目标目录不可写：rc=1、subtype=out_copy_failed、旧目标文件保持不动、report 展示失败原因
   mkdir -p "$T/agy-ro"
@@ -244,12 +252,16 @@ PY2
   printf 'old-claude' > "$T/claude-sym-archive/target.md"; chmod 644 "$T/claude-sym-archive/target.md"
   ln -s "$T/claude-sym-archive/target.md" "$T/claude-sym-link.md"
   env FOREMAN_SELFTEST=1 CLAUDE_BIN="$SKILL_DIR/tests/claude_replay.py" CLAUDE_REPLAY_SCENARIO=success \
-    "$F" review 1 --engine claude --model sonnet --model-consent "同意复审回归" --effort low --timeout 30 --out "$T/claude-sym-link.md" > "$T/claude-review-sym.out" 2>&1; rc=$?
+    "$F" review 1 --engine claude --model opus --model-consent "同意复审回归" --effort low --timeout 30 --out "$T/claude-sym-link.md" > "$T/claude-review-sym.out" 2>&1; rc=$?
   rev_n="$(ls "$steer_dir" | sed -n 's/^review-\([0-9]*\)\.engine$/\1/p' | sort -n | tail -1)"
   if [ "$rc" -eq 0 ] && [ -L "$T/claude-sym-link.md" ] && cmp -s "$T/claude-sym-archive/target.md" "$steer_dir/review-$rev_n.last.md" && \
      python3 -c 'import os,stat,sys; assert stat.S_IMODE(os.stat(sys.argv[1]).st_mode)==0o644' "$T/claude-sym-archive/target.md"; then
     ok "回归：claude review --out 指向符号链接保持基线行为（保留链接与权限）"
   else bad "claude review --out 符号链接回归" "rc=${rc} islink=$([ -L "$T/claude-sym-link.md" ] && echo yes || echo no)"; fi
+
+  if [ "$rc" -eq 0 ] && python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))["model"] == "opus"' "$steer_dir/review-$rev_n.request.json"; then
+    ok "Claude 引擎的 --model opus 保留原值"
+  else bad "Claude 引擎的 opus 未按原值派发" "rc=$rc"; fi
 
   # release 能停掉正在跑的 antigravity 复审轮次（--thread review-N，停下后 rc=143）
   rm -f "$T/agy-rev-rel.pids"
@@ -282,6 +294,11 @@ PY2
   local files_eff; files_eff="$(ls "$steer_dir" | grep -E '^run-[0-9]+\.' | sort | tr '\n' ' ')"
   expect_grep "antigravity --effort 档位非法被拒" "只接受 low / medium / high / xhigh" "${run_agy[@]}" --thread agy-eff0 --effort max --full-access "测试同意" --title eff0
   expect_grep "antigravity --effort 配无后缀的模型被拒" "不带档位后缀" "${run_agy[@]}" --thread agy-eff1 --model gemini-4-neon --model-consent "测试" --effort high --full-access "测试同意" --title eff1
+  agy_expect_reject "Opus 简写拒绝 xhigh" "claude-opus-5-5' 不支持档位 'xhigh'，可用档位：low medium high" "${run_agy[@]}" --thread agy-alias-reject --model opus --model-consent "测试" --effort xhigh
+  agy_expect_reject "Sonnet 完整名拒绝 --effort xhigh" "claude-sonnet-5-5' 不支持档位 'xhigh'" "${run_agy[@]}" --thread agy-alias-reject --model claude-sonnet-5-5-medium --model-consent "测试" --effort xhigh
+  agy_expect_reject "直接指定 Opus 完整名也校验最终档位" "可用档位：low medium high" "${run_agy[@]}" --thread agy-alias-reject --model claude-opus-5-5-xhigh --model-consent "测试"
+  agy_expect_reject "指定 Opus 换族须同意" "用别的模型须经用户同意" "${run_agy[@]}" --thread agy-alias-reject --model opus
+  agy_expect_reject "未配角色模型时简写须同意" "未配置.*用别的模型须经用户同意" "${run_agy[@]}" --thread agy-alias-reject --role research --model sonnet
   [ "$files_eff" = "$(ls "$steer_dir" | grep -E '^run-[0-9]+\.' | sort | tr '\n' ' ')" ] && ok "档位报错发生在 begin_dispatch 之前：不分配轮号" || bad "档位报错后票上留下了轮次"
   "${agy_env[@]}" "$F" run 1 --role implement --engine antigravity --thread agy-eff2 --prompt "$T/brief.md" --effort xhigh --full-access "测试同意" --title eff2 --no-check --timeout 60 > "$T/agy-eff2.out" 2>&1
   if python3 - "$T/agy.argv" "$steer_dir" <<'PY2'
@@ -302,14 +319,32 @@ import sys
 argv = open(sys.argv[1], "rb").read().split(b"\0")[:-1]
 assert argv[argv.index(b"--model") + 1] == b"gemini-4-neon-low", argv
 PY2
-  # 显式 --model（经同意）时不套角色配置的 effort：跑的就是用户同意的那个模型
-  "${agy_env[@]}" "$F" run 1 --role implement --engine antigravity --thread agy-eff4 --prompt "$T/brief.md" --model gemini-4-neon-xhigh --model-consent "测试" \
-    --full-access "测试同意" --title eff4 --no-check --timeout 60 > "$T/agy-eff4.out" 2>&1
-  python3 - "$T/agy.argv" <<'PY2' && ok "显式 --model 时忽略角色配置的 effort（仍是 -xhigh，没被改成 -low）" || bad "显式 --model 被角色 effort 改写"
-import sys
-argv = open(sys.argv[1], "rb").read().split(b"\0")[:-1]
-assert argv[argv.index(b"--model") + 1] == b"gemini-4-neon-xhigh", argv
+  # 角色 effort 已设为 low。简写只继承 model 后缀，且只在换族或角色未配置时传模型同意。
+  agy_expect_run_model() {
+    local role="$1" requested="$2" expected="$3" thread="agy-model-$3"
+    shift 3
+    rm -f "$T/agy.argv"
+    "${run_agy[@]}" --role "$role" --thread "$thread" --model "$requested" --full-access "测试同意" "$@" > "$T/agy-model.out" 2>&1; rc=$?
+    if [ "$rc" -eq 6 ] && grep -Fq "model=$expected " "$T/agy-model.out" && python3 - "$steer_dir" "$T/agy.argv" "$expected" "$thread" <<'PY2'
+import json, pathlib, sys
+directory, argv_file, expected, thread = sys.argv[1:]
+argv = pathlib.Path(argv_file).read_bytes().split(b"\0")
+assert argv[argv.index(b"--model") + 1].decode() == expected and b"--effort" not in argv
+stem, = [p.with_suffix("") for p in pathlib.Path(directory).glob("run-*.thread") if p.read_text().strip() == thread]
+request = json.loads(stem.with_suffix(".request.json").read_text())
+assert request["thread"] == thread and request["model"] == expected
 PY2
+    then ok "antigravity $role --model $requested $* → ${expected}（横幅、请求、agy argv）"
+    else bad "antigravity $role --model $requested → $expected" "rc=$rc $(tail -1 "$T/agy-model.out")"; fi
+  }
+  agy_expect_run_model implement opus claude-opus-5-5-high --model-consent "测试"
+  agy_expect_run_model implement opus claude-opus-5-5-low --effort low --model-consent "测试"
+  agy_expect_run_model research sonnet claude-sonnet-5-5-medium --model-consent "测试"
+  agy_expect_run_model implement sonnet claude-sonnet-5-5-high --effort high --model-consent "测试"
+  agy_expect_run_model implement gemini gemini-4-neon-high
+  agy_expect_run_model implement gemini gemini-4-neon-medium --effort medium
+  agy_expect_run_model implement gemini-4-neon-xhigh gemini-4-neon-xhigh
+  agy_expect_run_model implement foo-bar-high foo-bar-high --model-consent "测试"
   cp "$T/config.before-antigravity.toml" "$cfg"
 
   # ---- 预检：antigravity 并发上限（[engines.antigravity] concurrency，缺省 1，最多 3）----
