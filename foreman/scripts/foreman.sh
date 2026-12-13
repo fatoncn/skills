@@ -187,7 +187,7 @@ concurrency = 3
 [roles.implement]
 # 实现 + 测试等一切写码活；foreman run --role implement 用
 engine = "codex"
-model = "gpt-6.2-astra"
+model = "gpt-6.3-astra"
 effort = "medium"
 # prompt = "~/.foreman/roles/implement.md"   # 默认值，可省略
 
@@ -203,7 +203,7 @@ model = "gemini-4-neon-high"
 [roles.review]
 # 对抗性复审：只看 diff，挑破坏项目约定 / 仓库约定 / 最佳实践的地方，只提意见编排者拍板；foreman review 用，只读沙箱。硬规矩：复审永远开新线程，绝不沿用实现的会话
 engine = "codex"
-model = "gpt-6.2-astra"
+model = "gpt-6.3-astra"
 effort = "high"
 
 [roles.review.claude]
@@ -223,7 +223,7 @@ effort = "low"
 [roles.research]
 # 只读调研：排查、核事实、找代码锚点、复现问题，交事实清单不下判断；调研线程用 foreman run --role research --writable <交付目录>
 engine = "codex"
-model = "gpt-6.2-astra"
+model = "gpt-6.3-astra"
 effort = "medium"
 
 [roles.research.claude]

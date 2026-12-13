@@ -20,13 +20,15 @@
 
 表里的推理档是默认值，编排者可按任务难度调整，无需征求同意。模型换代等角色表改动走 PR，由用户合并。`doctor` 打印当前可用模型与推理档。
 
-| 角色 | 干什么 | Codex 指定模型 / 默认档位（2026-11-26） | Claude 指定模型 / 默认档位 | 推荐引擎 |
+| 角色 | 干什么 | Codex 指定模型 / 默认档位（2026-12-13） | Claude 指定模型 / 默认档位 | 推荐引擎 |
 |---|---|---|---|---|
-| `implement` | 实现、补测试、接线等一切写码活；`run --role implement` | gpt-6.2-astra / medium | claude-sonnet-5-5 / medium | codex |
-| `review` | 对抗性复审：只看 diff，挑破坏项目约定 / 仓库约定 / 最佳实践的地方，只提意见你拍板；永远新线程、只读沙箱，报告是最后一条消息（不写文件，留档用 `review --out`）；`review` 用 | gpt-6.2-astra / high | claude-opus-5-5 / xhigh | codex |
+| `implement` | 实现、补测试、接线等一切写码活；`run --role implement` | gpt-6.3-astra / medium | claude-sonnet-5-5 / medium | codex |
+| `review` | 对抗性复审：只看 diff，挑破坏项目约定 / 仓库约定 / 最佳实践的地方，只提意见你拍板；永远新线程、只读沙箱，报告是最后一条消息（不写文件，留档用 `review --out`）；`review` 用 | gpt-6.3-astra / high | claude-opus-5-5 / xhigh | codex |
 | `mechanical` | 轻活：按既定契约接线、补测试、改文案、批量重命名，不做设计取舍；`run --role mechanical` | gpt-6.1-terra / medium | claude-sonnet-5-5 / low | codex |
-| `research` | 只读调研：排查、核事实、找锚点、复现，交事实清单不下判断；`run --role research --writable <交付目录>` | gpt-6.2-astra / medium | claude-opus-5-5 / high | codex |
+| `research` | 只读调研：排查、核事实、找锚点、复现，交事实清单不下判断；`run --role research --writable <交付目录>` | gpt-6.3-astra / medium | claude-opus-5-5 / high | codex |
 | `accept` | 验收：把产品真跑起来对清单看，证据落交付目录，发现问题只报不修；`run --role accept --writable <证据目录>` | gpt-6.2-sol / high | claude-sonnet-5-5 / high | codex |
+
+使用 ChatGPT 账号登录时，`gpt-6.3-astra` 需要 Codex CLI 0.177.1 或以上版本，本机模型列表中找不到它时先更新 ChatGPT.app 或 Codex CLI。
 
 编排者默认按「推荐引擎」一列派，换引擎先跟用户说一声（只是约定，脚本不设闸）。
 
