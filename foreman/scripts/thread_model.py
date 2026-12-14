@@ -72,7 +72,8 @@ def create_binding(directory, thread, engine, model, consent, run):
 
 
 def has_runs(directory, thread):
-    numbers = {m[1] for p in directory.iterdir() if (m := re.match(r"run-(\d+)\.", p.name))}
+    marker = re.compile(r"run-(\d+)\.(?:argv|jsonl|rc|cancelled|started)")
+    numbers = {m[1] for p in directory.iterdir() if (m := marker.fullmatch(p.name)) and p.is_file()}
     for n in numbers:
         try:
             name = (directory / f"run-{n}.thread").read_text().strip()

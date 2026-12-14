@@ -453,20 +453,21 @@ active_antigravity_runs() {  # 本机所有项目里仍在跑的 antigravity 轮
 concurrency_limit() { local l; l="$(cfg_opt engines.concurrency)"; [ -n "$l" ] || l="$(gcfg engines.concurrency 20)"; printf '%s' "$l"; }  # 项目覆盖 > 本机默认
 claude_concurrency_limit() { local l; l="$(cfg_opt engines.claude.concurrency)"; [ -n "$l" ] || l="$(gcfg engines.claude.concurrency 3)"; printf '%s' "$l"; }
 require_concurrency_slot() {  # 派发前调用；只对 codex 系执行器
-  local limit running; limit="$(concurrency_limit)"; running="$(active_codex_runs)"
+  local limit running; limit="${1:-$(concurrency_limit)}"; running="$(active_codex_runs)"
   if [ "$running" -ge "$limit" ]; then
     die "本机并发已达上限：$running 个 codex 线程在跑（所有项目合计），上限 ${limit}。先 foreman wait，或改上限（项目 ${PROJECT_TOML} 的 engines.concurrency 覆盖本机 ${GLOBAL_TOML} 的默认）"
   fi
 }
 require_claude_slot() {
   local limit running; limit="$(claude_concurrency_limit)"; running="$(active_claude_runs)"
+  [[ "$limit" =~ ^[0-9]+$ ]] || die "engines.claude.concurrency 必须是非负整数"
   if [ "$running" -ge "$limit" ]; then
     die "本机并发已达上限：$running 个 claude 线程在跑（所有项目合计），上限 ${limit}。先 foreman wait，或改 [engines.claude] concurrency"
   fi
 }
 
 require_antigravity_slot() {  # 友好预检；真正的保证是桥里的槽位锁
-  local running limit; limit="$(antigravity_concurrency_limit)"; running="$(active_antigravity_runs)"
+  local running limit; limit="${2:-$(antigravity_concurrency_limit)}"; running="$(active_antigravity_runs)"
   if [ "${1:-print}" = acp ] || { [ "${FOREMAN_SELFTEST:-}" = 1 ] && [ "${FOREMAN_SELFTEST_ACP:-}" = 1 ]; }; then
     [ "$running" -eq 0 ] || die "整机同一时间最多 1 个 antigravity 轮次（ACP）"
     python3 "$PY_ANTIGRAVITY" acp-preflight "$FOREMAN_ROOT/antigravity.slot"
@@ -624,7 +625,7 @@ home_for_thread() {  # <issue> <线程名> <线程 id>
 }
 ensure_codex_home() {
   resolve_codex_home
-  [ -n "$CODEX_BIN" ] || die "找不到 codex 二进制：装 ChatGPT 桌面端（/Applications/ChatGPT.app）或设 FOREMAN_CODEX_BIN"
+  [ -f "$CODEX_BIN" ] && [ -x "$CODEX_BIN" ] || die "找不到 codex 二进制：装 ChatGPT 桌面端（/Applications/ChatGPT.app）或设 FOREMAN_CODEX_BIN"
   [ -f "$HOME/.codex/auth.json" ] || die "codex 未登录（缺 ~/.codex/auth.json），先跑 codex login"
   # 共用桌面端 home：什么都不写（绝不能把 auth.json 软链到自己、也不碰桌面端的 config.toml）
   [ "$CODEX_HOME_MODE" = "shared" ] && return 0
@@ -995,7 +996,8 @@ release_locked_hold() { # cleanup/gc 已持锁，确保清理的是发起释放�
   fi
   hold_forget_lost "$hd"
 }
-hold_dispatch() {  # <issue> <票目录> <n> <线程名> <detach> <timeout>
+hold_dispatch() {  # <issue> <票目录> <n> <线程名> <detach> <timeout> <idle minutes> <idle seconds>
+  local idle_minutes="$7" idle_seconds="$8"
   local issue="$1" dir="$2" n="$3" tname="$4" detach="$5" timeout="$6"
   local hd; hd="$(hold_dir "$dir" "$tname")"; mkdir -p "$hd/queue"
   local active_n="" tf st new_holder=0
@@ -1021,18 +1023,18 @@ bridge.write_json(sys.argv[3], json.load(open(sys.argv[2])))
 PY2
   local bpid=""
   if [ "$new_holder" = 1 ]; then
-    python3 - "$dir/run-$n.request.json" "$hd/hold.json" "$(cfg codex.hold_idle_minutes 360)" <<'PY'
+    python3 - "$dir/run-$n.request.json" "$hd/hold.json" "$idle_seconds" <<'PY'
 import json, sys
 src, dst, idle = sys.argv[1:4]; r = json.load(open(src))
 keep = ["codex_bin", "home", "cwd", "config_overrides", "thread_id", "developer_instructions", "sandbox", "approval_policy",
         "approvals_reviewer", "approvals", "model", "effort", "thread_name", "meta_path", "meta_thread_key", "work_dir",
         "question_timeout", "questions_path", "answer_path", "user_explicitly_approved_full_access", "full_access_reason"]
-h = {k: r[k] for k in keep if k in r}; h["idle_seconds"] = int(float(idle) * 60); h["ephemeral"] = False
+h = {k: r[k] for k in keep if k in r}; h["idle_seconds"] = int(idle); h["ephemeral"] = False
 json.dump(h, open(dst, "w"), ensure_ascii=False, indent=1)
 PY
     hold_start "$hd"
     bpid="$(cat "$hd/bridge.pid")"
-    echo "==> 常驻执行体已起：占着线程「${tname}」直到 foreman release / cleanup，或空闲 $(cfg codex.hold_idle_minutes 360) 分钟"
+    echo "==> 常驻执行体已起：占着线程「${tname}」直到 foreman release / cleanup，或空闲 $idle_minutes 分钟"
   fi
   [ ! -f "$hd/release" ] || die "常驻执行体正在释放，请稍后重派"
   [ -n "$bpid" ] || bpid="$(cat "$hd/bridge.pid" 2>/dev/null || true)"
@@ -1243,8 +1245,10 @@ PY
 # 一律 Operation not permitted，而且那些命令不产生 commandExecution 事件（编排者看不见失败）。见 references/codex-app-server.md。
 config_overrides_json() {  # <mode> <worktree> <effort> [extra writable...]
   local mode="$1" wt="$2" effort="$3"; shift 3
-  local gitdir=""; if [ "$mode" != "read-only" ] && [ "$IN_GIT" -eq 1 ]; then gitdir="$(git -C "$wt" rev-parse --path-format=absolute --git-common-dir)"; fi
+  local gitdir=""; if [ "$mode" != "read-only" ] && [ "$IN_GIT" -eq 1 ]; then gitdir="$(git -C "$wt" rev-parse --path-format=absolute --git-common-dir)" || return 1; fi
   local net web ask; net="$(cfg codex.sandbox_network true)"; web="$(cfg codex.web_search true)"; ask="$(cfg codex.request_user_input true)"
+  case "$net" in true|false) ;; *) die "codex.sandbox_network 必须是 true 或 false" ;; esac
+  case "$web" in true|false) ;; *) die "codex.web_search 必须是 true 或 false" ;; esac
   case "$ask" in true|false) ;; *) die "codex.request_user_input 必须是 true 或 false" ;; esac
   python3 - "$mode" "$gitdir" "$net" "$web" "$effort" "$ask" "$@" <<'PY'
 import json, sys
@@ -1352,14 +1356,28 @@ antigravity_efforts() {
 antigravity_family() {
   case "$1" in ?*-low|?*-medium|?*-high|?*-xhigh) printf '%s\n' "${1%-*}" ;; *) printf '%s\n' "$1" ;; esac
 }
+validate_antigravity_model() {
+  local cmd="$1" model="$2" allowed tier
+  allowed="$(antigravity_efforts "${model%-*}")"
+  if [ -n "$allowed" ]; then
+    tier="${model##*-}"
+    [[ "$tier" =~ ^[a-z]+$ && " $allowed " == *" $tier "* ]] || die "${cmd}: antigravity 模型族 '${model%-*}' 不支持档位 '$tier'，可用档位：$allowed"
+  elif allowed="$(antigravity_efforts "$model")"; [ -n "$allowed" ]; then
+    die "${cmd}: antigravity 模型 '$model' 不带档位后缀，可用档位：$allowed"
+  fi
+}
+
 resolve_antigravity_model_effort() {  # <cmd> <role> <explicit model> <specified model> <effort> <consent>
   local cmd="$1" role="$2" explicit="$3" specified="$4" effort="$5" consent="$6"
-  local model="${explicit:-$specified}" alias_family="" tier allowed
+  local model="${explicit:-$specified}" alias_family="" tier
   [ -n "$model" ] || die "角色 ${role} 没有 antigravity 档位，在 [roles.${role}.antigravity] 配 model，或用 --model 加 --model-consent"
   case "$explicit" in
     opus|sonnet) alias_family="claude-${explicit}-5-5" ;;
     gemini) alias_family="gemini-4-neon" ;;
   esac
+  if [ "${7:-}" = bound ]; then
+    [ "${alias_family:-$(antigravity_family "$model")}" = "$(antigravity_family "$specified")" ] || reject_model_change "$tname" "$specified"
+  fi
   if [ -n "$alias_family" ]; then
     tier=medium
     if [[ "$specified" =~ -(low|medium|high|xhigh)$ ]]; then
@@ -1369,24 +1387,13 @@ resolve_antigravity_model_effort() {  # <cmd> <role> <explicit model> <specified
     fi
     model="${alias_family}-${tier}"
   fi
-  if [ "${7:-}" = bound ]; then
-    [ "$(antigravity_family "$model")" = "$(antigravity_family "$specified")" ] || reject_model_change "$tname" "$specified"
-  fi
-  # 先记完整模型名；本轮 effort 只替换发给执行器的后缀。
-  AGY_BASE_MODEL="$model"
   [ "${7:-}" = bound ] || [ -n "$effort" ] || [ -n "$explicit" ] || effort="$(role_cfg "$role" antigravity.effort)"
   if [ -n "$effort" ]; then
     case "$effort" in low|medium|high|xhigh) ;; *) die "${cmd}: antigravity --effort 只接受 low / medium / high / xhigh（收到 '$effort'）" ;; esac
     [[ "$model" =~ -(low|medium|high|xhigh)$ ]] || die "${cmd}: antigravity 模型 '${model}' 不带档位后缀（-low / -medium / -high / -xhigh），无法套用 --effort ${effort}；把 [roles.${role}.antigravity] model 配成带后缀的 slug"
     model="${model%-*}-${effort}"
   fi
-  allowed="$(antigravity_efforts "${model%-*}")"
-  if [ -n "$allowed" ]; then
-    tier="${model##*-}"
-    [[ "$tier" =~ ^[a-z]+$ && " $allowed " == *" $tier "* ]] || die "${cmd}: antigravity 模型族 '${model%-*}' 不支持档位 '$tier'，可用档位：$allowed"
-  elif allowed="$(antigravity_efforts "$model")"; [ -n "$allowed" ]; then
-    die "${cmd}: antigravity 模型 '$model' 不带档位后缀，可用档位：$allowed"
-  fi
+  validate_antigravity_model "$cmd" "$model"
   if [ "${7:-}" != bound ] && [ -n "$explicit" ]; then
     require_model_consent "$(antigravity_family "$model")" "$(antigravity_family "$specified")" "$consent" 模型族
   fi
@@ -1448,11 +1455,11 @@ cmd_run() {
       --effort) effort="$2"; shift 2 ;;
       --thinking) thinking="$2"; shift 2 ;;
       --detach) detach=1; shift ;;
-      --timeout) timeout="$2"; shift 2 ;;
+      --timeout) timeout="${2:-}"; [ -n "$timeout" ] || die "run: --timeout 必须是非负整数"; shift 2 ;;
       --no-check) no_check=1; shift ;;
       --writable) writable[${#writable[@]}]="$2"; shift 2 ;;
       --new-thread|--new-session) die "run: --new-thread 已取消。同名线程不覆盖：要重开就 foreman release <id> --thread <名> 放掉旧的，再 run --role <角色> --thread <新名> 另起（旧线程的账本保留）" ;;
-      --question-timeout) qtimeout="$2"; shift 2 ;;
+      --question-timeout) qtimeout="${2:-}"; [ -n "$qtimeout" ] || die "run: --question-timeout 必须是非负整数"; shift 2 ;;
       --max-turns) max_turns="$2"; shift 2 ;;
       --max-budget-usd) max_budget_usd="$2"; shift 2 ;;
       --context) extra_ctx="$extra_ctx$2
@@ -1463,7 +1470,8 @@ cmd_run() {
   done
   [ -n "$issue" ] || die "用法: foreman run <票 id> --role <名> --prompt <file> [--thread <线程名>] [--closeout] [--engine codex|pi|claude|antigravity] [--model m（反重力可用 opus|sonnet|gemini）] [--model-consent \"<原话>\"] [--effort e] [--detach] [--timeout 1800] [--no-check] [--writable <dir>] [--context <file>] [--full-access \"<原话>\"]"
   [ -n "$prompt_file" ] || die "必须给 --prompt <file>"
-  [ -f "$prompt_file" ] || die "prompt 文件不存在: $prompt_file"
+  [ -f "$prompt_file" ] && [ -r "$prompt_file" ] || die "prompt 文件不存在或不可读: $prompt_file"
+  [[ "$timeout" =~ ^(0|[1-9][0-9]*)$ ]] || die "run: --timeout 必须是非负整数"
   # 完全权限的口子：只有用户在本会话明确要求时才用，且必须把用户原话作为理由传进来（进日志、进摘要横幅）。
   init_repo_context; require_project; require_issue "$issue"
   require_roles_confirmed
@@ -1530,18 +1538,16 @@ cmd_run() {
     [ "$closeout" -eq 0 ] || die "run: antigravity（beta）线程不做收尾（改文件不限目录、确认自动放行，不做 push 和开 PR）：用 --closeout --engine codex --thread <新线程名> 收尾，或由编排者手动收尾"
     [ -n "$wt" ] || die "run: antigravity 必须在 PR 工作树里跑（本轮没有工作目录；先 bootstrap / here）"
   fi
-  local binding specified_model bound_run="" requested_model="$model" requested_effort="$effort" base_model
+  local binding specified_model bound_run="" requested_model="$model" requested_effort="$effort"
   binding="$(python3 "$PY_THREAD_MODEL" read "$dir" "$tname")"
   if [ "$binding" = new ] || [ "$binding" = legacy ]; then
     specified_model="$(specified_role_model "$role" "$engine")"
     if [ "$engine" = antigravity ]; then
       resolve_antigravity_model_effort run "$role" "$model" "$specified_model" "$effort" "$model_consent"
       model="$AGY_MODEL"; effort="$AGY_EFFORT"
-      base_model="$AGY_BASE_MODEL"
     else
       require_model_consent "$model" "$specified_model" "$model_consent"
       [ -n "$model" ] || model="$specified_model"
-      base_model="$model"
     fi
     require_role "$role"
   else
@@ -1556,8 +1562,8 @@ cmd_run() {
     case "$effort" in low|medium|high|xhigh|max) ;; *) die "run: Claude --effort 只接受 low / medium / high / xhigh / max（收到 '$effort'）" ;; esac
     [ -n "$max_turns" ] || max_turns="$(cfg claude.max_turns 80)"
     [ -n "$max_budget_usd" ] || max_budget_usd="$(cfg claude.max_budget_usd 5)"
-    case "$max_turns" in ''|*[!0-9]*|0) die "run: --max-turns 必须是正整数" ;; esac
-    python3 -c 'import sys; assert float(sys.argv[1]) > 0' "$max_budget_usd" 2>/dev/null || die "run: --max-budget-usd 必须是正数"
+    [[ "$max_turns" =~ ^[1-9][0-9]*$ ]] || die "run: --max-turns 必须是正整数"
+    python3 -c 'import json,math,sys; n=json.loads(sys.argv[1]); sys.exit(not (type(n) in (int,float) and math.isfinite(n) and n>0))' "$max_budget_usd" 2>/dev/null || die "run: --max-budget-usd 必须是正数"
   elif [ "$engine" = "antigravity" ]; then
     # agy 无法限制在工作目录内：必须有用户同意原话（run --full-access，或本机 [engines.antigravity] full_access_consent）。
     # [roles.<名>].full_access 只对 codex 生效，不算数。
@@ -1581,19 +1587,52 @@ cmd_run() {
     esac
   fi
 
-  local report_marker=""
+  local report_marker="" role_file
+  role_file="$(role_prompt_file "$rf_role")"
   if [ "$closeout" -eq 1 ]; then report_marker="$(report_marker_from_file "$ASSETS_DIR/CLOSEOUT.md")"; fi
-  [ -n "$report_marker" ] || report_marker="$(report_marker_from_file "$(role_prompt_file "$rf_role")")"
+  [ -n "$report_marker" ] || report_marker="$(report_marker_from_file "$role_file")"
   [ -n "$report_marker" ] || die "角色 ${rf_role} 的输出格式段没有二级标题，无法生成报告标记"
-  [ "$engine" != antigravity ] || require_antigravity_slot   # 先于 begin_dispatch：被拒时不分配轮号、不在票上留 CANCELLED 轮次（真正的互斥在桥里的槽位锁和启动锁）
+  local thread run_home overrides idle_minutes idle_seconds codex_limit agy_limit agy_bin executable
+  local sb ap ar approvals
+  thread="$(thread_get "$issue" "$tname" ref)"
+  if [ "$engine" = codex ] || [ "$engine" = claude ]; then
+    [ -z "$thinking" ] || die "run: --thinking 是 pi 档的开关；$engine 用 --effort"
+    [ -n "$qtimeout" ] || qtimeout="$(cfg "$engine.question_timeout" 1800)"
+    [[ "$qtimeout" =~ ^(0|[1-9][0-9]*)$ ]] || die "run: --question-timeout 必须是非负整数"
+  fi
   case "$engine" in
-    codex|claude) [ -z "$thinking" ] || die "run: --thinking 是 pi 档的开关；$engine 用 --effort" ;;
     pi)
       command -v pi >/dev/null || die "pi 未安装（可选执行器）。装法见 references/pi-cli.md，或改用默认的 codex"
       [ "${#writable[@]}" -eq 0 ] || die "run: --writable 只对 codex 有意义（pi 没有沙箱）"
       ;;
+    codex)
+      ensure_codex_home
+      overrides="$(config_overrides_json workspace-write "$wt" "$effort" "$wt" ${writable[@]+"${writable[@]}"})"
+      run_home="$CODEX_HOME_DIR"
+      if [ -n "$thread" ]; then run_home="$(home_for_thread "$issue" "$tname" "$thread")"; fi
+      idle_minutes="$(cfg codex.hold_idle_minutes 360)"
+      idle_seconds="$(python3 -c 'import sys; n=float(sys.argv[1]); print(int(n*60)) if n>=0 else sys.exit(1)' "$idle_minutes" 2>/dev/null)" || die "codex.hold_idle_minutes 必须是非负数"
+      codex_limit="$(concurrency_limit)"
+      [[ "$codex_limit" =~ ^[0-9]+$ ]] || die "engines.concurrency 必须是非负整数"
+      sb="workspace-write"; ap="$(cfg codex.approval_policy on-request)"; ar="$(cfg codex.approvals_reviewer auto_review)"
+      approvals="$(cfg codex.approvals decline)"
+      case "$approvals" in accept|decline) ;; *) die "codex.approvals 必须是 accept 或 decline" ;; esac
+      if [ "$full_access" -eq 1 ]; then sb="danger-full-access"; ap="never"; ar=""; fi
+      ;;
+    claude)
+      require_claude_slot
+      executable="$(command -v claude || true)"
+      if [ "${FOREMAN_SELFTEST:-}" = 1 ]; then executable="${CLAUDE_BIN:-$executable}"; fi
+      [ -f "$executable" ] && [ -x "$executable" ] || die "找不到 claude 可执行文件"
+      ;;
+    antigravity)
+      agy_limit="$(antigravity_concurrency_limit)"
+      require_antigravity_slot print "$agy_limit"
+      agy_bin="$(antigravity_cfg bin)"
+      executable="${FOREMAN_AGY_BIN:-${agy_bin:-$(command -v agy || true)}}"
+      [ -f "$executable" ] && [ -x "$executable" ] || die "找不到 agy 可执行文件"
+      ;;
   esac
-  [ "$engine" != claude ] || require_claude_slot
   local previous winner thread_name orig_prompt
   previous="$(latest_n "$dir" run)"
   orig_prompt="$(python3 -c 'import os,sys; print(os.path.abspath(sys.argv[1]))' "$prompt_file")"
@@ -1602,7 +1641,9 @@ cmd_run() {
   fi
   if [ "$binding" = new ]; then
     [[ "$model_consent" = *[![:space:]]* ]] || model_consent=""
-    winner="$(python3 "$PY_THREAD_MODEL" create "$dir" "$tname" "$engine" "$base_model" "$model_consent" "$((previous + 1))")"
+    [ "$engine" != antigravity ] || validate_antigravity_model run "$model"
+    # 发布后紧接 begin_dispatch。若在两者之间中断，绑定仍有效，展示用的来源轮号可能被复用。
+    winner="$(python3 "$PY_THREAD_MODEL" create "$dir" "$tname" "$engine" "$model" "$model_consent" "$((previous + 1))")"
     if [ -n "$winner" ]; then apply_thread_model "$winner"; fi
   fi
   begin_dispatch "$dir" run "$previous"
@@ -1617,7 +1658,7 @@ cmd_run() {
     local tmp_prompt; tmp_prompt="$(mktemp)"
     { cat "$ASSETS_DIR/CLOSEOUT.md"; cat "$prompt_file"; } > "$tmp_prompt"
     mv "$tmp_prompt" "$dir/run-$n.prompt.md"
-  elif [ "$(cd "$(dirname "$prompt_file")" && pwd)/$(basename "$prompt_file")" != "$dir/run-$n.prompt.md" ]; then
+  elif [ ! "$prompt_file" -ef "$dir/run-$n.prompt.md" ]; then
     cp "$prompt_file" "$dir/run-$n.prompt.md"
   fi
   prompt_file="$dir/run-$n.prompt.md"
@@ -1636,30 +1677,20 @@ cmd_run() {
 
   case "$engine" in
     codex)
-      ensure_codex_home
-      local role_file
-      role_file="$(role_prompt_file "$rf_role")"
       assemble_dev_instructions "$role_file" "$issue" "$extra_ctx" "$dir/run-$n.dev.md" 1
-      # 上一轮若是 --detach 且没走过 wait，thread_id 已由执行体直接写进 meta；这里只需读
-      local thread; thread="$(thread_get "$issue" "$tname" ref)"
-      [ -n "$qtimeout" ] || qtimeout="$(cfg codex.question_timeout 1800)"
-      local run_home="$CODEX_HOME_DIR"
       if [ -n "$thread" ]; then
-        run_home="$(home_for_thread "$issue" "$tname" "$thread")"
         [ "$run_home" = "$CODEX_HOME_DIR" ] || echo "    （续线程用它创建时的 CODEX_HOME=${run_home}，与当前模式 ${CODEX_HOME_MODE} 不同；新线程才按当前模式）"
       else
         thread_set "$issue" "$tname" home "$CODEX_HOME_DIR"
       fi
       if [ -n "$thread" ]; then echo "==> codex run #$n  issue=$issue  线程=$tname role=$role$([ "$closeout" -eq 1 ] && echo '(收尾)')  续 ${thread:0:8}…  model=$model effort=$effort"
       else echo "==> codex run #$n  issue=$issue  线程=$tname role=$role$([ "$closeout" -eq 1 ] && echo '(收尾)')  新开  model=$model effort=$effort"; fi
-      local sb ap ar; sb="workspace-write"; ap="$(cfg codex.approval_policy on-request)"; ar="$(cfg codex.approvals_reviewer auto_review)"   # review 之外的角色一律 workspace-write + 替我审批（cookie 09-11）；复审只看 diff，固定 read-only；完全权限只走 --full-access 或本机角色配置 full_access
-      if [ "$full_access" -eq 1 ]; then sb="danger-full-access"; ap="never"; ar=""; fi
       write_request "$dir/run-$n.request.json" \
         "codex_bin=$CODEX_BIN" "home=$run_home" "cwd=$PROJECT_ROOT" "work_dir=$wt" \
         "thread_name=$thread_name" "title=$title" "prompt_source=$orig_prompt" \
         "sandbox=$sb" "user_explicitly_approved_full_access=@json:$([ "$full_access" -eq 1 ] && echo true || echo false)" "full_access_reason=$full_access_reason" \
-        "config_overrides=@json:$(config_overrides_json workspace-write "$wt" "$effort" "$wt" ${writable[@]+"${writable[@]}"})" \
-        "approval_policy=$ap" "approvals_reviewer=$ar" "approvals=$(cfg codex.approvals decline)" \
+        "config_overrides=@json:$overrides" \
+        "approval_policy=$ap" "approvals_reviewer=$ar" "approvals=$approvals" \
         "model=$model" "effort=$effort" \
         "developer_instructions=@file:$dir/run-$n.dev.md" "prompt=@file:$prompt_file" "report_marker=$report_marker" \
         "thread_id=$thread" "ephemeral=@json:false" \
@@ -1671,8 +1702,6 @@ cmd_run() {
       stage_call "$dir" run "$n" "$wt" "$timeout" "" codex -- python3 "$PY_APPSERVER" run "$dir/run-$n.request.json"
       ;;
     pi)
-      local role_file
-      role_file="$(role_prompt_file "$rf_role")"
       thread_set "$issue" "$tname" ref "${issue}-${tname}"
       set -- pi -p --mode json --session-id "${issue}-${tname}" --append-system-prompt "$role_file"
       local ctx; ctx="$(meta_get "$issue" context)"
@@ -1688,12 +1717,9 @@ EOF
       stage_call "$dir" run "$n" "$wt" "$timeout" "" pi -- "$@" "$(cat "$prompt_file")"
       ;;
     claude)
-      local role_file thread thread_json roots_json
-      role_file="$(role_prompt_file "$rf_role")"
+      local thread_json roots_json
       assemble_dev_instructions "$role_file" "$issue" "$extra_ctx" "$dir/run-$n.dev.md" 1
-      thread="$(thread_get "$issue" "$tname" ref)"
       if [ -n "$thread" ]; then thread_json="$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$thread")"; else thread_json=null; fi
-      [ -n "$qtimeout" ] || qtimeout="$(cfg claude.question_timeout 1800)"
       roots_json="$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1:]))' ${writable[@]+"${writable[@]}"})"
       if [ -n "$thread" ]; then echo "==> claude run #$n  issue=$issue  线程=$tname role=$role$([ "$closeout" -eq 1 ] && echo '(收尾)')  续 ${thread:0:8}…  model=$model effort=$effort"
       else echo "==> claude run #$n  issue=$issue  线程=$tname role=$role$([ "$closeout" -eq 1 ] && echo '(收尾)')  新开  model=$model effort=$effort"; fi
@@ -1711,10 +1737,8 @@ EOF
       stage_call "$dir" run "$n" "$wt" "$timeout" "" claude -- python3 "$PY_CLAUDE" run "$dir/run-$n.request.json"
       ;;
     antigravity)
-      local role_file thread thread_json roots_json
-      role_file="$(role_prompt_file "$rf_role")"
+      local thread_json roots_json
       assemble_dev_instructions "$role_file" "$issue" "$extra_ctx" "$dir/run-$n.dev.md" 1
-      thread="$(thread_get "$issue" "$tname" ref)"
       if [ -n "$thread" ]; then thread_json="$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$thread")"; else thread_json=null; fi
       roots_json="$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1:]))' ${writable[@]+"${writable[@]}"})"
       local how="新开"; [ -z "$thread" ] || how="续 ${thread:0:8}…"
@@ -1725,7 +1749,7 @@ EOF
         "cwd=$PROJECT_ROOT" "work_dir=$wt" "writable_roots=@json:$roots_json" "conversation_id=@json:$thread_json" "timeout=@json:$timeout" \
         "user_explicitly_approved_full_access=@json:true" "full_access_reason=$full_access_reason" \
         "closeout=@json:$([ "$closeout" -eq 1 ] && echo true || echo false)" "report_marker=$report_marker" \
-        "slot_prefix=$FOREMAN_ROOT/antigravity.slot" "launch_lock_path=$FOREMAN_ROOT/antigravity.launch.lock" "concurrency=@json:$(antigravity_concurrency_limit)" "agy_bin=$(antigravity_cfg bin)" \
+        "slot_prefix=$FOREMAN_ROOT/antigravity.slot" "launch_lock_path=$FOREMAN_ROOT/antigravity.launch.lock" "concurrency=@json:$agy_limit" "agy_bin=$agy_bin" \
         "jsonl_path=$dir/run-$n.jsonl" "stderr_path=$dir/run-$n.stderr" "last_path=$dir/run-$n.last.md" "meta_path=$dir/meta.json"
       echo "    cwd=$wt  PR=${PR_NAME:-无}  timeout=${timeout}s"
       stage_call "$dir" run "$n" "$wt" "$timeout" "" antigravity -- python3 "$PY_ANTIGRAVITY" run "$dir/run-$n.request.json"
@@ -1737,11 +1761,11 @@ EOF
 
   # 已在跑的 hold 只是追加队列，不新增并发线程。
   case "$engine" in
-    codex) hold_alive "$(hold_dir "$dir" "$tname")" || require_concurrency_slot ;;
+    codex) hold_alive "$(hold_dir "$dir" "$tname")" || require_concurrency_slot "$codex_limit" ;;
   esac
   start_auto_check "$dir" run "$n" "$wt"
   if [ "$engine" = "codex" ]; then
-    hold_dispatch "$issue" "$dir" "$n" "$tname" "$detach" "$timeout"
+    hold_dispatch "$issue" "$dir" "$n" "$tname" "$detach" "$timeout" "$idle_minutes" "$idle_seconds"
   else
     launch_call "$issue" "$dir" run "$n" "$detach"
   fi
@@ -1832,7 +1856,9 @@ $unclean"
     [ ! -d "$out" ] || die "review: --out 要给文件路径，不是目录: ${out}"
     mkdir -p "$(dirname "$out")" || die "review: --out 的目录建不了: $(dirname "$out")"
     out="$(cd "$(dirname "$out")" && pwd)/$(basename "$out")"
-    case "$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$out")/" in
+    local real_out; real_out="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$out")"
+    [[ ! "$(printf '%s' "${real_out##*/}" | tr '[:upper:]' '[:lower:]')" =~ ^thread-model-[0-9a-f]{64}\.json$ ]] || die "review: --out 不能指向线程模型绑定文件: ${out}"
+    case "$real_out/" in
       "$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$wt")/"*) die "review: --out 不能落在被审的 worktree 里（会弄脏被审改动）: ${out}" ;;
     esac
   fi

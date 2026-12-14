@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+from unittest.mock import patch
 
 script, temp, directory = map(Path, sys.argv[1:])
 sys.path.insert(0, str(script.parent))
@@ -67,9 +68,49 @@ def reject(thread, model, other):
         error=f"线程 '{thread}' 的模型是 {model}，线程建立时就绑定了：换模型请 --thread <别的名字> 另起一条")
 
 
-run("invalid", "--role", "implement", "--thinking", "high", error="--thinking 是 pi 档的开关")
-assert read_binding(directory, "invalid") is None
+def preflight_error(message, *args):
+    assert snapshot("invalid") is None
+    run("invalid", "--role", "implement", *args, error=message)
+
+
+preflight_error("--thinking 是 pi 档的开关", "--thinking", "high")
+preflight_error("--timeout 必须是非负整数", "--timeout", "1.5")
+preflight_error("--question-timeout 必须是非负整数", "--question-timeout", "bad")
+preflight_error("--question-timeout 必须是非负整数", "--engine", "claude", "--question-timeout", "-1")
+preflight_error("--max-turns 必须是正整数", "--engine", "claude", "--max-turns", "01")
+preflight_error("--max-budget-usd 必须是正数", "--engine", "claude", "--max-budget-usd", "Infinity")
+for key, engine, message in [("FOREMAN_CODEX_BIN", "codex", "找不到 codex 二进制"),
+                             ("CLAUDE_BIN", "claude", "找不到 claude 可执行文件"),
+                             ("FOREMAN_AGY_BIN", "antigravity", "找不到 agy 可执行文件")]:
+    with patch.dict(env, {key: str(temp / "missing-bin")}):
+        preflight_error(message, "--engine", engine, "--full-access", "测试同意")
+with patch.dict(env, HOME=str(temp / "not-logged-in")):
+    preflight_error("codex 未登录")
+project = Path(env["FOREMAN_HOME"]) / "projects/proj/foreman.toml"
+original_project = project.read_text()
+try:
+    for old, new, message in [
+        ("[codex]", '[codex]\nrequest_user_input = "invalid"', "codex.request_user_input 必须是 true 或 false"),
+        ("hold_idle_minutes = 360", 'hold_idle_minutes = "bad"', "codex.hold_idle_minutes 必须是非负数"),
+        ("question_timeout = 600", 'question_timeout = "bad"', "--question-timeout 必须是非负整数"),
+        ("question_timeout = 600", 'question_timeout = ""', "--question-timeout 必须是非负整数"),
+        ("sandbox_network = true", 'sandbox_network = "bad"', "codex.sandbox_network 必须是 true 或 false"),
+        ("web_search = true", 'web_search = "bad"', "codex.web_search 必须是 true 或 false"),
+        ('approvals = "decline"', 'approvals = "bad"', "codex.approvals 必须是 accept 或 decline"),
+    ]:
+        assert old in original_project
+        project.write_text(original_project.replace(old, new, 1))
+        preflight_error(message)
+finally:
+    project.write_text(original_project)
+
 original = snapshot("alternate")
+link = temp / "report-link"
+link.symlink_to(binding_path(directory, "alternate"))
+for target in (link, link.readlink()):
+    reviews = set(directory.glob("review-*"))
+    assert "--out 不能指向线程模型绑定文件" in command("review", "role-model", "--out", target, rc=1)
+    assert snapshot("alternate") == original and set(directory.glob("review-*")) == reviews
 command("here", "role-model")
 command("bootstrap", "role-model", "--pr", "extra", "--slug", "model-extra", "--no-install")
 assert snapshot("alternate") == original
@@ -104,13 +145,36 @@ agy("opus", "claude-opus-5-5-low", "--effort", "low")
 agy("opus", "claude-opus-5-5-high")
 run("opus", "--effort", "xhigh", error="模型族 'claude-opus-5-5' 不支持档位 'xhigh'")
 
-agy("first-low", "claude-opus-5-5-low", "--role", "implement", "--engine", "antigravity",
-    "--model", "opus", "--model-consent", "同意", "--effort", "low")
-agy("first-low", "claude-opus-5-5-high")
+agy("no-tier", "gemini-pro-orchestrator", "--role", "implement", "--engine", "antigravity",
+    "--model", "gemini-pro-orchestrator", "--model-consent", "同意")
+reject("no-tier", "gemini-pro-orchestrator", "opus")
 
 config = Path(env["FOREMAN_HOME"]) / "config.toml"
 saved = config.read_text()
 try:
+    config.write_text(saved.replace('home = "shared"', 'home = "invalid"'))
+    with patch.dict(env, FOREMAN_CODEX_HOME=""):
+        preflight_error("home 只能是 shared / isolated")
+    config.write_text(saved.replace("\nconcurrency = 3\n", "\nconcurrency = 0\n", 1))
+    (directory / "run-50.thread").write_text("old-claude")
+    (directory / "run-50.cancelled").write_text("旧记录")
+    for name in ("invalid", "old-claude"):
+        run(name, "--role", "implement", "--engine", "claude", error="个 claude 线程在跑")
+        assert snapshot(name) is None
+    default = 'model = "gemini-4-neon-high"'
+    assert default in saved
+    config.write_text(saved.replace(default, 'model = "gemini-4-neon-xhigh"', 1))
+    preflight_error("不支持档位 'xhigh'", "--engine", "antigravity", "--model", "opus", "--model-consent", "同意")
+    agy("first-low", "claude-opus-5-5-low", "--role", "implement", "--engine", "antigravity",
+        "--model", "opus", "--model-consent", "同意", "--effort", "low")
+    assert read_binding(directory, "first-low")["model"] == "claude-opus-5-5-low"
+    agy("first-low", "claude-opus-5-5-low")
+    config.write_text(saved.replace(default, default + '\neffort = "low"', 1))
+    agy("role-low", "gemini-4-neon-low", "--role", "implement", "--engine", "antigravity")
+    assert read_binding(directory, "role-low")["model"] == "gemini-4-neon-low"
+    agy("role-low", "gemini-4-neon-low")
+    agy("role-low", "gemini-4-neon-high", "--effort", "high")
+    agy("role-low", "gemini-4-neon-low")
     config.write_text(saved.replace("gpt-6.3-astra", "new-default"))
     run("implement", expected="gpt-6.3-astra")
     run("fresh", "--role", "implement", expected="new-default")

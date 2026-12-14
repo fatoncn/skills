@@ -88,7 +88,7 @@
 | `max_budget_usd` | 每轮 CLI 预算上限，可用 `run --max-budget-usd` 覆盖 | 5 |
 | `question_timeout` | AskUserQuestion 等编排者回答的秒数；复审固定 0 | 1800 |
 
-反重力角色的 `model` 写带档位后缀的完整名。`run` / `review` 支持 `--model opus|sonnet|gemini` 简写，依次对应 `claude-opus-5-5`、`claude-sonnet-5-5`、`gemini-4-neon`。新线程、老线程和复审的简写优先取 `--effort`，否则沿用角色模型后缀，角色未配模型时取 `medium`。Opus 和 Sonnet 支持 low / medium / high，Gemini 还支持 xhigh。角色的 `effort` 只在命令行省略 `--model` 和 `--effort` 时生效。这些派发偏离角色模型族或角色未配模型时须带 `--model-consent "<用户原话>"`。已有绑定的反重力线程只允许同族换档，简写沿用绑定后缀，`--effort` 只改变本轮后缀。完全权限同意另配在本机的 `[engines.antigravity] full_access_consent`。
+反重力角色的 `model` 写带档位后缀的完整名。`run` / `review` 支持 `--model opus|sonnet|gemini` 简写，依次对应 `claude-opus-5-5`、`claude-sonnet-5-5`、`gemini-4-neon`。新线程、老线程和复审的简写优先取 `--effort`，否则沿用角色模型后缀，角色未配模型时取 `medium`。Opus 和 Sonnet 支持 low / medium / high，Gemini 还支持 xhigh。角色的 `effort` 只在命令行省略 `--model` 和 `--effort` 时生效。这些派发偏离角色模型族或角色未配模型时须带 `--model-consent "<用户原话>"`。新线程绑定首轮实际生效的模型名和档位。已有绑定的反重力线程只允许同族换档，简写沿用绑定后缀，续跑的 `--effort` 只改变本轮后缀。完全权限同意另配在本机的 `[engines.antigravity] full_access_consent`。
 
 实现角色配置示例
 

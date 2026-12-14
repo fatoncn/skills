@@ -1568,7 +1568,14 @@ expect_rejection "pi 角色模型为空时显式改模型须同意" "指定模�
 expect_rejection "review 未经同意改模型被拒" "指定模型是 gpt-6.3-astra" "$F" review role-model --model alternate-model
 expect_rejection "run 的 --model-consent 缺值时不吞下一个选项" "--model-consent 必须带用户原话" "${model_run[@]}" --role implement --model alternate-model --model-consent --detach
 expect_rejection "review 的 --model-consent 缺值时不吞下一个选项" "--model-consent 必须带用户原话" "$F" review role-model --model alternate-model --model-consent --detach
-expect_rc "run 指定同一模型无需同意" 4 "${model_run[@]}" --role implement --model gpt-6.3-astra
+cp "$T/brief.md" "$model_dir/run-1.prompt.md"
+expect_rc "run 指定同一模型无需同意" 4 "${model_run[@]}" --role implement --model gpt-6.3-astra --prompt "$model_dir/run-1.prompt.md"
+python3 -B - "$SKILL_DIR/scripts" "$model_dir" <<'PY2' && ok "仅预置任务书仍建立首轮绑定" || bad "孤立任务书误判老线程"
+import sys
+sys.path.insert(0, sys.argv[1])
+from thread_model import read_binding
+assert read_binding(sys.argv[2], "implement")["run"] == 1
+PY2
 expect_rejection "已有 implement 也不能隐式省略角色" "$role_error" "${model_run[@]}"
 expect_rc "为其他场景建 mechanical 线程" 4 "${model_run[@]}" --role mechanical --thread worker
 expect_rc "续已有线程可省略角色" 4 "${model_run[@]}" --thread worker --effort high
