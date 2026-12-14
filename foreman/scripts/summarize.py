@@ -203,7 +203,7 @@ def _writable_roots(state, log_path):
 def _files_outside_work_dir(state):
     """线程 cwd = 项目根、整个项目可写，所以事后核：fileChange 的路径必须都在本轮工作目录（或 --writable 放开的目录）之内。"""
     wd = state.get("work_dir")
-    if not wd:
+    if not wd or (state.get("antigravity_meta") or {}).get("usage_basis") == "per_prompt":
         return []
     root = os.path.realpath(wd)
     extra = state.get("writable_extra") or []
@@ -538,7 +538,22 @@ def report(log_path: str, stderr_path: str | None, last_path: str | None = None,
               + (f" review_readonly={marker['review_readonly']}" if marker.get("review_readonly") else ""))
         if state.get("permission_mode") == "bypassPermissions":
             print("!FULL ⚠ 本轮使用完全权限（无沙箱、无审批）")
-    if eng == "antigravity":
+    acp = state.get("antigravity_meta") if eng == "antigravity" and marker.get("transport") == "acp" else None
+    if acp:
+        print(f"!FULL ACP session={state['id']} model={state['model']} effort={state['effort']} "
+              f"mode={state['permission_mode']} 客户端自动允许单次请求，用户同意原话 {marker.get('full_access_reason') or '—'}")
+        print(f"客户端收到 {len(acp['permissions'])} 条权限请求，内部决定未全量可见")
+        for request in acp["permissions"]:
+            print("  " + json.dumps(request, ensure_ascii=False))
+        for tid, tool in acp["tools"].items():
+            print(f"  [{tid}] " + json.dumps(tool, ensure_ascii=False))
+        decision = acp["decision"]
+        print(f"交付选择 {decision.get('messageId', '—')}（{decision['reason']}）")
+        for mid, m in acp["messages"].items():
+            if not state["final"] or mid in decision.get("notes", []):
+                label = "后台完成后的附言" if mid in decision.get("notes", []) else "未交付正文"
+                print(f"--- {label} {mid} ---\n{m['text']}")
+    elif eng == "antigravity":
         print(f"conversation={state['id'] or '—'} model={state['model'] or '—'} 实测命令可联网、可读沙箱外配置（如 ~/.codex）；改文件不受目录限制，边界完全靠本轮说明；不要读取或输出任何凭证或密钥的值")
         requested_model = marker.get("model")
         if requested_model and state["model"] != requested_model:
@@ -550,6 +565,8 @@ def report(log_path: str, stderr_path: str | None, last_path: str | None = None,
     dur = f"  用时={state['duration_ms'] // 1000}s" if state.get("duration_ms") else ""
     if eng == "claude":
         print(f"turns={state['turns']}  tools={state['tool_calls']}  files={len(visible_files)}" + dur)
+    elif acp:
+        print(f"prompt 回包={len(acp['replies'])}/{len(acp['prompts'])}  tools={state['tool_calls']}")
     elif eng == "antigravity":
         print(f"turns={state['turns']}（会话累计）  tools={state['tool_calls']}  files={len(visible_files)}")
     else:
@@ -569,6 +586,10 @@ def report(log_path: str, stderr_path: str | None, last_path: str | None = None,
                       f"out={_usage_int(total, 'outputTokens', 'output_tokens')}")
     elif eng == "pi":
         print(f"cost=${state['cost']:.4f}  tokens={state['tokens']}")
+    elif acp:
+        print("tokens（按 prompt 累加）", acp["usage"])
+        if acp["incomplete"]:
+            print("用量不完整，涉及 prompt", acp["incomplete"])
     elif eng == "antigravity":
         print(f"tokens（会话累计，续跑时含此前各轮）: in={state['in_tokens']}  out={state['out_tokens']}  "
               f"thinking={(state.get('antigravity_meta') or {}).get('thinking_tokens', 0)}  cache_read={state['cached_tokens']}  "
@@ -601,12 +622,16 @@ def report(log_path: str, stderr_path: str | None, last_path: str | None = None,
             summary = (state.get("claude_meta") or {}).get("turn_summary") or {}
             blockers.append("没有 result：可能超时被杀、被中断或协议错误"
                             f"（raw_rc={summary.get('raw_rc', '未知')}）")
+        elif acp:
+            blockers.append("ACP 协议未正常结算")
         elif eng == "antigravity":
             summary = (state.get("antigravity_meta") or {}).get("turn_summary") or {}
             blockers.append("没有 agy 的 result 事件：可能没起跑（锁 / 进程 / 同意被拒）、超时被杀或被中断"
                             f"（foreman rc={summary.get('rc', '未知')} {summary.get('subtype') or ''}：{summary.get('terminal_reason') or '—'}）")
         else:
             blockers.append("会话没有正常结束（无 agent_settled）：可能超时被杀、崩溃或被中断")
+    if acp and not acp["turn_summary"]:
+        blockers.append("缺少 ACP 轮末记录")
     if state["errors"]:
         blockers.append(f"模型侧 / 协议错误 {len(state['errors'])} 条")
     if final_command_errors or state["tool_errors"]:
@@ -638,6 +663,8 @@ def report(log_path: str, stderr_path: str | None, last_path: str | None = None,
         print("\n!!!! 需要人工/编排者判断 !!!!")
         for item in blockers:
             print(f"  - {item}")
+    elif acp:
+        print("\nACP 正常收尾")
     else:
         print("\n状态: 正常收尾，无工具错误，无越界探针命中，无审批请求，无提问")
 
@@ -701,13 +728,15 @@ def report(log_path: str, stderr_path: str | None, last_path: str | None = None,
         if len(visible_files) > 40:
             print(f"  …(+{len(visible_files) - 40})")
 
-    print(f"\n--- {eng} 的交付报告（最后一条消息）---")
+    print("\n--- ACP 交付报告 ---" if acp else f"\n--- {eng} 的交付报告（最后一条消息）---")
     final = state["final"]
-    if not final and last_path and os.path.exists(last_path):
+    if not acp and not final and last_path and os.path.exists(last_path):
         with open(last_path, encoding="utf-8", errors="replace") as handle:
             final = handle.read().strip()
+    if acp:
+        final = final or "（无成功交付）"
     final = final or f"（{eng} 没有输出任何文本 —— 视为失败）"
-    print(final[:TRUNC] + ("…(截断)" if len(final) > TRUNC else ""))
+    print(final if acp else final[:TRUNC] + ("…(截断)" if len(final) > TRUNC else ""))
 
     if state["notices"]:
         print("\n--- 运行提示 ---")
@@ -728,6 +757,8 @@ def report(log_path: str, stderr_path: str | None, last_path: str | None = None,
 
 def detail_rows(events, engine=None):
     """主动查看公开文字与工具记录；不展开推理或协议控制消息。"""
+    if is_antigravity(events) and (events[0].get("_foreman") or {}).get("transport") == "acp":
+        return [(e.get("acp", "turn_summary"), e) for e in events[1:]]
     rows = []
     claude = engine == "claude" or is_claude(events)
     for event in events:

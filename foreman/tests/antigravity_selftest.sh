@@ -14,6 +14,11 @@ antigravity_selftest() {
   }
 
   echo "== antigravity 引擎（beta）=="
+  if python3 -B "$SKILL_DIR/tests/antigravity_acp_replay.py" > "$T/agy-acp.out" 2>&1; then
+    ok "antigravity ACP 协议、配置与交付回放"
+  else
+    bad "antigravity ACP 回放" "$(tail -20 "$T/agy-acp.out")"
+  fi
   python3 -B "$SKILL_DIR/tests/antigravity_replay.py" --selftest > "$T/agy-replay.out" 2>&1; rc=$?
   [ "$rc" -eq 0 ] && ok "antigravity 回放整体退出码 0" || bad "antigravity 回放整体退出码" "rc=${rc}"
   while IFS= read -r line; do ok "${line%% PASS}"; done < <(grep ' PASS$' "$T/agy-replay.out")

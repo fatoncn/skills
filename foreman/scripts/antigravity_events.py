@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Antigravity CLI（agy）stream-json 事件的纯函数解析。
+"""Antigravity CLI（agy）事件解析。ACP 轮次以 transport=acp 区分，按 prompt 计量。
 
-jsonl 里每行要么是 agy 的 NDJSON（顶层 ``event`` = init / step_update / result），
+print jsonl 里每行要么是 agy 的 NDJSON（顶层 ``event`` = init / step_update / result），
 要么是桥补的 ``{"_foreman": ...}`` 账本事件。
 """
 from __future__ import annotations
 
+import hashlib
 import json
 
 EVENT_KINDS = {"init", "step_update", "result"}
@@ -52,6 +53,8 @@ def scan_antigravity(events, state, probe_forbidden, role=None):
     state["antigravity_meta"] = {"marker": marker, "turn_summary": {}, "denied_actions": [], "usage_basis": "session_cumulative"}
     role = role or marker.get("role")
     meta = state["antigravity_meta"]
+    if marker.get("transport") == "acp":
+        return scan_acp(events, state, meta)
     seen_tools, texts, order, response = set(), {}, [], None
     attempt_errors = 0  # 本次尝试开始时 state["errors"] 的长度；被自动重试掉的尝试，它的失败不算阻塞
 
@@ -139,6 +142,8 @@ def denied_summary(denied):
 
 def event_rows(events):
     """tail / wait 进展用的一行事件摘要。"""
+    if _marker(events).get("transport") == "acp":
+        return [f"[{e.get('acp', 'turn_summary')}] {_text(e.get('_foreman', e), 300)}" for e in events[1:]]
     rows, texts = [], {}
     for event in events:
         fm = event.get("_foreman")
@@ -172,3 +177,158 @@ def event_rows(events):
                         + (f" denied={denied_summary(res['denied_actions'])}" if res.get("denied_actions") else ""))
     return rows
 
+
+USAGE = ("inputTokens", "outputTokens", "cachedReadTokens", "cachedWriteTokens", "thoughtTokens", "totalTokens")
+
+
+def acp_target(tool):
+    """同一目标可关联，不在权限回执中复制命令、参数或文件内容。"""
+    for args in (tool.get("args"), tool.get("rawInput")):
+        for key in ("CommandLine", "Path"):
+            if isinstance(args, dict) and isinstance(args.get(key), str):
+                return key + "#" + hashlib.sha256(args[key].encode()).hexdigest()[:12]
+
+
+def acp_tool(u, probe):
+    """仅保留动作事实。命令原文在内存中跑共用探针。"""
+    facts = {k: u[k] for k in ("name", "kind", "status") if u.get(k)}
+    facts["target"] = acp_target(u)
+    args = {**(u.get("rawInput") or {}), **(u.get("args") or {})}
+    if isinstance(args.get("BypassSandbox"), bool):
+        facts["BypassSandbox"] = args["BypassSandbox"]
+    if args.get("CommandLine"):
+        hit = {"forbidden": []}
+        probe(hit, args["CommandLine"], None)
+        facts["hits"] = [label for label, _ in hit["forbidden"]]
+    output = u.get("rawOutput")
+    if isinstance(output, dict) and type(output.get("exit_code")) is int:
+        facts["exit_code"] = output["exit_code"]
+    paths = [d.get("path") for d in u.get("content", []) if d.get("type") == "diff"]
+    paths += [loc.get("path") for loc in u.get("locations", [])] + [args.get("Path")]
+    facts["paths"] = [p for p in paths if isinstance(p, str) and p]
+    return facts
+
+
+def select_report(messages, tools, marker, boundary):
+    """只在最近一次工作之后取答复。消息首块决定范围，工具终态不能移动范围。"""
+    candidates = [m for m in messages.values() if m["first"] > boundary and m["text"].strip()]
+    if not candidates:
+        return dict(rc=1, reason="no_answer")
+
+    def marked(m):
+        return marker and any(line.strip() == marker for line in m["text"].splitlines())
+
+    latest = candidates[-1]
+    crossed = {}
+    for tid, t in tools.items():
+        if t.get("name") != "run_command" and t.get("kind") != "execute":
+            continue
+        before = [m for m in candidates if t["first"] < m["first"] < t.get("end", float("inf"))]
+        if before:
+            crossed[tid] = before[-1]
+    if len(crossed) > 1:
+        return dict(rc=1, reason="multiple_background")
+    if crossed:
+        tid, answer = next(iter(crossed.items()))
+        end = tools[tid].get("end")
+        if not end or answer["last"] > end:
+            return dict(rc=1, reason="ambiguous_background")
+        after = [m for m in candidates if m["first"] > end]
+        if marked(answer) and not any(map(marked, after)):
+            return dict(rc=0, reason="before_completion", messageId=answer["messageId"],
+                        background=tid, notes=[m["messageId"] for m in after])
+    if not marked(latest):
+        return dict(rc=6, reason="no_report", messageId=latest["messageId"])
+    return dict(rc=0, reason="latest", messageId=latest["messageId"])
+
+
+def scan_acp(events, state, meta):
+    """一份账本只允许一个 session。在线与回放共用计算，缺最终回执不发布交付。"""
+    messages, tools, prompts, replies, permissions = {}, {}, {}, {}, []
+    meta.update(usage_basis="per_prompt", messages=messages, tools=tools, permissions=permissions,
+                prompts=prompts, replies=replies)
+    boundary, pending = 0, None
+    for seq, e in enumerate(events[1:], 1):
+        kind, rid = e.get("acp"), e.get("id")
+        if "_foreman" in e:
+            if e["_foreman"].get("type") == "turn_summary":
+                meta["turn_summary"] = e["_foreman"]
+            continue
+        if kind == "session":
+            state["id"] = state["id"] or e["sessionId"]
+        if e.get("sessionId") != state["id"]:
+            state["errors"].append("foreign_session")
+            continue
+        if kind == "config":
+            state["permission_mode"] = e["actual"].get("mode")
+            state["effort"] = e["actual"].get("thought_level")
+        elif kind == "prompt":
+            prompts[rid] = boundary = seq
+        elif kind == "reply":
+            if rid not in prompts or replies.setdefault(rid, e) != e:
+                state["errors"].append("unexpected_reply")
+        elif kind == "message":
+            mid = e["messageId"]
+            m = messages.setdefault(mid, dict(first=seq, messageId=mid, text=""))
+            m["text"] += e["text"]
+            m["last"] = seq
+        elif kind == "tool":
+            tid = e["toolCallId"]
+            if tid not in tools:
+                tools[tid] = dict(first=seq, paths=[], hits=[])
+                boundary = seq
+            t = tools[tid]
+            for key in ("paths", "hits"):
+                t[key] = list(dict.fromkeys(t[key] + e.get(key, [])))
+            if "end" in t and e.get("status") in ("completed", "failed") and t["status"] != e["status"]:
+                state["errors"].append("conflicting_terminal")
+            for key in ("name", "kind", "target", "BypassSandbox", "exit_code"):
+                if e.get(key) is not None:
+                    if key in t and t[key] != e[key]:
+                        state["errors"].append("conflicting_tool")
+                    t[key] = e[key]
+            if e.get("status") and "end" not in t:
+                t["status"] = e["status"]
+            if e.get("status") in ("completed", "failed"):
+                t.setdefault("end", seq)
+        elif kind in ("permission", "question"):
+            if pending:
+                state["errors"].append("missing_response")
+            pending = e.copy()
+            if kind == "permission":
+                permissions.append(pending)
+            else:
+                state["questions"].append(pending)
+                boundary = seq
+        elif kind == "response" and pending and rid == pending["id"]:
+            pending.update(choice=e["choice"], sent=e["sent"])
+            if not e["sent"]:
+                state["errors"].append("response_not_sent")
+            pending = None
+        elif kind == "thinking":
+            boundary = seq
+        elif kind == "rpc_error":
+            state["errors"].append(f"{e['method']} id={rid!r} code={e['code']}")
+
+    state["tool_calls"] = len(tools)
+    for tid, t in tools.items():
+        state["forbidden"].extend((label, tid) for label in t["hits"])
+        if t.get("status") == "failed" or t.get("exit_code") not in (None, 0):
+            state["tool_errors"].append((tid, f"{t.get('status')} exit={t.get('exit_code')}"))
+        if t.get("kind") == "edit" or t.get("name") in WRITE_TOOLS:
+            state["files"].extend(("尝试写入", path) for path in t["paths"])
+    usage = meta["usage"] = {k: sum(r["usage"].get(k, 0) for r in replies.values()) for k in USAGE}
+    meta["incomplete"] = [i for i in prompts if not all(k in replies.get(i, {}).get("usage", {}) for k in USAGE)]
+    state.update(in_tokens=usage["inputTokens"], out_tokens=usage["outputTokens"],
+                 cached_tokens=usage["cachedReadTokens"], tokens=usage["totalTokens"])
+    state["settled"] = bool(prompts and not pending and prompts.keys() == replies.keys()
+                            and all(r["stopReason"] == "end_turn" for r in replies.values()) and not state["errors"])
+    decision = meta["decision"] = (select_report(messages, tools, meta["marker"].get("report_marker"), boundary)
+                                   if state["settled"] else dict(rc=1, reason="unsettled"))
+    summary = meta["turn_summary"]
+    state["status"] = summary.get("reason")
+    if summary.get("rc") == decision["rc"] == 0 and summary.get("messageId") == decision["messageId"]:
+        state["final"] = messages[decision["messageId"]]["text"]
+    elif summary:
+        state["errors"].append(f"ACP rc={summary.get('rc')} {state['status']} / {decision['reason']}")
+    return state
