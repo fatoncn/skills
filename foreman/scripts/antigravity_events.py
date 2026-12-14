@@ -209,32 +209,33 @@ def acp_tool(u, probe):
     return facts
 
 
-def select_report(messages, tools, marker, boundary):
+def select_report(messages, tools, marker, prompt_boundary, work_boundary):
     """只在最近一次工作之后取答复。消息首块决定范围，工具终态不能移动范围。"""
-    candidates = [m for m in messages.values() if m["first"] > boundary and m["text"].strip()]
-    if not candidates:
-        return dict(rc=1, reason="no_answer")
+    answers = [m for m in messages.values() if m["first"] > prompt_boundary and m["text"].strip()]
+    candidates = [m for m in answers if m["first"] > work_boundary]
 
     def marked(m):
         return marker and any(line.strip() == marker for line in m["text"].splitlines())
 
-    latest = candidates[-1]
     crossed = {}
     for tid, t in tools.items():
         if t.get("name") != "run_command" and t.get("kind") != "execute":
             continue
-        before = [m for m in candidates if t["first"] < m["first"] < t.get("end", float("inf"))]
+        before = [m for m in answers if t["first"] < m["first"] < t.get("end", float("inf"))]
         if before:
             crossed[tid] = before[-1]
     if len(crossed) > 1:
         return dict(rc=1, reason="multiple_background")
+    if not candidates:
+        return dict(rc=1, reason="no_answer")
+    latest = candidates[-1]
     if crossed:
         tid, answer = next(iter(crossed.items()))
         end = tools[tid].get("end")
         if not end or answer["last"] > end:
             return dict(rc=1, reason="ambiguous_background")
         after = [m for m in candidates if m["first"] > end]
-        if marked(answer) and not any(map(marked, after)):
+        if answer["first"] > work_boundary and marked(answer) and not any(map(marked, after)):
             return dict(rc=0, reason="before_completion", messageId=answer["messageId"],
                         background=tid, notes=[m["messageId"] for m in after])
     if not marked(latest):
@@ -247,26 +248,37 @@ def scan_acp(events, state, meta):
     messages, tools, prompts, replies, permissions = {}, {}, {}, {}, []
     meta.update(usage_basis="per_prompt", messages=messages, tools=tools, permissions=permissions,
                 prompts=prompts, replies=replies)
-    boundary, pending = 0, None
-    for seq, e in enumerate(events[1:], 1):
+    meta.update(target_model=state["model"], late_tools=[], unattributed=[])
+    state["model"] = None
+    prompt_boundary = work_boundary = 0
+    pending = None
+    for e in events[1:]:
         kind, rid = e.get("acp"), e.get("id")
         if "_foreman" in e:
             if e["_foreman"].get("type") == "turn_summary":
                 meta["turn_summary"] = e["_foreman"]
             continue
+        seq = e["rx"]
         if kind == "session":
             state["id"] = state["id"] or e["sessionId"]
         if e.get("sessionId") != state["id"]:
             state["errors"].append("foreign_session")
-            continue
+            if kind not in ("permission", "question"):
+                continue
         if kind == "config":
+            state["model"] = e["actual"].get("model")
             state["permission_mode"] = e["actual"].get("mode")
             state["effort"] = e["actual"].get("thought_level")
         elif kind == "prompt":
-            prompts[rid] = boundary = seq
+            prompts[rid] = prompt_boundary = e["boundary"]
         elif kind == "reply":
             if rid not in prompts or replies.setdefault(rid, e) != e:
                 state["errors"].append("unexpected_reply")
+        elif kind == "unattributed":
+            meta["unattributed"].append(e)
+            state["errors"].append("归属未核")
+        elif kind == "late_tool":
+            meta["late_tools"].append(e)
         elif kind == "message":
             mid = e["messageId"]
             m = messages.setdefault(mid, dict(first=seq, messageId=mid, text=""))
@@ -276,7 +288,7 @@ def scan_acp(events, state, meta):
             tid = e["toolCallId"]
             if tid not in tools:
                 tools[tid] = dict(first=seq, paths=[], hits=[])
-                boundary = seq
+                work_boundary = seq
             t = tools[tid]
             for key in ("paths", "hits"):
                 t[key] = list(dict.fromkeys(t[key] + e.get(key, [])))
@@ -299,14 +311,14 @@ def scan_acp(events, state, meta):
                 permissions.append(pending)
             else:
                 state["questions"].append(pending)
-                boundary = seq
+                work_boundary = seq
         elif kind == "response" and pending and rid == pending["id"]:
             pending.update(choice=e["choice"], sent=e["sent"])
             if not e["sent"]:
                 state["errors"].append("response_not_sent")
             pending = None
         elif kind == "thinking":
-            boundary = seq
+            work_boundary = seq
         elif kind == "rpc_error":
             state["errors"].append(f"{e['method']} id={rid!r} code={e['code']}")
 
@@ -323,8 +335,11 @@ def scan_acp(events, state, meta):
                  cached_tokens=usage["cachedReadTokens"], tokens=usage["totalTokens"])
     state["settled"] = bool(prompts and not pending and prompts.keys() == replies.keys()
                             and all(r["stopReason"] == "end_turn" for r in replies.values()) and not state["errors"])
-    decision = meta["decision"] = (select_report(messages, tools, meta["marker"].get("report_marker"), boundary)
-                                   if state["settled"] else dict(rc=1, reason="unsettled"))
+    if state["settled"]:
+        decision = select_report(messages, tools, meta["marker"].get("report_marker"), prompt_boundary, work_boundary)
+    else:
+        decision = dict(rc=1, reason="unattributed_message" if meta["unattributed"] else "unsettled")
+    meta["decision"] = decision
     summary = meta["turn_summary"]
     state["status"] = summary.get("reason")
     if summary.get("rc") == decision["rc"] == 0 and summary.get("messageId") == decision["messageId"]:

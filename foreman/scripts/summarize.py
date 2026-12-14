@@ -540,13 +540,18 @@ def report(log_path: str, stderr_path: str | None, last_path: str | None = None,
             print("!FULL ⚠ 本轮使用完全权限（无沙箱、无审批）")
     acp = state.get("antigravity_meta") if eng == "antigravity" and marker.get("transport") == "acp" else None
     if acp:
-        print(f"!FULL ACP session={state['id']} model={state['model']} effort={state['effort']} "
+        print(f"!FULL ACP session={state['id']} 目标模型={acp['target_model']} 回读模型={state['model'] or '未核到'} "
+              f"effort={state['effort']} "
               f"mode={state['permission_mode']} 客户端自动允许单次请求，用户同意原话 {marker.get('full_access_reason') or '—'}")
         print(f"客户端收到 {len(acp['permissions'])} 条权限请求，内部决定未全量可见")
         for request in acp["permissions"]:
             print("  " + json.dumps(request, ensure_ascii=False))
         for tid, tool in acp["tools"].items():
             print(f"  [{tid}] " + json.dumps(tool, ensure_ascii=False))
+        for late in acp["late_tools"]:
+            print("  [终态后工具更新] " + json.dumps(late, ensure_ascii=False))
+        for chunk in acp["unattributed"]:
+            print(f"--- 归属未核，不可交付 rx={chunk['rx']} ---\n{chunk['text']}")
         decision = acp["decision"]
         print(f"交付选择 {decision.get('messageId', '—')}（{decision['reason']}）")
         for mid, m in acp["messages"].items():

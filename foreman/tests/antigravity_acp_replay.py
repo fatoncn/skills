@@ -10,7 +10,7 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from antigravity_acp import ACPClient, USAGE
+from antigravity_acp import ACPClient, FRAME_LIMIT, USAGE, open_acp
 import summarize
 
 MODEL, BG, FINAL = "claude-sonnet-5-5", "STEERED_BG_130", "FINAL_REPORT_130"
@@ -49,6 +49,12 @@ def reply(rid, values):
     send(id=rid, result=dict(stopReason="end_turn", usage=dict(zip(USAGE, values))))
 
 
+def large_tool(size):
+    body = "OMIT" * (size // 4)
+    update("tool_call_update", toolCallId="large", status="completed", name="read_file", kind="read",
+           rawOutput=body, content=[dict(type="content", content=dict(type="text", text=body))])
+
+
 def server(case, load):
     def config():
         return dict(configOptions=[dict(id=k, currentValue=v, options=[dict(value=x) for x in choices[k]])
@@ -68,6 +74,8 @@ def server(case, load):
     if load:
         if case == "foreign_history":
             return update("usage_update", sid="other", used=999)
+        if case == "large_history":
+            large_tool(41000)
         text(5, "HISTORY")
         update("tool_call", toolCallId="x", name="ask_question", status="completed")
         update("usage_update", used=999)
@@ -83,18 +91,56 @@ def server(case, load):
             current[key] = value
         if key == "model":
             choices["thought_level"] = ["high"] if case == "changed" else ["low", "high"]
-        if key == "thought_level" and case == "drift":
-            current["mode"] = "default"
+        drift = key == "thought_level" and case in ("drift", "model_drift")
+        if drift:
+            current.update({"mode": "default"} if case == "drift" else {"model": "gemini-4-neon"})
         send(id=m["id"], result=config())
-        if key == case or (key == "model" and case == "changed") or (key == "thought_level" and case == "drift"):
+        if key == case or (key == "model" and case == "changed") or drift:
             return
+    if case == "early_mode":
+        update("current_mode_update", currentModeId="default")
+        return send(method="barrier")
+    if case == "early_text":
+        text(5, "## STA")
+        text(5, "TUS")
+        send(method="barrier")
     m = read("session/prompt")
     assert m["params"] == dict(sessionId="s", prompt=[dict(type="text", text="task")])
     rid = m["id"]
-    if case in ("G", "S", "multiple", "first", "reverse"):
-        command("bg")
+    if case == "early_text":
+        return reply(rid, A)
+    if case == "before_next":
+        text(3, "old")
+        text(5, "## STATUS")
+        send(method="barrier")
+        new = read("session/prompt")["id"]
+        reply(rid, G[0])
+        return reply(new, G[1])
+    if case in ("multiple", "overlap", "separate"):
+        command("a")
         if case == "multiple":
-            command("other")
+            command("b")
+        text(3, "## STATUS")
+        if case == "overlap":
+            command("b")
+        command("a", "completed")
+        if case == "separate":
+            command("b")
+        if case != "multiple":
+            text(5, "## STA")
+            text(5, "TUS")
+        command("b", "completed")
+        text(7, "note")
+        return reply(rid, A)
+    if case == "oversize":
+        return large_tool(FRAME_LIMIT // 2)
+    if case == "large_live":
+        large_tool(41000)
+    if case == "missing_id":
+        update("agent_message_chunk", content=dict(type="text", text="## STATUS"))
+        update("agent_message_chunk", messageId=" ", content=dict(type="text", text="待核"))
+    if case in ("G", "S", "first", "reverse"):
+        command("bg")
         text(3, "old")
         new = read("session/prompt")["id"]
         old_usage, new_usage = S if case == "S" else G
@@ -106,8 +152,6 @@ def server(case, load):
         if case == "S":
             text(5, BG[6:])
         command("bg", "completed", rawOutput={"exit_code": 0})
-        if case == "multiple":
-            command("other", "completed")
         text(7, BG if case == "first" else "note")
         reply(new, new_usage)
         if case == "reverse":
@@ -154,12 +198,36 @@ def server(case, load):
     if case == "eof":
         sys.exit(0)
     reply(rid, A[:-1] if case == "partial" else A)
+    if case.startswith("late_"):
+        if case in ("late_duplicate", "late_usage"):
+            reply(rid, A if case == "late_duplicate" else S[0])
+        elif case == "late_error":
+            send(id=rid, error=dict(code=-32603, message="OMIT"))
+            command("c", "failed")
+        elif case == "late_permission":
+            send(id="p", method="session/request_permission", params=dict(sessionId="s", toolCall=dict(toolCallId="c"),
+                 options=[dict(kind="allow_once", optionId="yes")]))
+        else:
+            command("c", "failed", sid="other" if case == "late_foreign" else "s")
+        send(method="barrier")
 
 
 class SampleClient(ACPClient):
     """仅用样本屏障制造多个在途 RPC，不接收 steer。"""
+    def enqueue(self, msg):
+        super().enqueue(msg)
+        if isinstance(msg, dict) and msg.get("method") == "barrier":
+            self.barrier.set()
+
+    async def prompt(self, text):
+        if (text == "task" and self.case.startswith("early_")) or (text == "next" and self.case == "before_next"):
+            await self.barrier.wait()
+        return await super().prompt(text)
+
     async def receive(self):
         await super().receive()
+        if self.case.startswith("late_") and not self.pending and self.events[-1].get("acp") == "reply":
+            await self.barrier.wait()
         last = self.events[-1]
         if last.get("text") == "old" or last.get("toolCallId") in ("0", "1"):
             await self.prompt("next")
@@ -167,11 +235,11 @@ class SampleClient(ACPClient):
 
 class Replay(unittest.IsolatedAsyncioTestCase):
     async def play(self, case, rc=0, load=False):
-        proc = await asyncio.create_subprocess_exec(sys.executable, "-B", __file__, "acp", case, str(int(load)),
-                                                    stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE)
+        proc = await open_acp(sys.executable, "-B", __file__, "acp", case, str(int(load)))
         events = []
         client = SampleClient(proc.stdout, proc.stdin, events.append)
-        marker = BG if case in ("G", "S", "reverse", "multiple", "first") else "## STATUS"
+        client.case, client.barrier = case, asyncio.Event()
+        marker = BG if case in ("G", "S", "reverse", "first") else "## STATUS"
         req = dict(model=MODEL, effort="low", work_dir=os.getcwd(), user_explicitly_approved_full_access=True,
                    full_access_reason="test", report_marker=FINAL if case in ("B", "rpc_error") else marker)
         try:
@@ -187,6 +255,42 @@ class Replay(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(summarize.scan(events[:-1])["final"])
         self.events, self.meta = events, state["antigravity_meta"]
         return state
+
+    async def test_receive_boundary(self):
+        for case in ("early_text", "before_next"):
+            await self.play(case, 1, True)
+            self.assertEqual(self.meta["decision"]["reason"], "no_answer")
+            self.assertLessEqual(self.meta["messages"]["step-5"]["first"], max(self.meta["prompts"].values()))
+        await self.play("early_mode", 3)
+        self.assertFalse(self.meta["prompts"])
+        self.assertEqual(self.meta["turn_summary"]["reason"], "mode_drift")
+
+    async def test_frames(self):
+        for case in ("large_live", "large_history"):
+            await self.play(case, load=case == "large_history")
+            self.assertEqual("large" in self.meta["tools"], case == "large_live")
+        self.assertEqual(self.events[1]["count"], 4)
+        await self.play("oversize", 1)
+        self.assertEqual(self.meta["turn_summary"]["reason"], "frame_too_large")
+
+    async def test_drain(self):
+        for case, reason in (("duplicate", "latest"), ("usage", "unexpected_reply"), ("error", "unexpected_reply"),
+                             ("permission", "request_after_terminal"), ("foreign", "foreign_update"), ("tool", "latest")):
+            state = await self.play("late_" + case, 0 if reason == "latest" else 1)
+            self.assertEqual(self.meta["turn_summary"]["reason"], reason)
+            self.assertEqual(state["tokens"], A[-1])
+            if case == "error":
+                self.assertEqual(len(self.meta["late_tools"]), 1)
+            if case == "permission":
+                self.assertFalse(self.meta["permissions"][0]["sent"])
+        self.assertEqual(self.meta["late_tools"][0]["status"], "failed")
+        self.assertEqual(self.meta["tools"]["c"]["status"], "completed")
+
+    async def test_unattributed(self):
+        await self.play("missing_id", 1)
+        self.assertEqual(self.meta["turn_summary"]["reason"], "unattributed_message")
+        self.assertEqual([e["text"] for e in self.meta["unattributed"]], ["## STATUS", "待核"])
+        self.assertIn("归属未核，不可交付", self.report())
 
     async def test_zero_prompt(self):
         for case in ("mode", "model", "thought_level", "drift", "changed", "wrong_id", "wrong_session",
@@ -220,23 +324,39 @@ class Replay(unittest.IsolatedAsyncioTestCase):
         self.assertIn("conflicting_terminal", (await self.play("conflict", 1))["errors"])
 
     async def test_selection(self):
-        for case, rc in (("eof", 1), ("work", 1), ("last", 6), ("multiple", 1), ("first", 0)):
+        for case, rc in (("eof", 1), ("work", 1), ("last", 6), ("first", 0)):
             await self.play(case, rc)
         self.assertEqual(self.meta["decision"]["messageId"], "step-7")
+
+        for case in ("multiple", "overlap", "separate"):
+            await self.play(case, 1)
+            self.assertEqual(self.meta["decision"]["reason"], "multiple_background")
+
+    async def test_attribution(self):
+        state = await self.play("model_drift", 3)
+        self.assertFalse(self.meta["prompts"])
+        self.assertEqual(state["model"], "gemini-4-neon")
+        self.assertIn(f"目标模型={MODEL} 回读模型=gemini-4-neon", self.report())
 
     async def test_callbacks(self):
         for case in ("foreign", "deny"):
             await self.play(case, 1)
             self.assertFalse(self.meta["permissions"][0]["sent"])
+            self.assertEqual(self.meta["permissions"][0]["session_mismatch"], case == "foreign")
+            self.assertIn('"sessionId": "x"' if case == "foreign" else '"sessionId": "s"', self.report())
         state = await self.play("permission")
         self.assertEqual(state["questions"][0]["choice"], "cancel")
         self.assertEqual([(p["id"], p["sent"]) for p in self.meta["permissions"]], [("6", True), (6, True)])
+        report = self.report()
+        self.assertEqual(report.count("this-one"), 2)
+        self.assertNotIn("skip-permissions", report)
+
+    def report(self):
         with tempfile.NamedTemporaryFile("w") as log, contextlib.redirect_stdout(io.StringIO()) as out:
             log.writelines(json.dumps(e) + "\n" for e in self.events)
             log.flush()
             self.assertEqual(summarize.report(log.name, None), 0)
-        self.assertEqual(out.getvalue().count("this-one"), 2)
-        self.assertNotIn("skip-permissions", out.getvalue())
+        return out.getvalue()
 
 
 if __name__ == "__main__":

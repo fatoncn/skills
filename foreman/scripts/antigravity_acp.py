@@ -8,6 +8,15 @@ from collections import Counter
 from antigravity_events import USAGE, acp_target, acp_tool
 from summarize import probe_forbidden, scan
 
+FRAME_LIMIT = 16 * 1024 * 1024
+EOF = object()
+
+
+async def open_acp(*argv, **kwargs):
+    """进程所有者传入命令和 stderr 等选项。"""
+    return await asyncio.create_subprocess_exec(*argv, stdin=asyncio.subprocess.PIPE,
+                                                stdout=asyncio.subprocess.PIPE, limit=FRAME_LIMIT, **kwargs)
+
 
 class ProtocolError(ValueError):
     pass
@@ -39,23 +48,52 @@ class ACPClient:
         self.pending, self.replies, self.unknown = {}, {}, Counter()
         self.sid, self.serial, self.replayed = None, 0, 0
         self.phase = "initialize"
+        self.received = self.rx = 0
+        self.loading_after = self.configured_at = self.first_prompt = None
+        self.terminal = False
 
     def log(self, **event):
         self.events.append(event)
         self.record(event)
 
     def emit(self, kind, /, **data):
-        self.log(acp=kind, sessionId=self.sid, **data)
+        self.log(acp=kind, rx=self.rx, sessionId=data.pop("sessionId", self.sid), **data)
+
+    def enqueue(self, msg):
+        self.received += 1
+        self.inbox.put_nowait((self.received, msg))
 
     async def read(self):
-        # 仅此处读管道。等 RPC 或写端背压时照常接收，轮态只由消费端修改。
+        # 分块组行，调用方注入默认 64 KiB 的 StreamReader 时也按同一字节上限执行。
+        line = bytearray()
         try:
-            while line := await self.reader.readline():
-                self.inbox.put_nowait(json.loads(line.decode("utf-8")))
-        except (OSError, ValueError, RecursionError) as exc:
-            self.inbox.put_nowait(type(exc).__name__)
-        finally:
-            self.inbox.put_nowait("EOF")
+            while chunk := await self.reader.read(65536):
+                parts = chunk.split(b"\n")
+                for i, part in enumerate(parts):
+                    require(len(line) + len(part) <= FRAME_LIMIT, "frame_too_large")
+                    line.extend(part)
+                    if i < len(parts) - 1:
+                        self.enqueue(json.loads(line.decode("utf-8")))
+                        line.clear()
+            require(not line, "incomplete_frame")
+        except ProtocolError as exc:
+            self.enqueue(exc)
+        except (OSError, ValueError, RecursionError):
+            self.enqueue(ProtocolError("invalid_frame"))
+        self.enqueue(EOF)
+
+    async def drain_received(self):
+        """不等待新帧。首发、结算和进程排空共用同一个消费端。"""
+        failure = None
+        while not self.inbox.empty():
+            try:
+                await self.receive()
+            except ProtocolError as exc:
+                if not self.terminal:
+                    raise
+                failure = failure or exc  # 终态冲突不丢弃队列中其余回执和工具记录
+        if failure:
+            raise failure
 
     async def write(self, **msg):
         self.writer.write((json.dumps(dict(jsonrpc="2.0", **msg), ensure_ascii=False) + "\n").encode())
@@ -64,9 +102,11 @@ class ACPClient:
     async def request(self, method, **params):
         self.serial += 1
         rid = self.serial
-        self.pending[rid] = method
+        self.pending[rid] = method, self.received
         if method == "session/prompt":
-            self.emit("prompt", id=rid)
+            if self.first_prompt is None:
+                self.first_prompt = self.received
+            self.emit("prompt", id=rid, boundary=self.received)
         await self.write(method=method, id=rid, params=params)
         return rid
 
@@ -78,8 +118,11 @@ class ACPClient:
         return self.replies.pop(rid)["result"]
 
     async def receive(self):
-        msg = await self.inbox.get()
-        require(msg != "EOF", "eof_without_reply")
+        self.rx, msg = await self.inbox.get()
+        if isinstance(msg, ProtocolError):
+            raise msg
+        if msg is EOF:
+            return require(self.terminal, "eof_without_reply")
         require(isinstance(msg, dict) and msg.get("jsonrpc") == "2.0", "invalid_frame")
         rid, method = msg.get("id"), msg.get("method")
         if "id" in msg:
@@ -87,14 +130,20 @@ class ACPClient:
         if "method" in msg:
             require(isinstance(method, str) and not ("result" in msg or "error" in msg), "invalid_method")
             p = msg.get("params", {})
+            if "id" in msg and method in ("session/request_permission", "elicitation/create"):
+                return await self.respond(rid, method, p)
+            require(p.get("sessionId", self.sid) == self.sid, "foreign_update")
             if "id" in msg:
-                await self.respond(rid, method, p)
-            elif method == "session/update":
-                require(self.sid and p["sessionId"] == self.sid, "foreign_update")
-                if self.phase == "session/load":
+                return await self.write(id=rid, error={"code": -32601, "message": "Method not found"})
+            if method == "session/update":
+                require(self.sid and "sessionId" in p, "foreign_update")
+                if self.loading_after is not None and self.rx > self.loading_after:
                     self.replayed += 1
-                elif self.phase == "session/prompt":
+                elif self.first_prompt is not None and self.rx > self.first_prompt:
                     self.update(p["update"])
+                elif self.configured_at is not None and self.rx > self.configured_at:
+                    if p["update"]["sessionUpdate"] in ("current_mode_update", "config_option_update", "agent_message_chunk"):
+                        self.update(p["update"])
             else:
                 self.unknown[method] += 1
             return
@@ -102,7 +151,8 @@ class ACPClient:
         if rid not in self.pending:
             require(self.replies.get(rid) == msg, "unexpected_reply")
             return
-        method = self.pending.pop(rid)
+        method, boundary = self.pending.pop(rid)
+        require(self.rx > boundary, "premature_reply")
         self.replies[rid] = msg
         if "error" in msg:
             code = msg["error"]["code"]
@@ -119,15 +169,15 @@ class ACPClient:
 
     async def respond(self, rid, method, p):
         permission = method == "session/request_permission"
-        if not permission and method != "elicitation/create":
-            return await self.write(id=rid, error={"code": -32601, "message": "Method not found"})
         tool = p.get("toolCall", {}) if permission else p
         self.emit("permission" if permission else "question", id=rid, phase=self.phase, at=time.time(),
                   toolCallId=tool.get("toolCallId"), name=tool.get("name"), kind=tool.get("kind"),
-                  target=acp_target(tool) if permission else None)
+                  target=acp_target(tool) if permission else None, sessionId=p.get("sessionId"),
+                  session_mismatch=p.get("sessionId") != self.sid)
         choice, sent = None, False
         try:
-            require(self.sid and p["sessionId"] == self.sid, "foreign_request")
+            require(self.sid and p.get("sessionId") == self.sid, "foreign_request")
+            require(not self.terminal, "request_after_terminal")
             if permission:
                 identifier(tool["toolCallId"])
                 choices = [o["optionId"] for o in p["options"] if o["kind"] == "allow_once"]
@@ -144,10 +194,16 @@ class ACPClient:
 
     def update(self, u):
         kind = u["sessionUpdate"]
+        if self.terminal and kind == "tool_call_update":
+            return self.emit("late_tool", toolCallId=identifier(u["toolCallId"]), **acp_tool(u, probe_forbidden))
+        require(not self.terminal or kind != "tool_call", "activity_after_terminal")
         if kind == "agent_message_chunk":
             c = u["content"]
             require(c["type"] == "text" and isinstance(c["text"], str), "invalid_message")
-            self.emit("message", messageId=identifier(u["messageId"]), text=c["text"])
+            mid = u.get("messageId")
+            if self.terminal or not isinstance(mid, str) or not mid.strip():
+                return self.emit("unattributed", reason="归属未核", deliverable=False, text=c["text"])
+            self.emit("message", messageId=mid, text=c["text"])
         elif kind in ("tool_call", "tool_call_update"):
             require(u.get("status") in (None, "pending", "in_progress", "completed", "failed"), "unknown_tool_status")
             self.emit("tool", toolCallId=identifier(u["toolCallId"]), **acp_tool(u, probe_forbidden))
@@ -175,8 +231,10 @@ class ACPClient:
         if ref is not None:
             require(init["agentCapabilities"]["loadSession"] is True, "load_unsupported")
             self.sid = identifier(ref)
+            self.loading_after = self.received
             result = await self.rpc("session/load", sessionId=self.sid, **params)
             require(result["sessionId"] == self.sid, "load_mismatch")
+            self.loading_after = None
             self.emit("replay_done", count=self.replayed)
         else:
             result = await self.rpc("session/new", **params)
@@ -188,16 +246,19 @@ class ACPClient:
             result = await self.rpc("session/set_config_option", sessionId=self.sid, configId=key, value=value)
             expected[key] = value
             rows = options(result)
-            actual = {k: rows.get(k, {}).get("currentValue") for k in expected}
+            actual = {k: rows.get(k, {}).get("currentValue") for k in self.target}
             self.emit("config", id=self.serial, expected=expected.copy(), actual=actual)
-            require(actual == expected, "config_mismatch")
+            require(all(actual[k] == v for k, v in expected.items()), "config_mismatch")
             for name, chosen in expected.items():
                 if "options" in rows[name]:
                     require(chosen in [o["value"] for o in rows[name]["options"]], "unsupported_readback")
-        self.phase = "session/prompt"
+        self.configured_at = self.rx
 
     async def prompt(self, text):
-        require(self.phase == "session/prompt", "not_ready")
+        if self.configured_at is not None and self.first_prompt is None:
+            await self.drain_received()
+            self.phase = "session/prompt"
+        require(self.phase == "session/prompt" and not self.terminal, "not_ready")
         return await self.request("session/prompt", sessionId=self.sid, prompt=[dict(type="text", text=text)])
 
     async def run(self, req, prompt, ref=None):
@@ -209,6 +270,8 @@ class ACPClient:
             await self.prompt(prompt)
             while self.pending:
                 await self.receive()
+            self.terminal = True
+            await self.drain_received()
             summary = scan(self.events)["antigravity_meta"]["decision"]
         except (OSError, asyncio.TimeoutError, ValueError, KeyError, TypeError, AttributeError) as exc:
             reason = str(exc) if isinstance(exc, ProtocolError) else type(exc).__name__
