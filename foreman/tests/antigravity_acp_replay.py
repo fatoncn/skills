@@ -1,6 +1,7 @@
 """agy 1.5.30 精简帧。直接运行做测试，acp 参数启动 stdio 替身。"""
 import asyncio
 import contextlib
+import errno
 import io
 import json
 import os
@@ -548,6 +549,18 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(out.read_text(), (self.d / "ok.last.md").read_text())
         self.assertIn("rc=143", out.read_text())
 
+        def fail_rewrite(path, body):
+            if path == out and "rc=143" in body:
+                raise OSError(errno.ENOSPC, "out")
+            interrupt(path, body)
+        with patch.dict(os.environ, self.env, ACP_CASE="ok"), patch.object(bridge, "SELFTEST", True), patch.object(bridge, "write_out_file", fail_rewrite):
+            self.assertEqual(bridge.run_bridge(self.request("rewrite", out_path=str(out))), 143)
+        summary = json.loads((self.d / "rewrite.log").read_text().splitlines()[-1])["_foreman"]
+        self.assertEqual((summary["rc"], summary["rewrite_failed_targets"]), (143, ["out_path"]))
+        self.assertEqual((self.d / "rewrite.rc").read_text(), "143")
+        self.assertIn("rc=143", (self.d / "rewrite.last.md").read_text())
+        self.assertNotIn("rc=143", out.read_text())
+
     def test_tracking_gap(self):
         table = bridge.acp_processes
         def snapshot():
@@ -559,21 +572,56 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(json.loads((self.d / "slot.acp-cleanup.json").read_text())["state"], "unverified")
         self.check("blocked", 3)
 
+    def test_recheck(self):
+        root = dict(ppid=str(os.getpid()), pgid="55887", uid="501", comm="agy", start="Mon Dec 7 16:00:00 2026")
+        child = dict(root, ppid="55887", pgid="58172", comm="python")
+        prefix = self.req["slot_prefix"]
+        path = Path(prefix + ".acp-cleanup.json")
+        def blocked():
+            with self.assertRaisesRegex(RuntimeError, "人工核对"), contextlib.ExitStack() as stack:
+                bridge.reserve_acp(prefix, stack)
+        with patch.object(bridge, "acp_processes") as ps:
+            for fail in (False, True):
+                bridge.ACPFamily(path, "55887", {"55887": root}).save("residual")  # T:81
+                ps.return_value = {"55887": dict(root, ppid="1"), "58172": child}  # T:83
+                if fail:
+                    with patch.object(bridge, "write_json", side_effect=OSError(errno.ENOSPC, "ledger")) as write:
+                        blocked()
+                        self.assertEqual(write.call_count, 2)
+                else:
+                    blocked()
+                    self.assertIn("58172", json.loads(path.read_text())["members"])
+                ps.return_value = {"58172": dict(child, ppid="1")}  # T:84
+                blocked()
+                ps.return_value = {}
+                if fail:
+                    blocked()
+                else:
+                    with contextlib.ExitStack() as stack:
+                        bridge.reserve_acp(prefix, stack)
+                    self.assertFalse(path.exists())
+
     def test_family(self):
         root = dict(ppid=str(os.getpid()), pgid="55887", uid="501", comm="agy", start="Mon Dec 14 16:00:00 2026")
         child = dict(root, ppid="55887", pgid="58172", comm="python")
         orphan = dict(child, ppid="1")
         path = self.d / "slot.acp-cleanup.json"
-        for bad in ({"58172": dict(child, uid=501)}, {"58172": dict(child, start="")}, {"55887": {}}):
+        dates = ("Tue Dec 14", "Mon Dec  14", "Mon dec 14", "Mon Dec 07")
+        for bad in ({"58172": dict(child, uid=501)}, {"58172": dict(child, start="")}, {"55887": {}},
+                    *({"58172": dict(child, start=f"{day} 16:00:00 2026")} for day in dates)):
             bridge.ACPFamily(path, "55887", {"55887": root, **bad}).save("residual")
             self.check("bad", 3)
             self.assertTrue(path.exists())
         family = bridge.ACPFamily(path, "55887", {"55887": root, "58172": dict(child, start="Mon Dec 14 15:59:59 2026")})
         with patch.object(bridge, "acp_processes") as ps, patch.object(os, "kill") as kill:
             ps.return_value = {"55887": root, "58172": child, "55917": dict(root, ppid="55887"), "56150": dict(root, ppid="55917")}
+            ps.return_value["58172"] = dict(child, pgid="55887", comm="sh")
             self.assertEqual(family.sample(), ps.return_value.keys())  # T:82
+            ps.return_value["58172"] = child  # 同一间隔内 setsid + exec
             ps.return_value["55917"] = dict(root, ppid="55887", comm="sh")
             self.assertEqual(family.sample(), ps.return_value.keys())  # T:83，附加合法 exec
+            self.assertEqual(family.members["58172"], child)
+            self.assertFalse(family.unverified)
             ps.return_value = {"58172": orphan}
             self.assertEqual([family.sample() for _ in range(3)], [{"58172"}] * 3)  # T:84–86
             ps.return_value = {"42": orphan}  # 独立同名外来进程

@@ -310,7 +310,9 @@ class ACPFamily:
                 raise ValueError
             if not re.fullmatch(r"0|[1-9][0-9]*", row["uid"]) or not isinstance(row["comm"], str) or not row["comm"].strip():
                 raise ValueError
-            datetime.strptime(row["start"], "%a %b %d %H:%M:%S %Y")
+            start = datetime.strptime(row["start"], "%a %b %d %H:%M:%S %Y")
+            if row["start"] != f"{start:%a %b} {start.day} {start:%H:%M:%S %Y}":
+                raise ValueError
 
     def save(self, state):
         write_json(self.path, dict(state="unverified" if self.unverified else state, bridge_pid=self.bridge_pid, root=self.root, members=self.members))
@@ -331,11 +333,15 @@ class ACPFamily:
             if root["ppid"] != str(os.getpid()) or root["pgid"] != self.root:
                 raise ValueError("unverified root")
             self.members[self.root] = root
-        live, conflicts = set(), set()
+        live, conflicts, detached = set(), set(), set()
         for pid in self.members.keys() & rows.keys():
             old, cur = self.members[pid], rows[pid]
             if old["start"] != cur["start"]:
                 continue  # 新代次只能从当前祖先链重新认领
+            if (old["uid"] == cur["uid"] and cur["ppid"] != "1"
+                    and cur["comm"] != old["comm"] and cur["pgid"] != old["pgid"]):
+                detached.add(pid)  # 同次采样间隔 setsid + exec，等父进程身份核实
+                continue
             if (old["uid"] != cur["uid"] or cur["ppid"] not in (old["ppid"], "1")
                     or cur["pgid"] not in (old["pgid"], pid)
                     or (cur["comm"] != old["comm"] and (cur["ppid"] == "1" or cur["pgid"] != old["pgid"]))):
@@ -344,6 +350,13 @@ class ACPFamily:
                 continue
             live.add(pid)
             self.members[pid] = dict(cur, ppid=old["ppid"])  # 保留认领时的父链，托管后仍能校验根与桥
+        while confirmed := {p for p in detached if rows[p]["ppid"] in live}:
+            self.members.update({p: rows[p] for p in confirmed})
+            live.update(confirmed)
+            detached.difference_update(confirmed)
+        if detached:
+            self.unverified = True
+            conflicts.update(detached)
         while new := {p for p, row in rows.items() if row["ppid"] in live} - live - conflicts:
             self.members.update({p: rows[p] for p in new})
             live.update(new)
@@ -368,16 +381,26 @@ def reserve_acp(prefix, stack):
         if limit == 1:
             slot = fd
     record = pathlib.Path(prefix + ".acp-cleanup.json")
+    checking = record.with_suffix(".checking")
+    if checking.exists():
+        raise RuntimeError(f"ACP 清理复查中断，请人工核对 {checking}")
     if record.exists():
         try:
             old = json.loads(record.read_text())
             family = ACPFamily(record, old["root"], old["members"])
             family.validate(old["bridge_pid"])
-            if old["state"] != "residual" or family.sample(state="residual") is not False or family.unverified:
+            if old["state"] != "residual":
                 raise ValueError
-            record.unlink()
+            family.path = record.rename(checking)  # 先持久封住旧快照，写入失败或桥退出都不能自动放行
+            live = family.sample(state="residual")
+            if live is None or family.unverified:
+                raise ValueError
+            if live:
+                checking.rename(record)
+                raise ValueError
+            checking.unlink()
         except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError):
-            raise RuntimeError(f"ACP 清理未核清，请人工核对 {record}")
+            raise RuntimeError(f"ACP 清理未核清，请人工核对 {checking if checking.exists() else record}")
     return slot, record
 
 
@@ -538,11 +561,18 @@ async def run_acp(req, stem, jsonl, stderr_path, stack, stop):
     body = meta["messages"].get(mid, {}).get("text", "")
     note = f"请人工核对 {family.path}" if cleanup else ""
 
-    def deliver():
+    rewrite_failed = []
+    def deliver(rewrite=False):
         text = f"## foreman：ACP 本轮失败（rc={rc} {reason}）\n{note}\n\n" + body if rc else body
-        write_out_file(pathlib.Path(req["last_path"]), text)
-        if req.get("out_path") and reason != "out_copy_failed":
-            write_out_file(pathlib.Path(req["out_path"]), text)
+        for target in ("last_path", "out_path"):
+            if target == "out_path" and (not req.get(target) or reason == "out_copy_failed"):
+                continue
+            try:
+                write_out_file(pathlib.Path(req[target]), text)
+            except OSError:
+                if not rewrite:
+                    raise
+                rewrite_failed.append(target)
 
     try:
         deliver()
@@ -553,10 +583,9 @@ async def run_acp(req, stem, jsonl, stderr_path, stack, stop):
     if stop.is_set() and rc != 143:
         rc, reason, stage = 143, "interrupted", "delivery"
     if stage == "delivery":
-        with suppress(OSError):
-            deliver()
+        deliver(rewrite=True)
     client.log(_foreman=dict(type="turn_summary", rc=rc, reason=reason, phase=client.phase, prompt_ready=ready,
-                             failure_phase=stage if rc else None,
+                             failure_phase=stage if rc else None, rewrite_failed_targets=rewrite_failed,
                              pending=list(client.pending), unknown=dict(client.unknown), raw_rc=proc.returncode if proc else None,
                              usage_basis="per_prompt", messageId=mid, cleanup_unverified=cleanup, ended_at=now_iso()))
     write_out_file(pathlib.Path(str(stem) + ".rc"), str(rc))
