@@ -12,7 +12,7 @@ agy 的退出码不透传：成功只看 result 事件，再按 claude 桥的 rc
 from __future__ import annotations
 
 import asyncio
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 import fcntl
 import json
 import os
@@ -296,24 +296,58 @@ def acp_processes():
 class ACPFamily:
     def __init__(self, path, root, members):
         self.path, self.root, self.members = path, root, members
+        self.unverified, self.bridge_pid = False, os.getpid()
+
+    def validate(self, bridge):
+        if type(bridge) is not int or bridge <= 1 or not isinstance(self.members, dict):
+            raise ValueError
+        self.bridge_pid = bridge
+        root = self.members[self.root]
+        if root["ppid"] != str(bridge) or root["pgid"] != self.root:
+            raise ValueError
+        for pid, row in self.members.items():
+            if not all(re.fullmatch(r"[1-9][0-9]*", v) for v in (pid, row["ppid"], row["pgid"])) or pid == "1":
+                raise ValueError
+            if not re.fullmatch(r"0|[1-9][0-9]*", row["uid"]) or not isinstance(row["comm"], str) or not row["comm"].strip():
+                raise ValueError
+            datetime.strptime(row["start"], "%a %b %d %H:%M:%S %Y")
 
     def save(self, state):
-        write_json(self.path, dict(state=state, bridge_pid=os.getpid(), root=self.root, members=self.members))
+        write_json(self.path, dict(state="unverified" if self.unverified else state, bridge_pid=self.bridge_pid, root=self.root, members=self.members))
 
     def sample(self, sig=None, state="tracking"):
+        try:
+            return self._sample(sig, state)
+        except Exception:
+            self.unverified = True  # 丢失的祖先链无法用下一张空快照补证
+            with suppress(OSError):
+                self.save("unverified")  # 本次返回 None，回收循环重查后再发信号
+
+    def _sample(self, sig, state):
         rows = acp_processes()
-        before = len(self.members)
+        before = self.members.copy()
         if not before:
             root = rows[self.root]
             if root["ppid"] != str(os.getpid()) or root["pgid"] != self.root:
                 raise ValueError("unverified root")
             self.members[self.root] = root
-        live = {p for p, old in self.members.items() if p in rows and rows[p]["start"] == old["start"]
-                and rows[p]["uid"] == old["uid"]}
-        while new := {p for p, row in rows.items() if row["ppid"] in live} - self.members.keys():
+        live, conflicts = set(), set()
+        for pid in self.members.keys() & rows.keys():
+            old, cur = self.members[pid], rows[pid]
+            if old["start"] != cur["start"]:
+                continue  # 新代次只能从当前祖先链重新认领
+            if (old["uid"] != cur["uid"] or cur["ppid"] not in (old["ppid"], "1")
+                    or cur["pgid"] not in (old["pgid"], pid)
+                    or (cur["comm"] != old["comm"] and (cur["ppid"] == "1" or cur["pgid"] != old["pgid"]))):
+                self.unverified = True
+                conflicts.add(pid)
+                continue
+            live.add(pid)
+            self.members[pid] = dict(cur, ppid=old["ppid"])  # 保留认领时的父链，托管后仍能校验根与桥
+        while new := {p for p, row in rows.items() if row["ppid"] in live} - live - conflicts:
             self.members.update({p: rows[p] for p in new})
             live.update(new)
-        if len(self.members) != before:
+        if self.members != before or conflicts:
             self.save(state)
         if sig:
             for pid in live:  # 仅发给刚核过的成员，不对可能混入其他进程的组广播
@@ -338,7 +372,8 @@ def reserve_acp(prefix, stack):
         try:
             old = json.loads(record.read_text())
             family = ACPFamily(record, old["root"], old["members"])
-            if old["state"] != "residual" or family.root not in family.members or family.sample(state="residual"):
+            family.validate(old["bridge_pid"])
+            if old["state"] != "residual" or family.sample(state="residual") is not False or family.unverified:
                 raise ValueError
             record.unlink()
         except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError):
@@ -381,9 +416,13 @@ async def reap_acp(client, family, proc, reader, stop):
             client.emit("reap", signal=sig.name)
         while True:
             live = family.sample(sig)
-            sig = None
-            if not live and proc.returncode is not None and reader.done():
-                family.path.unlink()
+            if live is not None:
+                sig = None
+            if live is False and proc.returncode is not None and reader.done():
+                if family.unverified:
+                    family.save("unverified")
+                else:
+                    family.path.unlink()
                 await client.drain_received()
                 return forced
             if time.monotonic() >= closed + seconds * scale:
@@ -404,7 +443,13 @@ async def run_acp(req, stem, jsonl, stderr_path, stack, stop):
         if event.get("acp") == "tool" and event.get("status") in ("pending", "in_progress"):
             family.sample()
 
+    def check_startup():
+        nonlocal down
+        down = engine_failure(None, stderr_path.read_text(errors="replace"), True, False)[0]
+        require(not down, down)
+
     client = ACPClient(None, None, record_event)
+    client.check_startup = check_startup
     ref = req.get("conversation_id") or None
     client.stopped = stop.is_set
     client.begin(req, ref)
@@ -436,16 +481,14 @@ async def run_acp(req, stem, jsonl, stderr_path, stack, stop):
         client.reader, client.writer = proc.stdout, proc.stdin
         reader = asyncio.create_task(client.read())
         family = ACPFamily(record, str(proc.pid), {})
-        family.save("tracking")
         family.sample()
+        require(not family.unverified, "tracking_interrupted")
         write_slot(slot, bridge_pid=os.getpid(), agy_pid=proc.pid)
         asyncio.get_running_loop().call_later(LAUNCH_WAIT, lock.close)
         job = asyncio.create_task(client.exchange(req, prompt, ref))
-        while not stop.is_set():
-            if client.first_prompt is None:
-                down = engine_failure(None, stderr_path.read_text(errors="replace"), True, False)[0]
-                if down:
-                    break
+        while not stop.is_set() and not family.unverified:
+            if client.first_prompt is None and not down:
+                check_startup()
             if job.done():
                 await job
                 break
@@ -467,7 +510,8 @@ async def run_acp(req, stem, jsonl, stderr_path, stack, stop):
             except Exception as exc:
                 proc.stdin.close()
                 if family.path.exists():
-                    family.save("unverified")
+                    with suppress(OSError):  # 仍不可写时保留原有 spawning/tracking 阻断
+                        family.save("unverified")
                 failure = failure or type(exc).__name__
                 client.emit("cleanup_error", reason=type(exc).__name__)
             reader.cancel()
@@ -486,22 +530,33 @@ async def run_acp(req, stem, jsonl, stderr_path, stack, stop):
         rc, reason = 4, down
     if stop.is_set():
         rc, reason = 143, "interrupted"
-    cleanup = bool(family and family.path.exists())
+    cleanup = bool(family and (family.unverified or family.path.exists()))
     if cleanup and rc != 143:
         rc, reason = 1, "cleanup_unverified"
+    stage = "cleanup" if forced or cleanup else "protocol"
     mid = decision.get("messageId")
     body = meta["messages"].get(mid, {}).get("text", "")
-    if rc:
-        note = f"请人工核对 {family.path}" if cleanup else ""
-        body = f"## foreman：ACP 本轮失败（rc={rc} {reason}）\n{note}\n\n" + body
+    note = f"请人工核对 {family.path}" if cleanup else ""
+
+    def deliver():
+        text = f"## foreman：ACP 本轮失败（rc={rc} {reason}）\n{note}\n\n" + body if rc else body
+        write_out_file(pathlib.Path(req["last_path"]), text)
+        if req.get("out_path") and reason != "out_copy_failed":
+            write_out_file(pathlib.Path(req["out_path"]), text)
+
     try:
-        write_out_file(pathlib.Path(req["last_path"]), body)
-        if req.get("out_path"):
-            write_out_file(pathlib.Path(req["out_path"]), body)
+        deliver()
     except OSError:
         if rc == 0:
-            rc, reason = 1, "out_copy_failed"
+            rc, reason, stage = 1, "out_copy_failed", "delivery"
+    stop.sealed = True  # 交付写完才封口，已接受的 TERM 必须重写交付再发布唯一终态
+    if stop.is_set() and rc != 143:
+        rc, reason, stage = 143, "interrupted", "delivery"
+    if stage == "delivery":
+        with suppress(OSError):
+            deliver()
     client.log(_foreman=dict(type="turn_summary", rc=rc, reason=reason, phase=client.phase, prompt_ready=ready,
+                             failure_phase=stage if rc else None,
                              pending=list(client.pending), unknown=dict(client.unknown), raw_rc=proc.returncode if proc else None,
                              usage_basis="per_prompt", messageId=mid, cleanup_unverified=cleanup, ended_at=now_iso()))
     write_out_file(pathlib.Path(str(stem) + ".rc"), str(rc))
@@ -516,10 +571,10 @@ def run_bridge(request_path: pathlib.Path) -> int:
     if req.get("transport") == "acp":
         with ExitStack() as stack:
             stop = threading.Event()
-            stop.when = None
+            stop.when, stop.sealed = None, False
 
             def interrupt(*_):
-                if stop.when is None:
+                if stop.when is None and not stop.sealed:
                     stop.when = time.monotonic()
                     stop.set()
 

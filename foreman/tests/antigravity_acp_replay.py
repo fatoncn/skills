@@ -84,6 +84,8 @@ def server(case, load):
     if case == "unsupported":
         return
     m = read("session/load" if load else "session/new")
+    if case == "fast_auth":
+        print("Authentication required", file=sys.stderr, flush=True)
     assert m["params"] == dict(cwd=os.getcwd(), mcpServers=[], **({"sessionId": "s"} if load else {}))
     if load:
         if case == "foreign_history":
@@ -507,6 +509,7 @@ class Lifecycle(unittest.TestCase):
 
     def test_orphan(self):
         events = self.check("orphan", 1)
+        self.assertEqual(self.summary["failure_phase"], "cleanup")
         self.assertEqual([e["signal"] for e in events if "signal" in e], ["SIGTERM", "SIGKILL"])
         self.assertNotIn((self.d / "child").read_text(), bridge.acp_processes())
         self.assertFalse((self.d / "slot.acp-cleanup.json").exists())
@@ -527,6 +530,61 @@ class Lifecycle(unittest.TestCase):
             time.sleep(.1)
         self.check("clear", 0)
         self.assertFalse(record.exists())
+
+    def test_delivery(self):
+        self.check("fast_auth", 4)
+        self.assertEqual((self.summary["failure_phase"], self.summary["prompt_ready"]), ("protocol", False))
+        self.check("bad", 1, out_path=str(self.d / "absent/out"))
+        self.assertEqual((self.summary["failure_phase"], self.summary["phase"]), ("delivery", "session/prompt"))
+        write, out = bridge.write_out_file, self.d / "out"
+        def interrupt(path, body):
+            write(path, body)
+            if path == out and "rc=143" not in body:
+                os.kill(os.getpid(), signal.SIGTERM)
+        with patch.dict(os.environ, self.env, ACP_CASE="ok"), patch.object(bridge, "SELFTEST", True), patch.object(bridge, "write_out_file", interrupt):
+            self.assertEqual(bridge.run_bridge(self.request("ok", out_path=str(out))), 143)
+        self.assertEqual(json.loads((self.d / "ok.log").read_text().splitlines()[-1])["_foreman"]["rc"], 143)
+        self.assertEqual((self.d / "ok.rc").read_text(), "143")
+        self.assertEqual(out.read_text(), (self.d / "ok.last.md").read_text())
+        self.assertIn("rc=143", out.read_text())
+
+    def test_tracking_gap(self):
+        table = bridge.acp_processes
+        def snapshot():
+            if ps.call_count == 2:
+                raise subprocess.TimeoutExpired("ps", 1)
+            return table() if ps.call_count == 1 else {"58172": dict(ppid="1", pgid="58172", comm="python")}
+        with patch.dict(os.environ, self.env, ACP_CASE="ok"), patch.object(bridge, "SELFTEST", True), patch.object(bridge, "acp_processes", side_effect=snapshot) as ps:
+            self.assertEqual(bridge.run_bridge(self.request("gap")), 1)
+        self.assertEqual(json.loads((self.d / "slot.acp-cleanup.json").read_text())["state"], "unverified")
+        self.check("blocked", 3)
+
+    def test_family(self):
+        root = dict(ppid=str(os.getpid()), pgid="55887", uid="501", comm="agy", start="Mon Dec 14 16:00:00 2026")
+        child = dict(root, ppid="55887", pgid="58172", comm="python")
+        orphan = dict(child, ppid="1")
+        path = self.d / "slot.acp-cleanup.json"
+        for bad in ({"58172": dict(child, uid=501)}, {"58172": dict(child, start="")}, {"55887": {}}):
+            bridge.ACPFamily(path, "55887", {"55887": root, **bad}).save("residual")
+            self.check("bad", 3)
+            self.assertTrue(path.exists())
+        family = bridge.ACPFamily(path, "55887", {"55887": root, "58172": dict(child, start="Mon Dec 14 15:59:59 2026")})
+        with patch.object(bridge, "acp_processes") as ps, patch.object(os, "kill") as kill:
+            ps.return_value = {"55887": root, "58172": child, "55917": dict(root, ppid="55887"), "56150": dict(root, ppid="55917")}
+            self.assertEqual(family.sample(), ps.return_value.keys())  # T:82
+            ps.return_value["55917"] = dict(root, ppid="55887", comm="sh")
+            self.assertEqual(family.sample(), ps.return_value.keys())  # T:83，附加合法 exec
+            ps.return_value = {"58172": orphan}
+            self.assertEqual([family.sample() for _ in range(3)], [{"58172"}] * 3)  # T:84–86
+            ps.return_value = {"42": orphan}  # 独立同名外来进程
+            self.assertFalse(family.sample(signal.SIGTERM))
+            ps.return_value = {"58172": orphan}
+            family.sample(signal.SIGTERM)
+            kill.assert_called_once_with(58172, signal.SIGTERM)
+            ps.return_value = {"58172": dict(orphan, comm="other", pgid="42")}
+            family.sample(signal.SIGKILL)
+            self.assertEqual(kill.call_count, 1)
+            self.assertEqual(json.loads(path.read_text())["state"], "unverified")
 
     def test_identity(self):
         rows = bridge.acp_processes()

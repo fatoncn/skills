@@ -362,6 +362,13 @@ PY2
   else bad "并发预检被拒后票上留下了轮次"; fi
   kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; rm -f "$steer_dir"/run-97.*
 
+  local acp_probe=(env FOREMAN_SELFTEST_ACP=1 "${run_agy[@]}" --thread agy-gate --full-access "测试同意")
+  { python3 -c 'import fcntl; fcntl.flock(8, fcntl.LOCK_EX)' 8>&8
+    agy_expect_reject "ACP 预检命中实际槽锁" "ACP 并发已满" "${acp_probe[@]}"
+  } 8>"$FOREMAN_HOME/antigravity.slot.0"
+  printf '{"state":"unverified"}' > "$FOREMAN_HOME/antigravity.slot.acp-cleanup.json"
+  agy_expect_reject "ACP 预检命中异常账本" "请人工核对" "${acp_probe[@]}"
+  rm -f "$FOREMAN_HOME/antigravity.slot.acp-cleanup.json"
   # N=3：两个在跑时第 3 个放行，三个在跑时第 4 个被拒且不分配轮号；超过 3 的配置明确报错
   python3 - "$cfg" <<'PY2'
 import pathlib, sys

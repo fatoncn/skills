@@ -54,6 +54,7 @@ class ACPClient:
         self.terminal = self.early_text = self.cancelling = False
         self.rpc_message = ""
         self.stopped = lambda: False
+        self.check_startup = lambda: None
         self.results = {}  # 同步 RPC 取走结果后，replies 只保留本轮去重摘要
 
     def log(self, **event):
@@ -286,6 +287,7 @@ class ACPClient:
     async def prompt(self, text):
         if self.configured_at is not None and self.first_prompt is None:
             await self.drain_received()
+            self.check_startup()
             self.phase = "session/prompt"
         require(self.phase == "session/prompt" and not self.terminal and not self.stopped(), "not_ready")
         return await self.request("session/prompt", sessionId=self.sid, prompt=[dict(type="text", text=text)])
