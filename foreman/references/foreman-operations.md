@@ -205,7 +205,9 @@ HEAD 已进入 `origin/<base>` 时一律按「无新提交」判断，跳过 PR 
 
 ## antigravity（反重力）beta 引擎
 
-Google Antigravity 官方 CLI `agy` 的接入，五个角色（`implement`、`mechanical`、`review`、`research`、`accept`）和 `foreman review --engine antigravity` 均可用。行为依据包括 2026-12-01 和 2026-12-02 在本机对 agy 1.5.20 的实测（见 CHANGELOG 1.5.45 / 1.5.47 / 1.5.49）。2026-12-03 升级至 agy 1.5.22 后，经 foreman 复验通过单跑、联网命令和两种三路并发（三个新会话、一个续跑加两个新会话）。启动锁按序放行，满三路时第四轮被拒。release 和续跑 1.5.20 建立的会话也通过。
+Google Antigravity 官方 CLI `agy` 的接入，五个角色（`implement`、`mechanical`、`review`、`research`、`accept`）和 `foreman review --engine antigravity` 均可用。此前已在本机实测 agy 1.5.20，并于 2026-12-03 在 1.5.22 上复验通过。
+
+2026-12-14 经 foreman 1.5.50 在 agy 1.5.30 上复验，带联网命令的单跑返回 rc 0。三路并发（一个续跑加两个新会话）时，启动锁按序放行，满三路后第四轮被拒，前三轮均自然结束（rc 0）。`release` 约 1.3 秒返回，agy 进程约 1 秒内消失，被中止的轮次返回 rc 143。1.5.22 建立的会话在 1.5.30 上续跑成功，上下文保留。
 
 **怎么用**
 
@@ -218,7 +220,7 @@ Google Antigravity 官方 CLI `agy` 的接入，五个角色（`implement`、`me
 - **命令与确认**：foreman 每轮传 `--dangerously-skip-permissions`，所有需要确认的动作自动放行。实测命令能联网、能读沙箱外的配置（例如 `~/.codex`）；改文件不受目录限制，边界完全靠本轮说明。不要读取或输出任何凭证或密钥的值。安全审查（monitor）仍给出风险判断，但不会挡住执行。
   - 背景：1.5.48 之前不带这个参数时，命令在沙箱里，出沙箱需要人工确认；无人值守时会整轮取消。
 - **`--writable` 放开**：登记方式与 codex / claude 一致（写进 `request.json`、事件流首行标记和本轮位置说明），`report` 照常把它当作内部目录（不标越界，不混入代码改动列表）。
-- 模型来自 `[roles.<角色>.antigravity] model`，配置里写完整模型名。默认模板为 implement 配了 `gemini-4-neon-high`。在 `run` 和 `review` 中，`--model` 可以用下表的简写，也可以直接给完整名。本账号的 `agy models` 已在 1.5.20 和 1.5.22 上核实下表。
+- 模型来自 `[roles.<角色>.antigravity] model`，配置里写完整模型名。默认模板为 implement 配了 `gemini-4-neon-high`。在 `run` 和 `review` 中，`--model` 可以用下表的简写，也可以直接给完整名。本账号的 `agy models` 已在 1.5.20、1.5.22 和 1.5.30 上核实下表。1.5.30 上这三个模型族均无 `max` 档。
 
   | 简写 | 模型族 | 可用档位 |
   |---|---|---|
@@ -232,13 +234,13 @@ Google Antigravity 官方 CLI `agy` 的接入，五个角色（`implement`、`me
 
   模型同意按去掉档位后缀的模型族比较，简写和完整名规则相同。换族或角色未配反重力模型时，每轮都须带 `--model-consent "<用户原话>"`。同族换档免模型同意。
 - **改文件不限目录，必须有用户同意原话**：agy 没法把写入限制在工作目录内。`run` 二选一：本次 `run --full-access "<原话>"`，或本机 `[engines.antigravity] full_access_consent = "<原话>"`；`review` 不接 `--full-access`，必须先配本机 `[engines.antigravity] full_access_consent`。`[roles.<名>].full_access = true` 不算（它只对 codex 生效）。同意原话写进 `run-N.full-access` / `review-N.full-access`，`status` 显示 `!FULL`，`report` 横幅展示原话。仓库模板不预置同意。
-- **并发：最多 N 个，启动串行、运行并发**。`[engines.antigravity] concurrency` 取 1-3（缺省 1；实测只覆盖到 3，超过直接报错）。已知 bug google-antigravity/antigravity-cli#1884：agy 启动时会恢复别的会话，并发启动 `agy -p` 可能接管别的进程正在跑的会话、失控扣额度。桥的做法：
+- **并发：最多 N 个，启动串行、运行并发**。`[engines.antigravity] concurrency` 取 1-3（缺省 1；实测只覆盖到 3，超过直接报错）。为防范旧版 agy 启动时恢复无关会话（google-antigravity/antigravity-cli#1884），桥保留以下措施。
   - **槽位**：`$FOREMAN_HOME/antigravity.slot.<i>` 加 flock(LOCK_NB)，逐个尝试，都占满就判 rc 3「并发已满」（不排队）；槽位文件登记桥 pid 和 agy pid，持有者已死的槽位不算占用（flock 随进程释放，登记按过期处理）。
   - **启动锁** `$FOREMAN_HOME/antigravity.launch.lock`（带上限的阻塞锁）：持有到 init 事件出现、agy 退出或最多 15 秒。锁内先查有没有**外来 agy 进程**（`ps` 的可执行文件路径含 `/antigravity-cli/`，只认可执行文件、不认命令行里提到该路径；不在任何有效槽位登记里、祖先也不在登记里的才算外来，用户自己开的交互式 agy 就是），有就拒绝（rc 3）并提示先关掉；再启动 agy、**立刻**把 agy pid 登记进本槽位。这样同秒启动、日志撞名（`cli-<秒>.log`）和 #1956 的竞争都被串行化挡掉。
   - `run` 与 `review` 另有一道友好预检（`status` 末行显示 antigravity 并发 / 上限 N），被拒时不分配轮号。
-  - **残留风险**：foreman 轮次运行期间，**不要自己启动 agy**（#1884 原帖那种形态：交互式 agy 在跑时再起 `agy -p`，或反过来）。foreman 只能在派发时拦住先开着的 agy，拦不住后开的。并发刷新 token 时还可能删掉 Keychain 里的凭据（#1959、#2030），表现为被登出，重新登录即可。1.5.22 复验未见会话接管，样本仍小，上述四个上游并发问题仍未修复。在 `status` / report 里留意会话 id 不一致、轮数或用量异常放大。
+  - **残留风险**。1.5.24 修复了 print 和交互模式启动时恢复无关会话的问题（#1884 的主要形态），1.5.28 将修复扩展到 ACP。对**正在运行**的会话显式续跑或分叉仍会取消原轮（#2159，1.5.30 有复现）。多进程刷新凭据时仍有登录失效的报告（#1959、#2380）。foreman 轮次运行期间，**不要自己启动 agy**。
 - **失败自动重试**：只在本次尝试**还没出现 init 事件**时、只对瞬时原因重试——`Eligibility check failed`（含 5xx、EOF）、空 conversation id、`initialized by another opener`。最多重试 2 次，间隔 30 秒、60 秒；等待期间只占槽位、不占启动锁，SIGTERM 能打断（rc 143、不再重试）；每次重试重新拿启动锁、重查外来进程，续跑的重试带同一个 `--conversation`。**不重试**：认证失败、额度用尽、无效模型 / 档位、软拒绝、已经开跑之后的任何失败。事件流里每次尝试留 `_foreman` 的 `attempt` / `retry` 记录，被重试掉的那次失败不计入报告阻塞项；不用 `AGY_ERROR` 的 `retryable` 决定是否重试（#1018：额度用尽时它也是 true）。
-- **额度查询**。agy 1.5.22 起可运行 `agy usage --json`，不建会话，实测约 6 秒返回。`command.data.groups[]` 分为 `Gemini Models` 和 `Claude and GPT models` 两组。每组的 `buckets[]` 包含多个额度窗口，实测每组两个。每个窗口各有自己的 `remaining_fraction`（0–1）和 `reset_time`（UTC ISO 8601）。2026-12-03 在一轮运行期间查询一次，该轮未受影响，仅此一个样本。foreman 本身不调用它。
+- **额度查询**。agy 1.5.22 起可运行 `agy usage --json`，不建会话。1.5.22 实测约 6 秒返回，`Gemini Models` 和 `Claude and GPT models` 两组各有两个额度窗口，`reset_time` 为 UTC ISO 8601 时间。1.5.30 仍按 `command.data.groups[].buckets[]` 返回额度窗口。本次样本中每个窗口都有 `remaining_fraction`（0–1）。1.5.28 起官方说明该字段可能缺省，读取方要容忍缺失。2026-12-14 在一轮运行期间查询一次，该轮未受影响。foreman 本身不调用它。
 - **rc 4（引擎不可用）**：认证失败、额度用尽、瞬时原因重试用尽。`status` 显示 ENGINE_DOWN，`report` 顶部出 `ENGINE_DOWN` 横幅。认证失败有部分实测样本（空 profile 下 `Authentication required` / `authentication timed out`，和真实 token 过期可能不同）；无终端时 agy 会在 `Authentication required` 之后干等 60 秒，桥见到这行就立即结束 agy 进程组、不再空等。额度用尽按文档和 issue 里的文本判（`RESOURCE_EXHAUSTED` / `Individual quota reached` / `credits balance is too low`），**未实测**，命中不了的照旧判 rc 1。
 - 成功只看 agy 的 `result` 事件：`status == SUCCESS`、无 `denied_actions`、`conversation_id` 与 `response` 非空，**不看 agy 退出码**。rc 映射：0 成功；1 agy 跑了但失败（含软拒绝、print_timeout、被中断、无 result）；3 未开跑（槽位已满 / 等启动锁超时 / 外来 agy 进程 / 同意 / 找不到 agy / 续跑返回的 id 与请求不一致 / 有 init 但 conversation_id 为空）；6 最后一条消息缺报告标记（与 claude 一致）；143 被 foreman 超时或终止（桥收到 SIGTERM / SIGHUP 后向 agy 进程组发 SIGTERM，宽限期后 SIGKILL；foreman 超时或终止时不留孤儿）。antigravity 轮次一律用 `--detach` 派发；rc 4 = 引擎不可用（认证 / 额度 / 开跑前的瞬时原因重试用尽；没有 init 时的空 conversation_id 会先重试，用尽后判 rc 4）。重试等待（30 秒 + 60 秒）计入 `--timeout`：`--timeout` 给得太紧时可能在等待中被终止，判 rc 143。
 - 续跑：线程 id 就是 `conversation_id`，下一轮自动带 `--conversation`；`usage` / `num_turns` 是整段会话的累计值，报告里标「会话累计」。已经进入 agy 会话的轮次，被 release 或超时中断后也计入累计 `num_turns`。实测 S3 成功时为 1，下一轮被 release 后为 2，再续跑一轮为 3。等待启动锁时就被停掉的轮次尚未启动 agy，没有进入会话，不计数。每轮都会重新带上角色文件与批次背景（agy 没有 system prompt 参数，拼在 prompt 前面）。
