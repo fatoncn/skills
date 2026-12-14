@@ -26,6 +26,7 @@ SKILL_DIR="$(cd "$(dirname "$_foreman_self")/.." && pwd)"
 unset _foreman_self _foreman_link_dir
 SCRIPT_PATH="$SKILL_DIR/scripts/foreman.sh"
 ASSETS_DIR="$SKILL_DIR/assets"
+PY_MAIL="$SKILL_DIR/scripts/turn_mail.py"
 PY_APPSERVER="$SKILL_DIR/scripts/codex_appserver.py"
 PY_CLAUDE="$SKILL_DIR/scripts/claude_code.py"
 PY_ANTIGRAVITY="$SKILL_DIR/scripts/antigravity.py"
@@ -1971,11 +1972,6 @@ EOF
 
 # ---------- 提问 / 回答 ----------
 
-pending_question_file() {  # <issue> → 最近一个待答的 questions 文件路径（无则空）
-  local dir; dir="$(issue_dir "$1")"
-  ls -t "$dir"/run-*.questions.json "$dir"/review-*.questions.json 2>/dev/null | head -1 || true
-}
-
 cmd_questions() {
   init_repo_context; require_project
   local ids=("$@") id f
@@ -1986,18 +1982,10 @@ EOF
   fi
   local any=0
   for id in ${ids[@]+"${ids[@]}"}; do
-    f="$(pending_question_file "$id")"; [ -n "$f" ] || continue
+    f="$(python3 "$PY_MAIL" questions "$(issue_dir "$id")")"
+    [ -n "$f" ] || continue
     any=1
-    echo "########## $id  $(basename "$f") ##########"
-    python3 - "$f" <<'PY'
-import json, sys, time
-d = json.load(open(sys.argv[1]))
-print(f"asked {time.strftime('%H:%M:%S', time.localtime(d.get('askedAt', 0)/1000))}  blocking={d.get('isBlocking')}  timeout={d.get('timeoutSeconds')}s")
-for q in d.get("questions") or []:
-    print(f"  [{q.get('id')}] {q.get('header','')}: {q.get('question')}")
-    for o in q.get("options") or []:
-        print(f"       - {o.get('label')}: {o.get('description')}")
-PY
+    echo "$f"
   done
   [ "$any" -eq 1 ] || echo "（没有待回答的提问）"
 }
@@ -2025,7 +2013,10 @@ cmd_steer() {
   fi
   init_repo_context; require_project; require_issue "$issue"
   local dir thread_engine; dir="$(issue_dir "$issue")"; thread_engine="$(thread_get "$issue" "$tname" engine)"
-  [ "$thread_engine" != "antigravity" ] || die "steer: antigravity（beta）不支持 steer：当前轮无法注入，把要补充的内容写进下一轮 run 的任务书"
+  if [ "$thread_engine" = antigravity ]; then
+    python3 "$PY_MAIL" steer "$dir" "$tname" "$text" "$file" "$from"
+    return
+  fi
   if [ "$thread_engine" = "claude" ]; then
     [ -z "$from" ] || die "claude 引擎没有当前轮注入；--from-queue 只用于 codex 常驻执行体"
     [ -z "$file" ] || text="$(cat "$file")"
@@ -2065,29 +2056,23 @@ PY2
 }
 
 cmd_answer() {
-  local issue="" qid="" file="" text=""
+  local issue="" qid="" file="" text="" thread="" cancel=""
   while [ $# -gt 0 ]; do
     case "$1" in
+      --cancel) cancel=1; shift ;;
+      --thread) thread="$2"; shift 2 ;;
       --qid) qid="$2"; shift 2 ;;
       --file) file="$2"; shift 2 ;;
       -*) die "answer: 未知参数 $1" ;;
       *) if [ -z "$issue" ]; then issue="$1"; else text="${text:+$text }$1"; fi; shift ;;
     esac
   done
-  [ -n "$issue" ] || die "用法: foreman answer <票 id> [--qid <id>] (<回答文本> | --file <f>)"
+  [ -n "$issue" ] || die "用法: foreman answer <票 id> [--thread <名>] [--qid <id>] (<回答文本> | --file <f> | --cancel)"
   init_repo_context; require_project; require_issue "$issue"
   [ -n "$file" ] && text="$(cat "$file")"
-  [ -n "$text" ] || die "answer: 回答不能为空"
-  local qf; qf="$(pending_question_file "$issue")"
-  [ -n "$qf" ] || die "$issue 没有待回答的提问（foreman questions 看）"
-  local af="${qf%.questions.json}.answer.json"
-  python3 - "$af" "$qid" "$text" <<'PY'
-import json, sys
-path, qid, text = sys.argv[1:4]
-payload = {"answers": {qid: [text]}} if qid else {"all": text}
-json.dump(payload, open(path, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
-PY
-  echo "已写入 ${af}，执行体最多 ${FOREMAN_QUESTION_POLL:-2}s 内会读到并继续"
+  [ -n "$text$cancel" ] || die "answer: 回答不能为空"
+  [ -z "$cancel" ] || [ -z "$text$file" ] || die "--cancel 不接回答文本"
+  python3 "$PY_MAIL" answer "$(issue_dir "$issue")" "$thread" "$qid" "$text" "$cancel"
 }
 
 # ---------- report / tail / diff / check ----------
@@ -2686,8 +2671,7 @@ EOF
       if [ "$eng" = "claude" ] && find "$(issue_dir "$id")/hold-${tn:-implement}/steer" -maxdepth 1 -name 'claude-*.json' -type f -print -quit 2>/dev/null | grep -q .; then role="$role+NEXT"; fi
       local model_detail=""
       if [ "$eng" = antigravity ] && [ -f "$f.request.json" ]; then
-        model_detail="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("model") or "")' "$f.request.json" 2>/dev/null || true)"
-        model_detail="${model_detail:+  model=$model_detail}"
+        model_detail="$(python3 "$PY_MAIL" status "$f" "$st" 2>/dev/null || true)"
         if [ "$st" = RUNNING ] && [ -f "$f.reaping" ]; then model_detail="$model_detail  正在回收"; fi
       fi
       case "$st" in
@@ -3539,7 +3523,7 @@ foreman <command>            执行器: codex（默认，app-server）| claude�
                            口径变化默认立刻通知并用 tail 确认方向；已排队的 run 想立即生效用 --from-queue N
                            turn 已结束则转为新排队轮次，30 秒内等回执；默认线程 implement
   questions [<id>...]      执行者向编排者提的、还没回答的问题
-  answer <id> [--qid q] <文本>|--file f
+  answer <id> [--thread <名>] [--qid q] <文本>|--file f|--cancel（仅 ACP）
                            回答执行者的提问（超过 codex.question_timeout 没回会给兜底答复）
   status [<id>...]         最近一轮 run / review 的状态（RUNNING / WAITING / DONE / ENGINE_DOWN / DEAD）
   threads <id>             这张票下的全部线程（名字 / 引擎 / 角色 / 引擎内引用 / 轮次），与引擎无关

@@ -251,7 +251,7 @@ def scan_acp(events, state, meta):
     meta.update(target_model=state["model"], late_tools=[], unattributed=[])
     state["model"] = None
     prompt_boundary = work_boundary = 0
-    pending = None
+    pending = {}
     for e in events[1:]:
         kind, rid = e.get("acp"), e.get("id")
         if "_foreman" in e:
@@ -304,19 +304,20 @@ def scan_acp(events, state, meta):
             if e.get("status") in ("completed", "failed"):
                 t.setdefault("end", seq)
         elif kind in ("permission", "question"):
-            if pending:
+            if rid in pending:
                 state["errors"].append("missing_response")
-            pending = e.copy()
+            pending[rid] = e.copy()
             if kind == "permission":
-                permissions.append(pending)
+                permissions.append(pending[rid])
             else:
-                state["questions"].append(pending)
+                state["questions"].append(pending[rid])
                 work_boundary = seq
-        elif kind == "response" and pending and rid == pending["id"]:
-            pending.update(choice=e["choice"], sent=e["sent"])
+        elif kind == "form" and rid in pending:
+            pending[rid]["state"] = e["state"]
+        elif kind == "response" and rid in pending:
+            pending.pop(rid).update(choice=e["choice"], sent=e["sent"])
             if not e["sent"]:
                 state["errors"].append("response_not_sent")
-            pending = None
         elif kind == "thinking":
             work_boundary = seq
         elif kind == "protocol_error":

@@ -1,13 +1,16 @@
 """单轮 ACP 客户端。调用方持有进程、stderr、期限和账本文件。"""
 import asyncio
+import fcntl
 import hashlib
 import json
 import os
 import time
 from collections import Counter
+from contextlib import asynccontextmanager
 
 from antigravity_events import USAGE, acp_target, acp_tool
 from summarize import probe_forbidden, scan
+from turn_mail import content, load, question, write_json
 
 FRAME_LIMIT = 16 * 1024 * 1024
 EOF = object()
@@ -43,7 +46,12 @@ def options(result):
 class ACPClient:
     """传入 asyncio 子进程的 stdout、stdin 和逐行写 JSONL 的回调。"""
 
-    def __init__(self, reader, writer, record):
+    def __init__(self, reader, writer, record, stem=None):
+        self.stem, self.form, self.blocks, self.asked = stem, None, set(), {}
+        self.abort_answer = None
+        if stem:
+            self.box = stem.with_suffix(".steer")
+            self.qpath, self.apath = stem.with_suffix(".questions.json"), stem.with_suffix(".answer.json")
         self.reader, self.writer, self.record = reader, writer, record
         self.inbox, self.events = asyncio.Queue(), []
         self.pending, self.replies, self.unknown = {}, {}, Counter()
@@ -66,7 +74,7 @@ class ACPClient:
 
     def enqueue(self, msg):
         self.received += 1
-        self.inbox.put_nowait((self.received, msg))
+        self.inbox.put_nowait((self.received, time.monotonic(), msg))
 
     async def read(self):
         # 分块组行，调用方注入默认 64 KiB 的 StreamReader 时也按同一字节上限执行。
@@ -113,6 +121,8 @@ class ACPClient:
             if self.first_prompt is None:
                 self.first_prompt = self.received
             self.emit("prompt", id=rid, boundary=self.received)
+            if self.stem:
+                self.stem.with_suffix(".reply").unlink(missing_ok=True)
         await self.write(method=method, id=rid, params=params)
         return rid
 
@@ -130,7 +140,11 @@ class ACPClient:
         return self.results.pop(rid)
 
     async def receive(self):
-        self.rx, msg = await self.inbox.get()
+        try:
+            async with asyncio.timeout(.1 if self.stem and self.first_prompt is not None else None):
+                self.rx, self.arrival, msg = await self.inbox.get()
+        except TimeoutError:
+            return
         try:
             await self.handle_frame(msg)
         except (KeyError, TypeError, AttributeError, IndexError) as exc:
@@ -184,18 +198,81 @@ class ACPClient:
             self.rpc_message = str(msg["error"].get("message") or "")
             self.emit("rpc_error", id=rid, method=method, code=code)
             if method == "session/prompt":
+                self.receipt(rid, "failed")
                 return
             raise ProtocolError("rpc_error")
         result = msg["result"]
         if method != "session/prompt":
             self.results[rid] = result
         else:
+            self.receipt(rid, "sent" if result["stopReason"] == "end_turn" else "failed")
             usage = result.get("usage") or {}
             self.emit("reply", id=rid, stopReason=result["stopReason"],
                       usage={k: usage[k] for k in USAGE if type(usage.get(k)) is int and usage[k] >= 0})
 
+    def receipt(self, rid, state):
+        if self.stem:
+            for path in self.box.glob(f"*.{rid}.processing"):
+                path.rename(path.with_suffix("." + state))
+                self.emit("steer", id=rid, message=path.name.split(".")[0], state=state)
+
+    def ask(self, rid, p):
+        try:
+            tid = identifier(p.get("toolCallId"))
+            self.blocks.add(tid)
+            q = question(p, f"{self.stem.name}.{len(self.asked)}")
+        except (KeyError, TypeError, AttributeError, ValueError):
+            self.emit("form", id=rid, state="unsupported")
+            return False
+        if self.form or time.monotonic() >= self.arrival + self.timeout:
+            self.emit("form", id=rid, state="busy" if self.form else "timeout")
+            return False
+        self.form = dict(rpcId=rid, sessionId=self.sid, itemId=tid, isBlocking=True, questions=[q],
+                         requestedSchema=p["requestedSchema"],
+                         askedAt=int(time.time()*1000), timeoutSeconds=self.timeout, deadline=self.arrival + self.timeout)
+        write_json(self.qpath, self.form)
+        return True
+
+    def take_answer(self, abort=False):
+        d = self.form
+        q = d["questions"][0]
+        result, state = dict(action="cancel"), "aborted" if abort else "timeout"
+        if self.apath.exists() and not abort:
+            given = load(self.apath)
+            require(set(given) == {"all"} or set(given.get("answers", {})) == {q["id"]}, "answer_mismatch")
+            values = given.get("answers", {}).get(q["id"], [given.get("all")])
+            require(isinstance(values, list), "answer_mismatch")
+            if values:
+                require(len(values) == 1 and isinstance(values[0], str), "answer_mismatch")
+                state, result = "answered", dict(action="accept", content=content(q, values[0]))
+            else:
+                state = "cancelled"
+        elif not abort and time.monotonic() < d["deadline"]:
+            return
+        for src, ext in ((self.qpath, ".questions.answered.json"), (self.apath, ".answer.json.answered")):
+            if src.exists():
+                dst = self.stem.with_suffix(ext)
+                if dst.exists():
+                    dst.rename(self.stem.with_suffix(f".{len(self.asked)}.previous{ext}"))
+                src.rename(dst)
+        self.form = None
+        self.emit("form", id=d["rpcId"], state=state)
+        return d["rpcId"], result
+
+    async def send_answer(self, rid, result):
+        sent = False
+        try:
+            await self.write(id=rid, result=result)
+            sent = True
+        finally:
+            self.emit("response", id=rid, choice=result["action"], sent=sent)
+
     async def respond(self, rid, method, p):
         permission = method == "session/request_permission"
+        if not permission:
+            if rid in self.asked:
+                return require(self.asked[rid] == p, "conflicting_question")
+            self.asked[rid] = p
         tool = p.get("toolCall", {}) if permission else p
         self.emit("permission" if permission else "question", id=rid, phase=self.phase, at=time.time(),
                   toolCallId=tool.get("toolCallId"), name=tool.get("name"), kind=tool.get("kind"),
@@ -216,11 +293,14 @@ class ACPClient:
                 require(sum(o["optionId"] == choice for o in p["options"]) == 1, "ambiguous_option")
                 result = {"outcome": {"outcome": "selected", "optionId": choice}}
             else:
+                if self.stem and self.first_prompt is not None and not self.cancelling and self.ask(rid, p):
+                    return
                 choice, result = "cancel", {"action": "cancel"}
             await self.write(id=rid, result=result)
             sent = True
         finally:
-            self.emit("response", id=rid, choice=choice, sent=sent)
+            if not self.form or self.form["rpcId"] != rid or permission:
+                self.emit("response", id=rid, choice=choice, sent=sent)
 
     def update(self, u):
         kind = u["sessionUpdate"]
@@ -233,9 +313,15 @@ class ACPClient:
             mid = u.get("messageId")
             if self.early_text or self.terminal or not isinstance(mid, str) or not mid.strip():
                 return self.emit("unattributed", reason="归属未核", deliverable=False, text=c["text"])
+            if self.stem and c["text"].strip() and not self.stem.with_suffix(".reply").exists():
+                self.stem.with_suffix(".reply").touch()
             self.emit("message", messageId=mid, text=c["text"])
         elif kind in ("tool_call", "tool_call_update"):
             require(u.get("status") in (None, "pending", "in_progress", "completed", "failed"), "unknown_tool_status")
+            if u.get("status") in ("completed", "failed"):
+                self.blocks.discard(u["toolCallId"])
+            elif u.get("name") == "ask_question" and u.get("status") == "pending":
+                self.blocks.add(u["toolCallId"])
             self.emit("tool", toolCallId=identifier(u["toolCallId"]), **acp_tool(u, probe_forbidden))
         elif kind == "agent_thought_chunk":
             self.emit("thinking")
@@ -289,6 +375,11 @@ class ACPClient:
             await self.drain_received()
             self.check_startup()
             self.phase = "session/prompt"
+            if self.stem:
+                async with self.mail_lock():
+                    initial = self.claim(True)
+                if initial:
+                    text += "\n\n## 编排者追加说明\n" + initial
         require(self.phase == "session/prompt" and not self.terminal and not self.stopped(), "not_ready")
         return await self.request("session/prompt", sessionId=self.sid, prompt=[dict(type="text", text=text)])
 
@@ -296,10 +387,65 @@ class ACPClient:
         marker = {k: req.get(k) for k in ("role", "model", "effort", "full_access_reason", "work_dir", "report_marker")}
         self.log(_foreman=dict(engine="antigravity", transport="acp", conversation_id=ref, **marker))
 
+    @asynccontextmanager
+    async def mail_lock(self):
+        # 其他 CLI 可能正持有票锁，不能阻塞硬截止和进程采样。
+        with (self.stem.parent / ".runs.lock").open("a") as lock:
+            while True:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    await asyncio.sleep(.03)
+            yield
+
+    async def close_mail(self):
+        if self.terminal:
+            return
+        async with self.mail_lock():
+            self.stem.with_suffix(".sealed").touch()
+            self.abort_answer = self.take_answer(True) if self.form else None
+            for path in self.box.glob("*.processing"):
+                path.rename(path.with_suffix(".unknown"))
+                self.emit("steer", message=path.name.split(".")[0], state="unknown")
+
+    def claim(self, initial):
+        # 与发布方同锁。processing 带预留的 RPC id，任何未核回包都不能重放。
+        if not self.pending:
+            require(not any(self.box.glob("*.processing")), "steer_unknown")
+            self.blocks.clear()
+        if self.blocks or self.form:
+            return
+        paths = sorted(self.box.glob("*.queued"))
+        if paths:
+            if not initial and not self.inbox.empty():
+                return
+            require(self.stem.name.startswith("run-"), "review_steer")
+            batch = [p.rename(p.with_suffix(f".{self.serial+1}.processing")) for p in paths]
+            return "\n".join(f"[{p.name.split('.')[0]}] {load(p)['text']}" for p in batch)
+        if not initial and not self.pending:
+            self.stem.with_suffix(".sealed").touch()
+            self.terminal = True
+
     async def exchange(self, req, prompt, ref):
         await self.start(req, ref)
+        if self.stem:
+            self.timeout = 0 if self.stem.name.startswith("review-") else int(req.get("question_timeout", 1800))
         await self.prompt(prompt)
-        while self.pending:
+        while self.pending or (self.stem and not self.terminal):
+            if self.stem and (self.form or not self.pending or self.inbox.empty()):
+                async with self.mail_lock():
+                    require(not self.stopped(), "interrupted")
+                    answer = self.take_answer() if self.form else None
+                    batch = None if answer else self.claim(False)
+                if answer:
+                    await self.send_answer(*answer)
+                    continue
+                if batch:
+                    await self.prompt(batch + "\n请按最新要求重新给出完整报告。")
+                    continue
+                if self.terminal:
+                    break
             await self.receive()
         self.terminal = True
         await self.drain_received()

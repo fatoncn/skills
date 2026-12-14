@@ -409,11 +409,13 @@ async def reap_acp(client, family, proc, reader, stop):
     scale = float(os.getenv("FOREMAN_TEST_ACP_SCALE", "1")) if SELFTEST else 1
     start = stop.when or time.monotonic()
     forced = False
-    if any(method == "session/prompt" for method, _ in client.pending.values()):
+    if client.abort_answer or any(method == "session/prompt" for method, _ in client.pending.values()):
         client.cancelling = True
         try:
             async with asyncio.timeout_at(start + 4 * scale):
                 await client.write(method="session/cancel", params=dict(sessionId=client.sid))
+                if client.abort_answer:
+                    await client.send_answer(*client.abort_answer)
                 while client.pending:
                     await client.drain_received()
                     if client.pending:
@@ -471,7 +473,7 @@ async def run_acp(req, stem, jsonl, stderr_path, stack, stop):
         down = engine_failure(None, stderr_path.read_text(errors="replace"), True, False)[0]
         require(not down, down)
 
-    client = ACPClient(None, None, record_event)
+    client = ACPClient(None, None, record_event, stem)
     client.check_startup = check_startup
     ref = req.get("conversation_id") or None
     client.stopped = stop.is_set
@@ -527,6 +529,12 @@ async def run_acp(req, stem, jsonl, stderr_path, stack, stop):
             if job:
                 job.cancel()
                 await asyncio.gather(job, return_exceptions=True)
+        try:
+            await asyncio.wait_for(client.close_mail(), 1)
+        except Exception as exc:
+            failure = failure or type(exc).__name__
+            client.emit("mail_error", reason=type(exc).__name__)
+        if family:
             try:
                 reaping.touch()
                 forced = await reap_acp(client, family, proc, reader, stop)

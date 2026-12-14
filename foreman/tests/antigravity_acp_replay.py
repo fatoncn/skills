@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+import select
 import signal
 import subprocess
 import sys
@@ -17,6 +18,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from antigravity_acp import ACPClient, EOF, FRAME_LIMIT, USAGE, open_acp
 import summarize
+import turn_mail as mail
 import antigravity as bridge
 
 MODEL, BG, FINAL = "claude-sonnet-5-5", "STEERED_BG_130", "FINAL_REPORT_130"
@@ -29,7 +31,7 @@ S = [(24921, 376, 9171, 0, 0, 34468), (1957, 65, 102492, 0, 0, 104514)]
 
 
 def send(**msg):
-    print(json.dumps(dict(jsonrpc="2.0", **msg)), flush=True)
+    print(json.dumps({"jsonrpc":"2.0", **msg}), flush=True)
 
 
 def read(method=None):
@@ -136,6 +138,42 @@ def server(case, load):
         return send(method="barrier")
     m = read("session/prompt")
     expected = "role\n\n---\n\ntask" if "ACP_CASE" in os.environ else "task"
+    if case in ("run-1", "run-2", "run-3", "review-1"):
+        # B:22–23,25,33–34,36,44–45,47,55,58–60,57，只替换会话 ID。
+        frames = list(map(json.loads, (Path(__file__).parent/"fixtures/antigravity/acp-b.jsonl").read_text().splitlines()))
+        rid = m["id"]
+        if case == "run-1":
+            assert m["params"]["prompt"][0]["text"].startswith(expected) and "startup" in str(m)
+            for i in range(0, 12, 3):
+                send(**frames[i])
+                send(**frames[i])
+                assert read() == frames[i+1]
+                if i == 9:
+                    send(**frames[12])
+                    assert not select.select([sys.stdin], [], [], .25)[0]
+                send(**frames[i+2])
+            for i, token in enumerate(("waiting", "active1", "active2")):
+                new = read("session/prompt")
+                assert token in str(new)
+                reply(rid, B[i])
+                rid = new["id"]
+                text(i, "## STATUS")
+        elif case == "run-2":
+            text(0, "ready")
+            new = read("session/prompt")
+            send(**frames[9])
+            send(id=new["id"], error=frames[-1]["error"])
+            assert read() == frames[10]
+        else:
+            send(**frames[6])
+            assert read() == frames[7]
+            for i, props in enumerate(({"q1": {}, "q2": {}}, {"q1": {"type": "array"}}, {"q1": {"type": "unknown"}})):
+                params = frames[0]["params"]
+                params["requestedSchema"]["properties"] = props
+                send(id=i, method="elicitation/create", params=params)
+                assert read()["result"] == {"action":"cancel"}
+        text(38, "## STATUS")
+        return reply(rid, A)
     assert m["params"] == dict(sessionId="s", prompt=[dict(type="text", text=expected)])
     rid = m["id"]
     if case in ("quota", "business"):
@@ -482,6 +520,124 @@ class Lifecycle(unittest.TestCase):
         self.summary = events[-1]["_foreman"]
         self.assertEqual(self.summary["rc"], rc)
         return events
+
+    def mailbox(self, case):
+        self.cwd = self.d
+        self.env["FOREMAN_HOME"] = str(self.cwd)
+        project = self.cwd / "projects" / self.cwd.name
+        self.d = project / "issues/_nogit/1"
+        self.d.mkdir(parents=True)
+        (project/"foreman.toml").touch()
+        mail.write_json(self.d/"meta.json", dict(threads=dict(implement=dict(engine="antigravity", runs=[case]))))
+        for ext, value in (("thread","implement"), ("engine","antigravity"), ("pid",str(os.getpid())), ("argv","")):
+            (self.d/f"{case}.{ext}").write_text(value)
+        self.request(case)
+
+    def cli(self, cmd, *args, rc=0):
+        res = subprocess.run([Path(bridge.__file__).with_name("foreman.sh"), cmd, "1", *args], cwd=self.cwd,
+                             env=self.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=10)
+        self.assertEqual(res.returncode, rc, res.stdout)
+        return res.stdout
+
+    def until(self, predicate):
+        for _ in range(200):
+            if predicate():
+                return
+            time.sleep(.03)
+        self.fail("未到达预期状态 " + "".join(f.read_text() for f in self.d.glob("*.stderr")))
+
+    def test_dialogue(self):
+        self.mailbox("run-1")
+        self.assertIn("已入箱，目标 run-1", self.cli("steer", "startup"))
+        self.assertIn("--from-queue", self.cli("steer", "--from-queue", "1", rc=1))
+        proc = self.launch("run-1", timeout=30)
+        self.addCleanup(proc.__exit__, None, None, None)
+        for i, value in enumerate(("MUL", "CINNAMON-130", "--cancel", "VIOLET"), 1):
+            qid = f"run-1.{i}.q1"
+            question = self.d / "run-1.questions.json"
+            self.until(lambda: question.exists() and qid in question.read_text())
+            self.assertIn(qid, self.cli("questions"))
+            if i == 4:
+                self.cli("steer", "--thread", "implement", "waiting")
+                self.assertIn("steer 待送 1", self.cli("status"))
+                self.assertIn("WAITING", self.cli("wait", "--no-report", rc=3))
+                self.cli("answer", "--qid", "run-1.1.q1", value, rc=1)
+            self.cli("answer", "--qid", qid, value)
+        box = self.d/"run-1.steer"
+        for i in (1, 2):
+            self.until(lambda: len(list(box.glob("*.sent"))) == i)
+            self.assertIn("已有答复，仍在等终态", self.cli("status"))
+            (self.d/"instruction").write_text(f"active{i}")
+            self.cli("steer", "--file", self.d/"instruction")
+        events = self.check("run-1", 0, proc)
+        self.assertEqual(sum(e.get("acp") == "response" for e in events), 4)
+        self.assertEqual(len(list(box.glob("*.sent"))), 4)
+        self.assertEqual(len(list(self.d.glob("*.questions.answered.json"))), 4)
+        self.assertIn("该轮已结束，请随下一次 run 重新提交", self.cli("steer", "late", rc=1))
+        self.cli("answer", "late", rc=1)
+        mail.write_json(self.d/"meta.json", dict(threads=dict(review=dict(engine="antigravity", kind="review"))))
+        self.assertIn("独立 review", self.cli("steer", "--thread", "review", "late", rc=1))
+
+    def test_rejection(self):
+        self.mailbox("run-2")
+        proc = self.launch("run-2")
+        self.until((self.d/"run-2.reply").exists)
+        self.cli("steer", "reject")
+        self.until((self.d/"run-2.questions.json").exists)
+        self.cli("answer", "VIOLET")
+        self.check("run-2", 1, proc)
+        failed, = (self.d/"run-2.steer").glob("*.failed")
+        self.assertEqual(mail.load(failed)["text"], "reject")
+
+    def test_cancel_forms(self):
+        for case in ("run-3", "review-1"):
+            events = self.check(case, 0, question_timeout=1 if case == "run-3" else 30)
+            self.assertEqual([e["state"] for e in events if e.get("acp") == "form"], ["timeout"]+["unsupported"]*3)
+
+    def test_seal_and_partial_write(self):
+        self.mailbox("run-1")
+        client = ACPClient(None, None, lambda e: None, self.d/"run-1")
+        client.phase = "session/prompt"
+        async def race():
+            # 旧 prompt 已结清，封口锁先后各到一件。先到的必须认领，即使写了一半就断管。
+            async def seal():
+                async with client.mail_lock():
+                    return client.claim(False)
+            with mail.runs_lock(self.d):
+                closing = asyncio.create_task(seal())
+                await asyncio.sleep(0)
+                self.assertFalse(closing.done())
+                client.box.mkdir()
+                mail.write_json(client.box / "1.queued", {"text": "before"})
+            batch = await closing
+            self.assertIn("before", batch)
+            class Broken:
+                def write(self, data):
+                    self.partial = data[:10]
+                    raise BrokenPipeError
+            client.writer = Broken()
+            with self.assertRaises(BrokenPipeError):
+                await client.prompt(batch)
+            self.assertEqual(len(client.writer.partial), 10)
+            await client.close_mail()
+            self.assertIn("该轮已结束", self.cli("steer", "after", rc=1))
+            unknown, = client.box.iterdir()
+            self.assertEqual(unknown.suffix, ".unknown")
+            self.assertIn("投递不明", self.cli("status"))
+        asyncio.run(race())
+
+    def test_merge(self):
+        self.mailbox("run-1")
+        mail.write_json(self.d/"run-1.questions.json", {"questions":[{"id":"a"}, {"id":"b"}]})
+        qpath, apath = self.d/"run-1.questions.json", self.d/"run-1.answer.json"
+        self.cli("answer", "--qid", "a", "a")
+        polls = iter((False, True))
+        def second():
+            if next(polls):
+                self.cli("answer", "--qid", "b", "b")
+                self.assertEqual(mail.load(apath), {"answers": {"a": ["a"], "b": ["b"]}})
+        values, done = mail.wait_answers(qpath, apath, dict(mail.load(qpath), timeoutSeconds=5), "fallback", ".consumed", .01, second)
+        self.assertEqual((values, done), ({"a": ["a"], "b": ["b"]}, True))
 
     def test_codes(self):
         for case, rc in (("startup", 3), ("auth", 4), ("quota", 4), ("business", 1), ("last", 6), ("ok", 0)):

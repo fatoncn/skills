@@ -21,9 +21,7 @@ from __future__ import annotations
 
 import json
 import math
-import fcntl
 from functools import lru_cache
-from contextlib import contextmanager
 from pathlib import Path
 import uuid
 import re
@@ -40,6 +38,7 @@ if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 from appserver_identity import TurnIdentity
 from check_state import check_state
+from turn_mail import runs_lock, wait_answers, write_json
 
 CLIENT_NAME = "foreman"
 CLIENT_VERSION = "1.0.0"
@@ -331,24 +330,6 @@ class AppServer:
 
 
 # ---------- steer：文件通道与轮次账本（同一票的写入共用短锁） ----------
-
-@contextmanager
-def runs_lock(issue_dir):
-    with open(Path(issue_dir) / ".runs.lock", "a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        yield
-
-
-def write_json(path, value):
-    """只发布完整的状态文件；源码文件的修改仍原地写入。"""
-    path = Path(path)
-    tmp = path.with_name(path.name + "." + uuid.uuid4().hex + ".tmp")
-    try:
-        tmp.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp, path)
-    finally:
-        tmp.unlink(missing_ok=True)
-
 
 def wait_for_check(prefix, interrupted=lambda: False):
     """Holder 不领取下一轮，直到上一轮自动 check 已发布终态。"""
@@ -726,47 +707,11 @@ class Runner:
         record = {"askedAt": now_ms(), "itemId": params.get("itemId"), "isBlocking": params.get("isBlocking"),
                   "questions": questions, "timeoutSeconds": timeout}
         if qpath:
-            with open(qpath, "w", encoding="utf-8") as fh:
-                json.dump(record, fh, ensure_ascii=False, indent=2)
+            write_json(qpath, record)
         srv.log_event({"_fleet": "question", **record})
-
-        answers_by_id: dict[str, list[str]] = {}
-        answered = False
-        if apath and timeout > 0:
-            deadline = time.time() + timeout
-            while time.time() < deadline and not self.interrupt_requested:
-                self.consume_steers()
-                if os.path.exists(apath):
-                    try:
-                        with open(apath, encoding="utf-8") as fh:
-                            given = json.load(fh)
-                    except Exception:
-                        given = {}
-                    if isinstance(given, dict):
-                        if isinstance(given.get("answers"), dict):
-                            for qid, val in given["answers"].items():
-                                answers_by_id[qid] = val if isinstance(val, list) else [str(val)]
-                        if "all" in given:
-                            for q in questions:
-                                answers_by_id.setdefault(q.get("id", ""), [str(given["all"])])
-                    answered = bool(answers_by_id)
-                    try:
-                        os.replace(apath, apath + ".consumed")
-                    except OSError:
-                        pass
-                    break
-                time.sleep(QUESTION_POLL)
-        if not answered:
-            for q in questions:
-                answers_by_id[q.get("id", "")] = [canned]
-            if not questions:
-                answers_by_id[""] = [canned]
+        answers_by_id, answered = wait_answers(qpath, apath, record, canned, ".consumed", QUESTION_POLL,
+                                                self.consume_steers, lambda: self.interrupt_requested)
         srv.log_event({"_fleet": "answer", "answered": answered, "answers": answers_by_id})
-        if qpath and os.path.exists(qpath):
-            try:
-                os.replace(qpath, qpath.replace(".questions.json", ".questions.answered.json"))
-            except OSError:
-                pass
         srv.respond(rid, {"answers": {qid: {"answers": vals} for qid, vals in answers_by_id.items()}})
 
     # ---- 通知 ----
