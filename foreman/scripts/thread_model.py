@@ -84,6 +84,10 @@ def has_runs(directory, thread):
     return False
 
 
+def emit(text):
+    sys.stdout.buffer.write((text + "\n").encode("utf-8"))
+
+
 def main():
     action, directory, thread, *args = sys.argv[1:]
     directory = Path(directory)
@@ -92,15 +96,14 @@ def main():
     data = read_binding(directory, thread)
     if action == "report":
         if data and data["consent"] and str(data["run"]) != args[0]:
-            print(f"线程绑定，经同意：{data['consent']}（run-{data['run']}）")
+            emit(f"线程绑定，经同意：{data['consent']}（run-{data['run']}）")
     elif data:
         # Fixed header, then verbatim consent. Sentinel protects trailing newlines in Bash.
-        print(data["engine"], data["model"], data["run"], sep="\n")
-        print((data["consent"] or "") + ".")
+        emit(f"{data['engine']}\n{data['model']}\n{data['run']}\n{data['consent'] or ''}.")
     elif action == "create":
         raise ValueError
     else:
-        print("legacy" if has_runs(directory, thread) else "new")
+        emit("legacy" if has_runs(directory, thread) else "new")
 
 
 if __name__ == "__main__":

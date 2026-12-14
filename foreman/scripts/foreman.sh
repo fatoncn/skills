@@ -812,7 +812,8 @@ begin_dispatch() { # 调用者持轮次锁。轮号一经分配，EXIT 即能留
   local previous="${3:-}"
   [ -n "$previous" ] || previous="$(latest_n "$1" "$2")"
   DISPATCH_STEM=""
-  trap 'cleanup_failed_dispatch "$DISPATCH_STEM"' EXIT
+  DISPATCH_THREAD="${4:-}"
+  trap 'cleanup_failed_dispatch "$DISPATCH_STEM" "$DISPATCH_THREAD"' EXIT
   trap 'exit 129' HUP
   trap 'exit 130' INT
   trap 'exit 143' TERM
@@ -1436,6 +1437,11 @@ apply_thread_model() {
   fi
 }
 
+dispatch_timeout() {
+  [[ "$2" =~ ^0*([0-9]+)$ ]] || die "$1: --timeout 必须是非负整数"
+  printf '%s' "${BASH_REMATCH[1]}"
+}
+
 cmd_run() {
   local issue="" prompt_file="" role="" closeout=0 engine="" model="" effort="" detach=0 timeout=1800 title="" tname="" prname=""
   local writable=() extra_ctx="" thinking="" qtimeout="" full_access_reason="" full_access_flag=0 no_check=0
@@ -1455,7 +1461,7 @@ cmd_run() {
       --effort) effort="$2"; shift 2 ;;
       --thinking) thinking="$2"; shift 2 ;;
       --detach) detach=1; shift ;;
-      --timeout) timeout="${2:-}"; [ -n "$timeout" ] || die "run: --timeout 必须是非负整数"; shift 2 ;;
+      --timeout) timeout="$(dispatch_timeout run "${2:-}")"; shift 2 ;;
       --no-check) no_check=1; shift ;;
       --writable) writable[${#writable[@]}]="$2"; shift 2 ;;
       --new-thread|--new-session) die "run: --new-thread 已取消。同名线程不覆盖：要重开就 foreman release <id> --thread <名> 放掉旧的，再 run --role <角色> --thread <新名> 另起（旧线程的账本保留）" ;;
@@ -1471,12 +1477,11 @@ cmd_run() {
   [ -n "$issue" ] || die "用法: foreman run <票 id> --role <名> --prompt <file> [--thread <线程名>] [--closeout] [--engine codex|pi|claude|antigravity] [--model m（反重力可用 opus|sonnet|gemini）] [--model-consent \"<原话>\"] [--effort e] [--detach] [--timeout 1800] [--no-check] [--writable <dir>] [--context <file>] [--full-access \"<原话>\"]"
   [ -n "$prompt_file" ] || die "必须给 --prompt <file>"
   [ -f "$prompt_file" ] && [ -r "$prompt_file" ] || die "prompt 文件不存在或不可读: $prompt_file"
-  [[ "$timeout" =~ ^(0|[1-9][0-9]*)$ ]] || die "run: --timeout 必须是非负整数"
   # 完全权限的口子：只有用户在本会话明确要求时才用，且必须把用户原话作为理由传进来（进日志、进摘要横幅）。
   init_repo_context; require_project; require_issue "$issue"
   require_roles_confirmed
   local full_access=0
-  if [ "$full_access_flag" -eq 1 ] && [ -z "$full_access_reason" ]; then
+  if [ "$full_access_flag" -eq 1 ] && ! python3 -c 'import sys; sys.exit(not sys.argv[1].strip())' "$full_access_reason"; then
     die "run: --full-access 必须带用户明确要求的原话作为理由（会进日志与摘要横幅）；用户没有明确要求就不要用这个口子"
   fi
   if [ -n "$full_access_reason" ]; then
@@ -1602,6 +1607,7 @@ cmd_run() {
   fi
   case "$engine" in
     pi)
+      [ -z "$qtimeout" ] || die "run: pi 不支持 --question-timeout"
       command -v pi >/dev/null || die "pi 未安装（可选执行器）。装法见 references/pi-cli.md，或改用默认的 codex"
       [ "${#writable[@]}" -eq 0 ] || die "run: --writable 只对 codex 有意义（pi 没有沙箱）"
       ;;
@@ -1618,6 +1624,8 @@ cmd_run() {
       approvals="$(cfg codex.approvals decline)"
       case "$approvals" in accept|decline) ;; *) die "codex.approvals 必须是 accept 或 decline" ;; esac
       if [ "$full_access" -eq 1 ]; then sb="danger-full-access"; ap="never"; ar=""; fi
+      case "$ap" in on-request|never) ;; *) die "codex.approval_policy 必须是 on-request 或 never" ;; esac
+      case "$ar" in ""|auto_review|user|guardian_subagent) ;; *) die "codex.approvals_reviewer 必须是 auto_review、user、guardian_subagent 或留空" ;; esac
       ;;
     claude)
       require_claude_slot
@@ -1646,7 +1654,7 @@ cmd_run() {
     winner="$(python3 "$PY_THREAD_MODEL" create "$dir" "$tname" "$engine" "$model" "$model_consent" "$((previous + 1))")"
     if [ -n "$winner" ]; then apply_thread_model "$winner"; fi
   fi
-  begin_dispatch "$dir" run "$previous"
+  begin_dispatch "$dir" run "$previous" "$tname"
   local n="${DISPATCH_STEM##*-}"
   printf '%s' "$tname" > "$DISPATCH_STEM.thread"
   printf '%s' "$PR_NAME" > "$DISPATCH_STEM.pr"
@@ -1803,7 +1811,7 @@ cmd_review() {
       --title) rtitle="$2"; shift 2 ;;
       --pr) prname="$2"; shift 2 ;;
       --detach) detach=1; shift ;;
-      --timeout) timeout="$2"; shift 2 ;;
+      --timeout) timeout="$(dispatch_timeout review "${2:-}")"; shift 2 ;;
       -*) die "review: 未知参数 $1" ;;
       *) [ -z "$issue" ] && issue="$1" || die "review: 多余参数 $1"; shift ;;
     esac
@@ -2426,13 +2434,15 @@ os.execvp(sys.argv[1],sys.argv[1:])' bash "$SCRIPT_PATH" __auto_check "$1" "$2" 
   disown >/dev/null 2>&1 || true
 }
 
-cleanup_failed_dispatch() { # <stem>
+cleanup_failed_dispatch() { # <stem> [run 线程名]
   local f="$1" q
   trap '' HUP INT TERM
   [ -n "$f" ] || return 0
   # 持锁派发时，pid 发布即交接；领取方也在同一把锁下取请求。
   [ ! -s "$f.pid" ] && [ ! -s "$f.rc" ] || return 0
   for q in "${f%/*}"/hold-*/queue/"${f##*/}.request.json"; do [ ! -f "$q" ] || rm -f "$q"; done
+  # 分号后、写 .thread 前中断，也要让取消记录归属本次线程。
+  if [ -n "${2:-}" ] && [ ! -s "$f.thread" ]; then publish_marker "$f.thread" "$2"; fi
   publish_marker "$f.cancelled" "派发中断，执行体未开跑"
   printf 'FAILED: 派发失败' > "$f.check.status"
   rm -f "$f.check.pending"

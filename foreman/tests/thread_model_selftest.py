@@ -1,6 +1,7 @@
 """Integration checks in selftest.sh's isolated project, using only replay engines."""
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -8,7 +9,7 @@ from unittest.mock import patch
 
 script, temp, directory = map(Path, sys.argv[1:])
 sys.path.insert(0, str(script.parent))
-from thread_model import binding_path, create_binding, read_binding
+from thread_model import binding_path, create_binding, has_runs, read_binding
 
 tests = script.parents[1] / "tests"
 pi = temp / "bin/pi"
@@ -17,6 +18,29 @@ pi.chmod(0o755)
 env = dict(os.environ, FOREMAN_SELFTEST="1", CLAUDE_BIN=str(tests / "claude_replay.py"),
            CLAUDE_REPLAY_SCENARIO="success", FOREMAN_AGY_BIN=str(tests / "antigravity_replay.py"),
            FOREMAN_AGY_PROCESS_PATTERN="NO-SUCH-AGY-PROCESS-TOKEN", AGY_REPLAY_ARGV=str(temp / "binding.argv"))
+
+
+# 直接在分号后触发 TERM，尚未来得及写 .thread。
+interrupted = temp / "interrupted-dispatch"
+interrupted.mkdir()
+functions = re.findall(r"^(?:publish_marker|begin_dispatch|cleanup_failed_dispatch)\(\) \{.*?^\}",
+                       script.read_text(), re.M | re.S)
+probe = "\n".join(functions) + '\nbegin_dispatch "$1" run 0 named\nkill -TERM "$$"'
+result = subprocess.run(["bash", "-eu", "-c", probe, "interrupt", interrupted], env=env)
+assert result.returncode == 143 and (interrupted / "run-1.cancelled").is_file()
+assert has_runs(interrupted, "named") and not has_runs(interrupted, "implement")
+(interrupted / "run-2.started").touch()
+assert has_runs(interrupted, "implement")
+
+consent = "用户同意\n使用此模型\n\n"
+assert create_binding(interrupted, "utf8", "codex", "alternate", consent, 3)
+for encoding in ("ascii", "ascii:replace"):
+    helper = script.with_name("thread_model.py")
+    for action, expected in [("read", f"codex\nalternate\n3\n{consent}.\n"),
+                             ("report", f"线程绑定，经同意：{consent}（run-3）\n")]:
+        data = subprocess.check_output([sys.executable, helper, action, interrupted, "utf8", "4"],
+                                       env=dict(env, PYTHONIOENCODING=encoding))
+        assert data == expected.encode("utf-8"), (encoding, action, data)
 
 
 def command(*args, rc=0):
@@ -36,7 +60,7 @@ def run(thread, *args, expected=None, error=None, rc=4):
     records = set(directory.glob("run-*.*"))
     options = ["--thread", thread] if thread else []
     out = command("run", "role-model", "--pr", "here", "--prompt", temp / "brief.md", "--no-check",
-                  "--title", "binding", *options, *args, rc=1 if error else rc)
+                  "--title", "binding", "--timeout", "0030", *options, *args, rc=1 if error else rc)
     if error:
         assert error in out and records == set(directory.glob("run-*.*")), out
         assert before == snapshot(thread)
@@ -45,6 +69,7 @@ def run(thread, *args, expected=None, error=None, rc=4):
     n = max(int(p.name.split(".")[0][4:]) for p in directory.glob("run-*.argv"))
     stem = directory / f"run-{n}"
     assert stem.with_suffix(".argv") not in records
+    assert stem.with_suffix(".timeout").read_text() == "30"
     binding = read_binding(directory, thread or "alternate")
     if before:
         assert before == snapshot(thread)
@@ -57,7 +82,9 @@ def run(thread, *args, expected=None, error=None, rc=4):
         argv = stem.with_suffix(".argv").read_bytes().split(b"\0")
         actual = argv[argv.index(b"--model") + 1].decode()
     else:
-        actual = json.loads(stem.with_suffix(".request.json").read_text())["model"]
+        request = json.loads(stem.with_suffix(".request.json").read_text())
+        assert request["timeout"] == 30
+        actual = request["model"]
     assert actual == expected and f"model={expected}" in out, (actual, expected, out)
     print(f"run-{n} {thread or 'closeout'} {args} → {actual}")
     return out
@@ -77,6 +104,9 @@ preflight_error("--thinking 是 pi 档的开关", "--thinking", "high")
 preflight_error("--timeout 必须是非负整数", "--timeout", "1.5")
 preflight_error("--question-timeout 必须是非负整数", "--question-timeout", "bad")
 preflight_error("--question-timeout 必须是非负整数", "--engine", "claude", "--question-timeout", "-1")
+preflight_error("pi 不支持 --question-timeout", "--engine", "pi", "--question-timeout", "bad")
+for engine in ("codex", "pi", "claude", "antigravity"):
+    preflight_error("--full-access 必须带用户明确要求的原话", "--engine", engine, "--full-access", " \t\n　")
 preflight_error("--max-turns 必须是正整数", "--engine", "claude", "--max-turns", "01")
 preflight_error("--max-budget-usd 必须是正数", "--engine", "claude", "--max-budget-usd", "Infinity")
 for key, engine, message in [("FOREMAN_CODEX_BIN", "codex", "找不到 codex 二进制"),
@@ -96,6 +126,8 @@ try:
         ("question_timeout = 600", 'question_timeout = ""', "--question-timeout 必须是非负整数"),
         ("sandbox_network = true", 'sandbox_network = "bad"', "codex.sandbox_network 必须是 true 或 false"),
         ("web_search = true", 'web_search = "bad"', "codex.web_search 必须是 true 或 false"),
+        ('approval_policy = "on-request"', 'approval_policy = "bad"', "codex.approval_policy 必须是"),
+        ('approvals_reviewer = "auto_review"', 'approvals_reviewer = "bad"', "codex.approvals_reviewer 必须是"),
         ('approvals = "decline"', 'approvals = "bad"', "codex.approvals 必须是 accept 或 decline"),
     ]:
         assert old in original_project
@@ -196,3 +228,19 @@ for name, content in [("broken", "{"), ("missing", "{}")]:
     path = binding_path(directory, name)
     path.write_text(content)
     run(name, "--role", "implement", error=f"线程模型绑定文件损坏或无法读取：{path}")
+
+
+# 完全权限覆盖后再校验，空 reviewer 可以省略。
+try:
+    project.write_text(original_project.replace('approval_policy = "on-request"', 'approval_policy = "bad"')
+                       .replace('approvals_reviewer = "auto_review"', 'approvals_reviewer = "bad"'))
+    run("override", "--role", "implement", "--full-access", "同意", expected="gpt-6.3-astra")
+    n = read_binding(directory, "override")["run"]
+    req = json.loads((directory / f"run-{n}.request.json").read_text())
+    assert req["approval_policy"] == "never" and req["approvals_reviewer"] == ""
+    for reviewer in ("user", "guardian_subagent", ""):
+        project.write_text(original_project.replace('approvals_reviewer = "auto_review"',
+                                                    f'approvals_reviewer = "{reviewer}"'))
+        run("alternate", expected="alternate-model")
+finally:
+    project.write_text(original_project)
