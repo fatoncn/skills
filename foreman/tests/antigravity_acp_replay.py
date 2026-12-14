@@ -708,9 +708,46 @@ class Lifecycle(unittest.TestCase):
         self.assertIn("run-4.questions.json", listing)
         self.cli("answer", "--thread", "implement", "--qid", "scope", "新答复")
         self.assertEqual(mail.load(self.d / "run-4.answer.json"), {"answers": {"scope": ["新答复"]}})
+        (self.d / "run-3.thread").write_text("other")  # 两线程均有终态
         (self.d / "run-4.rc").write_text("0")
         self.cli("answer", "--qid", "scope", "迟到", rc=1)
         self.assertEqual(list(self.d.glob("*.answer.json")), [self.d / "run-4.answer.json"])
+
+    def test_queued_question(self):
+        from codex_appserver import Runner
+        self.mailbox("run-10")
+        (self.d / "run-9.thread").write_text("implement")
+        (self.d / "run-9.argv").touch()  # 失联旧轮，无终态
+        mail.write_json(self.d / "run-9.questions.json", {"questions": [{"id": "scope"}]})
+        runner = Runner(dict(question_timeout=5, questions_path=str(self.d / "run-10.questions.json"),
+                             answer_path=str(self.d / "run-10.answer.json")))
+        runner.server = unittest.mock.Mock()
+        def foreground_timeout():
+            (self.d / "run-10.rc").write_text("143")  # 排队耗尽前台时限，holder 仍在等答
+            (self.d / "run-10.pid").unlink()
+            listing = self.cli("questions")
+            self.assertIn("run-10.questions.json", listing)
+            self.assertNotIn("run-9.questions.json", listing)
+            self.cli("answer", "--qid", "scope", "继续")
+        runner.consume_steers = foreground_timeout
+        runner.handle_questions(1, {"questions": [{"id": "scope"}]})
+        runner.server.respond.assert_called_once_with(1, {"answers": {"scope": {"answers": ["继续"]}}})
+
+    def test_question_threads(self):
+        self.mailbox("run-1")
+        mail.write_json(self.d / "run-1.questions.json", {"questions": [{"id": "scope"}]})
+        for args in [(), ("",), ("a/b",), ("implement", "--thread", "implement")]:
+            self.cli("answer", "误投", "--thread", *args, rc=1)
+        for n in (2, 3):
+            (self.d / f"run-{n}.thread").write_text("other")
+            (self.d / f"run-{n}.questions.json").write_text("{")
+        listing = self.cli("questions")
+        for part in ("run-2 提问文件损坏", "run-3 提问文件损坏", "[scope]"):
+            self.assertIn(part, listing)
+        self.cli("answer", "--qid", "scope", "误投", rc=1)
+        self.assertFalse(list(self.d.glob("*.answer.json")))
+        self.cli("answer", "--thread", "implement", "明确")
+        self.assertEqual(mail.load(self.d / "run-1.answer.json"), {"all": "明确"})
 
     def test_codes(self):
         for case, rc in (("startup", 3), ("auth", 4), ("quota", 4), ("business", 1), ("last", 6), ("ok", 0)):

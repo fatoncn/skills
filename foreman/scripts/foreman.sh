@@ -1975,7 +1975,7 @@ EOF
 
 cmd_questions() {
   init_repo_context; require_project
-  local ids=("$@") id f
+  local ids=("$@") id f files dir
   if [ ${#ids[@]} -eq 0 ]; then
     while IFS= read -r id; do [ -n "$id" ] && ids[${#ids[@]}]="$id"; done <<EOF
 $(all_issues)
@@ -1983,7 +1983,10 @@ EOF
   fi
   local any=0
   for id in ${ids[@]+"${ids[@]}"}; do
-    f="$(python3 "$PY_QUESTIONS" questions "$(issue_dir "$id")")"
+    dir="$(issue_dir "$id")"
+    files=("$dir"/*-*.questions.json)
+    [ -f "${files[0]:-}" ] || continue
+    f="$(python3 "$PY_QUESTIONS" questions "$dir")"
     [ -n "$f" ] || continue
     any=1
     echo "$f"
@@ -2061,7 +2064,11 @@ cmd_answer() {
   while [ $# -gt 0 ]; do
     case "$1" in
       --cancel) cancel=1; shift ;;
-      --thread) thread="$2"; shift 2 ;;
+      --thread)
+        [ -z "$thread" ] || die "answer: --thread 只能指定一次"
+        [ "$#" -ge 2 ] && [[ "$2" != --* ]] || die "answer: --thread 缺少参数"
+        validate_thread_id "$2"
+        thread="$2"; shift 2 ;;
       --qid)
         [ -n "${2:-}" ] || die "answer: --qid 缺少题号"
         if [ -n "$qid" ]; then
