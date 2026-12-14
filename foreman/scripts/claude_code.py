@@ -25,7 +25,6 @@ from datetime import datetime, timezone
 
 SCRIPT = pathlib.Path(__file__).resolve()
 sys.path.insert(0, str(SCRIPT.parent))
-from turn_mail import wait_answers
 from summarize import FORBIDDEN  # noqa: E402
 
 STDOUT_DRAIN_TIMEOUT = 5.0  # protocol_error 后仍要把 stdout 读到 EOF 才落盘；这个硬超时只防子进程真挂住不退出
@@ -250,11 +249,40 @@ def permission_reply(stem: pathlib.Path, tool: str, tool_input: dict) -> dict:
         write_json(qpath, record)
         for q in normalized:
             foreman_event(log, {"type": "question", "qid": q["id"], "state": "asked"})
-        values, answered = wait_answers(qpath, apath, record, DEFAULT_CANNED_ANSWER, ".answered", QUESTION_POLL)
-        answers = {q.get("question") or q.get("text") or "": ", ".join(map(str, values[q["id"]])) for q in normalized}
+        answers: dict[str, str] = {}
+        answered = False
+        deadline = time.monotonic() + timeout
+        while timeout > 0 and time.monotonic() < deadline:
+            if apath.exists():
+                try:
+                    given = json.loads(apath.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    given = {}
+                by_id = given.get("answers") if isinstance(given, dict) else None
+                for q in normalized:
+                    value = (by_id or {}).get(q["id"]) if isinstance(by_id, dict) else None
+                    if value is None and isinstance(given, dict) and "all" in given:
+                        value = given["all"]
+                    if isinstance(value, list):
+                        value = ", ".join(map(str, value))
+                    if value is not None:
+                        answers[q.get("question") or q.get("text") or ""] = str(value)
+                answered = bool(answers)
+                try:
+                    os.replace(apath, pathlib.Path(str(apath) + ".answered"))
+                except OSError:
+                    pass
+                break
+            time.sleep(QUESTION_POLL)
+        if not answered:
+            answers = {q.get("question") or q.get("text") or "": DEFAULT_CANNED_ANSWER for q in normalized}
         state = "answered" if answered else "timeout"
         for q in normalized:
             foreman_event(log, {"type": "question", "qid": q["id"], "state": state})
+        try:
+            os.replace(qpath, pathlib.Path(str(qpath).replace(".questions.json", ".questions.answered.json")))
+        except OSError:
+            pass
         foreman_event(log, {"type": "permission", "tool": tool, "decision": "allow", "reason": state, "input_digest": digest})
         updated = dict(tool_input)
         updated["questions"] = questions

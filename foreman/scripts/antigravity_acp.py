@@ -57,7 +57,8 @@ class ACPClient:
         self.pending, self.replies, self.unknown = {}, {}, Counter()
         self.sid, self.serial, self.replayed = None, 0, 0
         self.phase = "initialize"
-        self.received = self.rx = 0
+        self.received = self.rx = self.prompt_boundary = 0
+        self.message_first = {}
         self.loading_after = self.configured_at = self.first_prompt = None
         self.terminal = self.early_text = self.cancelling = False
         self.rpc_message = ""
@@ -120,7 +121,8 @@ class ACPClient:
         if method == "session/prompt":
             if self.first_prompt is None:
                 self.first_prompt = self.received
-            self.emit("prompt", id=rid, boundary=self.received)
+            self.prompt_boundary = self.received
+            self.emit("prompt", id=rid, boundary=self.prompt_boundary)
             if self.stem:
                 self.stem.with_suffix(".reply").unlink(missing_ok=True)
         await self.write(method=method, id=rid, params=params)
@@ -228,7 +230,7 @@ class ACPClient:
             self.emit("form", id=rid, state="busy" if self.form else "timeout")
             return False
         self.form = dict(rpcId=rid, sessionId=self.sid, itemId=tid, isBlocking=True, questions=[q],
-                         requestedSchema=p["requestedSchema"],
+                         ordinal=len(self.asked), requestedSchema=p["requestedSchema"],
                          askedAt=int(time.time()*1000), timeoutSeconds=self.timeout, deadline=self.arrival + self.timeout)
         write_json(self.qpath, self.form)
         return True
@@ -249,12 +251,17 @@ class ACPClient:
                 state = "cancelled"
         elif not abort and time.monotonic() < d["deadline"]:
             return
-        for src, ext in ((self.qpath, ".questions.answered.json"), (self.apath, ".answer.json.answered")):
-            if src.exists():
-                dst = self.stem.with_suffix(ext)
-                if dst.exists():
-                    dst.rename(self.stem.with_suffix(f".{len(self.asked)}.previous{ext}"))
-                src.rename(dst)
+        # 先整组迁走上一题。超时题没有答复，不能继承上一题的答复文件。
+        last_q = self.stem.with_suffix(".questions.answered.json")
+        last_a = self.stem.with_suffix(".answer.json.answered")
+        if last_q.exists():
+            previous = load(last_q)["ordinal"]
+            if last_a.exists():
+                last_a.rename(self.stem.with_suffix(f".{previous}.previous.answer.json.answered"))
+            last_q.rename(self.stem.with_suffix(f".{previous}.previous.questions.answered.json"))
+        self.qpath.rename(last_q)
+        if self.apath.exists():
+            self.apath.rename(last_a)
         self.form = None
         self.emit("form", id=d["rpcId"], state=state)
         return d["rpcId"], result
@@ -313,7 +320,8 @@ class ACPClient:
             mid = u.get("messageId")
             if self.early_text or self.terminal or not isinstance(mid, str) or not mid.strip():
                 return self.emit("unattributed", reason="归属未核", deliverable=False, text=c["text"])
-            if self.stem and c["text"].strip() and not self.stem.with_suffix(".reply").exists():
+            first = self.message_first.setdefault(mid, self.rx)
+            if self.stem and first > self.prompt_boundary and c["text"].strip() and not self.stem.with_suffix(".reply").exists():
                 self.stem.with_suffix(".reply").touch()
             self.emit("message", messageId=mid, text=c["text"])
         elif kind in ("tool_call", "tool_call_update"):

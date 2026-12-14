@@ -27,6 +27,7 @@ unset _foreman_self _foreman_link_dir
 SCRIPT_PATH="$SKILL_DIR/scripts/foreman.sh"
 ASSETS_DIR="$SKILL_DIR/assets"
 PY_MAIL="$SKILL_DIR/scripts/turn_mail.py"
+PY_QUESTIONS="$SKILL_DIR/scripts/questions.py"
 PY_APPSERVER="$SKILL_DIR/scripts/codex_appserver.py"
 PY_CLAUDE="$SKILL_DIR/scripts/claude_code.py"
 PY_ANTIGRAVITY="$SKILL_DIR/scripts/antigravity.py"
@@ -1982,7 +1983,7 @@ EOF
   fi
   local any=0
   for id in ${ids[@]+"${ids[@]}"}; do
-    f="$(python3 "$PY_MAIL" questions "$(issue_dir "$id")")"
+    f="$(python3 "$PY_QUESTIONS" questions "$(issue_dir "$id")")"
     [ -n "$f" ] || continue
     any=1
     echo "$f"
@@ -2056,12 +2057,19 @@ PY2
 }
 
 cmd_answer() {
-  local issue="" qid="" file="" text="" thread="" cancel=""
+  local issue="" qid="" file="" text="" thread="" cancel="" pairs=()
   while [ $# -gt 0 ]; do
     case "$1" in
       --cancel) cancel=1; shift ;;
       --thread) thread="$2"; shift 2 ;;
-      --qid) qid="$2"; shift 2 ;;
+      --qid)
+        [ -n "${2:-}" ] || die "answer: --qid 缺少题号"
+        if [ -n "$qid" ]; then
+          [ -n "$text" ] || die "answer: 每个 --qid 后都要给出回答文本"
+          pairs+=("$qid" "$text")
+          text=""
+        fi
+        qid="$2"; shift 2 ;;
       --file) file="$2"; shift 2 ;;
       -*) die "answer: 未知参数 $1" ;;
       *) if [ -z "$issue" ]; then issue="$1"; else text="${text:+$text }$1"; fi; shift ;;
@@ -2069,10 +2077,12 @@ cmd_answer() {
   done
   [ -n "$issue" ] || die "用法: foreman answer <票 id> [--thread <名>] [--qid <id>] (<回答文本> | --file <f> | --cancel)"
   init_repo_context; require_project; require_issue "$issue"
+  [ "${#pairs[@]}" -eq 0 ] || [ -z "$file$cancel" ] || die "answer: 多题请逐题给出 --qid 和回答文本"
   [ -n "$file" ] && text="$(cat "$file")"
   [ -n "$text$cancel" ] || die "answer: 回答不能为空"
   [ -z "$cancel" ] || [ -z "$text$file" ] || die "--cancel 不接回答文本"
-  python3 "$PY_MAIL" answer "$(issue_dir "$issue")" "$thread" "$qid" "$text" "$cancel"
+  pairs+=("$qid" "$text")
+  python3 "$PY_QUESTIONS" answer "$(issue_dir "$issue")" "$thread" "$cancel" "${pairs[@]}"
 }
 
 # ---------- report / tail / diff / check ----------
@@ -3524,7 +3534,7 @@ foreman <command>            执行器: codex（默认，app-server）| claude�
                            turn 已结束则转为新排队轮次，30 秒内等回执；默认线程 implement
   questions [<id>...]      执行者向编排者提的、还没回答的问题
   answer <id> [--thread <名>] [--qid q] <文本>|--file f|--cancel（仅 ACP）
-                           回答执行者的提问（超过 codex.question_timeout 没回会给兜底答复）
+                           多题请一次答完，例如 answer 1 --qid a "甲" --qid b "乙"。不带 --qid 时全部题目使用同一答复
   status [<id>...]         最近一轮 run / review 的状态（RUNNING / WAITING / DONE / ENGINE_DOWN / DEAD）
   threads <id>             这张票下的全部线程（名字 / 引擎 / 角色 / 引擎内引用 / 轮次），与引擎无关
   wait [<id>...] [--timeout 300] [--progress 300|0] [--interval 20] [--no-report]   有进展才按周期打印；超时附事件尾；返回 2 = 还在跑，3 = 执行者在提问

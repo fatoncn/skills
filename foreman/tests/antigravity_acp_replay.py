@@ -30,6 +30,11 @@ G = [(21494, 953, 0, 0, 693, 22447), (8293, 382, 60311, 0, 191, 68986)]
 S = [(24921, 376, 9171, 0, 0, 34468), (1957, 65, 102492, 0, 0, 104514)]
 
 
+def frames_from(name):
+    path = Path(__file__).parent / "fixtures/antigravity" / name
+    return list(map(json.loads, path.read_text().splitlines()))
+
+
 def send(**msg):
     print(json.dumps({"jsonrpc":"2.0", **msg}), flush=True)
 
@@ -140,7 +145,7 @@ def server(case, load):
     expected = "role\n\n---\n\ntask" if "ACP_CASE" in os.environ else "task"
     if case in ("run-1", "run-2", "run-3", "review-1"):
         # B:22–23,25,33–34,36,44–45,47,55,58–60,57，只替换会话 ID。
-        frames = list(map(json.loads, (Path(__file__).parent/"fixtures/antigravity/acp-b.jsonl").read_text().splitlines()))
+        frames = frames_from("acp-b.jsonl")
         rid = m["id"]
         if case == "run-1":
             assert m["params"]["prompt"][0]["text"].startswith(expected) and "startup" in str(m)
@@ -356,6 +361,52 @@ class Replay(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(summarize.scan(events[:-1])["final"])
         self.events, self.meta = events, state["antigravity_meta"]
         return state
+
+    async def test_b_archives(self):
+        # B:22、33、44，第二题无人工答复，分别检查当前归档和迁移后的历史归档。
+        with tempfile.TemporaryDirectory() as tmp:
+            stem = Path(tmp) / "run-1"
+            client = ACPClient(None, None, lambda e: None, stem)
+            client.sid, client.first_prompt, client.timeout = "s", 0, 60
+            frames = frames_from("acp-b.jsonl")
+            for n, value in enumerate(("MUL", None, "SUB"), 1):
+                client.enqueue(frames[(n-1)*3])
+                await client.receive()
+                if value:
+                    mail.write_json(client.apath, {"answers": {f"run-1.{n}.q1": [value]}})
+                else:
+                    client.form["deadline"] = time.monotonic() - 1
+                rid, result = client.take_answer()
+                self.assertEqual((rid, result["action"]), (str(n), "accept" if value else "cancel"))
+                for i in range(1, n+1):
+                    prefix = f".{i}.previous" if i < n else ""
+                    qid = f"run-1.{i}.q1"
+                    self.assertEqual(mail.load(stem.with_suffix(prefix+".questions.answered.json"))["questions"][0]["id"], qid)
+                    answer = stem.with_suffix(prefix+".answer.json.answered")
+                    if i == 2:
+                        self.assertFalse(answer.exists())
+                    else:
+                        self.assertEqual(set(mail.load(answer)["answers"]), {qid})
+
+    async def test_g_reply_marker(self):
+        # G:21 首块、22 steer、23 旧回包、24 旧消息续写、28 新答复。
+        first, steer, old_reply, continuation, fresh = frames_from("acp-g.jsonl")
+        with tempfile.TemporaryDirectory() as tmp:
+            stem = Path(tmp) / "run-1"
+            marker = stem.with_suffix(".reply")
+            client = ACPClient(None, None, lambda e: None, stem)
+            client.sid, client.serial, client.phase = "s", 4, "session/prompt"
+            with patch.object(client, "write"):
+                await client.prompt("task")
+                client.enqueue(first)
+                await client.receive()
+                self.assertTrue(marker.exists())
+                self.assertEqual(await client.prompt(steer["params"]["prompt"][0]["text"]), steer["id"])
+            self.assertFalse(marker.exists())
+            for frame in (old_reply, continuation, fresh):
+                client.enqueue(frame)
+                await client.receive()
+                self.assertEqual(marker.exists(), frame is fresh)
 
     async def test_receive_boundary(self):
         for case in ("early_before", "early_text", "early_no_id"):
@@ -628,16 +679,38 @@ class Lifecycle(unittest.TestCase):
 
     def test_merge(self):
         self.mailbox("run-1")
-        mail.write_json(self.d/"run-1.questions.json", {"questions":[{"id":"a"}, {"id":"b"}]})
-        qpath, apath = self.d/"run-1.questions.json", self.d/"run-1.answer.json"
-        self.cli("answer", "--qid", "a", "a")
-        polls = iter((False, True))
-        def second():
-            if next(polls):
-                self.cli("answer", "--qid", "b", "b")
-                self.assertEqual(mail.load(apath), {"answers": {"a": ["a"], "b": ["b"]}})
-        values, done = mail.wait_answers(qpath, apath, dict(mail.load(qpath), timeoutSeconds=5), "fallback", ".consumed", .01, second)
-        self.assertEqual((values, done), ({"a": ["a"], "b": ["b"]}, True))
+        apath = self.d / "run-1.answer.json"
+        mail.write_json(self.d / "run-1.questions.json", {"questions": [{"id": "a"}, {"id": "b"}]})
+        self.cli("answer", "--qid", "a", "甲")
+        self.cli("answer", "--qid", "b", "乙")
+        self.assertEqual(mail.load(apath), {"answers": {"a": ["甲"], "b": ["乙"]}})
+        self.cli("answer", "统一")
+        self.assertEqual(mail.load(apath), {"all": "统一"})
+        self.cli("answer", "--qid", "a", "新甲")
+        self.assertEqual(mail.load(apath), {"all": "统一", "answers": {"a": ["新甲"]}})
+        apath.rename(self.d / "run-1.answer.json.consumed")
+        self.cli("answer", "--qid", "a", "一次 甲", "--qid", "b", "一次 乙")
+        expected = {"answers": {"a": ["一次 甲"], "b": ["一次 乙"]}}
+        self.assertEqual(mail.load(apath), expected)
+        self.cli("answer", "--qid", "a", "新甲", "--qid", "wrong", "乙", rc=1)
+        self.assertEqual(mail.load(apath), expected)
+
+    def test_finished_questions(self):
+        self.mailbox("run-4")
+        for n, ext in enumerate(("rc", "cancelled", "lost", None), 1):
+            stem = self.d / f"run-{n}"
+            stem.with_suffix(".thread").write_text("implement")
+            mail.write_json(stem.with_suffix(".questions.json"), {"questions": [{"id": "scope"}]})
+            if ext:
+                stem.with_suffix("." + ext).write_text("143")
+        listing = self.cli("questions")
+        self.assertEqual(listing.count("[scope]"), 1)
+        self.assertIn("run-4.questions.json", listing)
+        self.cli("answer", "--thread", "implement", "--qid", "scope", "新答复")
+        self.assertEqual(mail.load(self.d / "run-4.answer.json"), {"answers": {"scope": ["新答复"]}})
+        (self.d / "run-4.rc").write_text("0")
+        self.cli("answer", "--qid", "scope", "迟到", rc=1)
+        self.assertEqual(list(self.d.glob("*.answer.json")), [self.d / "run-4.answer.json"])
 
     def test_codes(self):
         for case, rc in (("startup", 3), ("auth", 4), ("quota", 4), ("business", 1), ("last", 6), ("ok", 0)):
