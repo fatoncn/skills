@@ -10,7 +10,7 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from antigravity_acp import ACPClient, FRAME_LIMIT, USAGE, open_acp
+from antigravity_acp import ACPClient, EOF, FRAME_LIMIT, USAGE, open_acp
 import summarize
 
 MODEL, BG, FINAL = "claude-sonnet-5-5", "STEERED_BG_130", "FINAL_REPORT_130"
@@ -94,21 +94,32 @@ def server(case, load):
         drift = key == "thought_level" and case in ("drift", "model_drift")
         if drift:
             current.update({"mode": "default"} if case == "drift" else {"model": "gemini-4-neon"})
+        if key == "thought_level" and case in ("early_before", "early_no_id"):
+            if case == "early_before":
+                text(5, "## STA")
+            else:
+                update("agent_message_chunk", content=dict(type="text", text="## STA"))
+            text(5, "TUS")
+            if case == "early_no_id":
+                return send(method="barrier")  # 不再回 setter
         send(id=m["id"], result=config())
         if key == case or (key == "model" and case == "changed") or drift:
             return
+    setter_id = m["id"]
+    if case == "early_setter":
+        send(result=config(), id=setter_id)
+        send(method="barrier")
     if case == "early_mode":
         update("current_mode_update", currentModeId="default")
         return send(method="barrier")
     if case == "early_text":
         text(5, "## STA")
         text(5, "TUS")
-        send(method="barrier")
+    if case in ("early_text", "early_before"):
+        return send(method="barrier")
     m = read("session/prompt")
     assert m["params"] == dict(sessionId="s", prompt=[dict(type="text", text="task")])
     rid = m["id"]
-    if case == "early_text":
-        return reply(rid, A)
     if case == "before_next":
         text(3, "old")
         text(5, "## STATUS")
@@ -204,9 +215,18 @@ def server(case, load):
         elif case == "late_error":
             send(id=rid, error=dict(code=-32603, message="OMIT"))
             command("c", "failed")
-        elif case == "late_permission":
+        elif case == "late_setter":
+            send(result=config(), id=setter_id)
+        elif case in ("late_permission", "late_missing", "late_null"):
+            if case == "late_missing":
+                send(method="session/update", params=dict(sessionId="s"))
+            elif case == "late_null":
+                command("c", "failed", content=None)
             send(id="p", method="session/request_permission", params=dict(sessionId="s", toolCall=dict(toolCallId="c"),
                  options=[dict(kind="allow_once", optionId="yes")]))
+            if case != "late_permission":
+                command("c", "failed")
+                return os.close(sys.stdout.fileno())
         else:
             command("c", "failed", sid="other" if case == "late_foreign" else "s")
         send(method="barrier")
@@ -216,7 +236,7 @@ class SampleClient(ACPClient):
     """仅用样本屏障制造多个在途 RPC，不接收 steer。"""
     def enqueue(self, msg):
         super().enqueue(msg)
-        if isinstance(msg, dict) and msg.get("method") == "barrier":
+        if msg is EOF or (isinstance(msg, dict) and msg.get("method") == "barrier"):
             self.barrier.set()
 
     async def prompt(self, text):
@@ -226,6 +246,8 @@ class SampleClient(ACPClient):
 
     async def receive(self):
         await super().receive()
+        if self.early_text and self.case.startswith("early_"):
+            await self.barrier.wait()
         if self.case.startswith("late_") and not self.pending and self.events[-1].get("acp") == "reply":
             await self.barrier.wait()
         last = self.events[-1]
@@ -248,6 +270,8 @@ class Replay(unittest.IsolatedAsyncioTestCase):
             proc.stdin.close()
             self.assertEqual(await asyncio.wait_for(proc.wait(), 5), 0, case)
         self.assertEqual(actual, rc, case)
+        if case in ("late_missing", "late_null"):
+            self.assertTrue(client.inbox.empty())
         self.assertNotIn("OMIT", str(events))
         self.assertNotIn("HISTORY", str(events))
         state = summarize.scan(events)
@@ -257,13 +281,32 @@ class Replay(unittest.IsolatedAsyncioTestCase):
         return state
 
     async def test_receive_boundary(self):
-        for case in ("early_text", "before_next"):
-            await self.play(case, 1, True)
-            self.assertEqual(self.meta["decision"]["reason"], "no_answer")
-            self.assertLessEqual(self.meta["messages"]["step-5"]["first"], max(self.meta["prompts"].values()))
+        for case in ("early_before", "early_text", "early_no_id"):
+            await self.play(case, 1, case != "early_no_id")
+            self.assertFalse(self.meta["prompts"])
+            self.assertEqual(self.meta["turn_summary"]["reason"], "pre_prompt_message")
+            self.assertEqual([e["text"] for e in self.meta["unattributed"]], ["## STA", "TUS"])
+            self.assertTrue(all(not e["deliverable"] for e in self.meta["unattributed"]))
+        await self.play("before_next", 1, True)
+        self.assertEqual(self.meta["decision"]["reason"], "no_answer")
+        self.assertLessEqual(self.meta["messages"]["step-5"]["first"], max(self.meta["prompts"].values()))
         await self.play("early_mode", 3)
         self.assertFalse(self.meta["prompts"])
         self.assertEqual(self.meta["turn_summary"]["reason"], "mode_drift")
+
+    async def test_setter_duplicates(self):
+        for case in ("early_setter", "late_setter"):
+            await self.play(case)
+            self.assertEqual(len(self.meta["prompts"]), 1)
+            self.assertEqual(sum(e.get("acp") == "config" for e in self.events), 3)
+
+    async def test_malformed_drain(self):
+        for case in ("late_missing", "late_null"):
+            state = await self.play(case, 1)
+            self.assertFalse(state["settled"])
+            self.assertEqual(self.meta["turn_summary"]["reason"], "invalid_structure")
+            self.assertEqual([p["sent"] for p in self.meta["permissions"]], [False])
+            self.assertEqual([t["status"] for t in self.meta["late_tools"]], ["failed"])
 
     async def test_frames(self):
         for case in ("large_live", "large_history"):
@@ -279,6 +322,13 @@ class Replay(unittest.IsolatedAsyncioTestCase):
             state = await self.play("late_" + case, 0 if reason == "latest" else 1)
             self.assertEqual(self.meta["turn_summary"]["reason"], reason)
             self.assertEqual(state["tokens"], A[-1])
+            if case in ("usage", "error", "foreign"):
+                failure = self.events[-2]
+                self.assertEqual((failure["acp"], failure["phase"], failure["reason"]),
+                                 ("protocol_error", "session/prompt", reason))
+                self.assertFalse(state["settled"])
+                self.assertFalse(summarize.scan(self.events[:-1])["settled"])
+                self.assertEqual(self.meta["decision"]["rc"], 1)
             if case == "error":
                 self.assertEqual(len(self.meta["late_tools"]), 1)
             if case == "permission":

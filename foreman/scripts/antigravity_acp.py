@@ -1,5 +1,6 @@
 """单轮 ACP 客户端。调用方持有进程、stderr、期限和账本文件。"""
 import asyncio
+import hashlib
 import json
 import os
 import time
@@ -50,7 +51,8 @@ class ACPClient:
         self.phase = "initialize"
         self.received = self.rx = 0
         self.loading_after = self.configured_at = self.first_prompt = None
-        self.terminal = False
+        self.terminal = self.early_text = False
+        self.results = {}  # 同步 RPC 取走结果后，replies 只保留本轮去重摘要
 
     def log(self, **event):
         self.events.append(event)
@@ -94,6 +96,7 @@ class ACPClient:
                 failure = failure or exc  # 终态冲突不丢弃队列中其余回执和工具记录
         if failure:
             raise failure
+        require(not self.early_text, "pre_prompt_message")
 
     async def write(self, **msg):
         self.writer.write((json.dumps(dict(jsonrpc="2.0", **msg), ensure_ascii=False) + "\n").encode())
@@ -115,10 +118,18 @@ class ACPClient:
         rid = await self.request(method, **params)
         while rid in self.pending:
             await self.receive()
-        return self.replies.pop(rid)["result"]
+            if self.early_text:
+                await self.drain_received()  # 保留同批正文，不再等待配置回包
+        return self.results.pop(rid)
 
     async def receive(self):
         self.rx, msg = await self.inbox.get()
+        try:
+            await self.handle_frame(msg)
+        except (KeyError, TypeError, AttributeError, IndexError) as exc:
+            raise ProtocolError("invalid_structure") from exc
+
+    async def handle_frame(self, msg):
         if isinstance(msg, ProtocolError):
             raise msg
         if msg is EOF:
@@ -141,19 +152,23 @@ class ACPClient:
                     self.replayed += 1
                 elif self.first_prompt is not None and self.rx > self.first_prompt:
                     self.update(p["update"])
+                elif p["update"]["sessionUpdate"] == "agent_message_chunk":
+                    self.early_text = True
+                    self.update(p["update"])
                 elif self.configured_at is not None and self.rx > self.configured_at:
-                    if p["update"]["sessionUpdate"] in ("current_mode_update", "config_option_update", "agent_message_chunk"):
+                    if p["update"]["sessionUpdate"] in ("current_mode_update", "config_option_update"):
                         self.update(p["update"])
             else:
                 self.unknown[method] += 1
             return
         require("id" in msg and ("result" in msg) != ("error" in msg), "bad_response")
+        digest = hashlib.sha256(json.dumps(msg, sort_keys=True, separators=(",", ":")).encode()).digest()
         if rid not in self.pending:
-            require(self.replies.get(rid) == msg, "unexpected_reply")
+            require(self.replies.get(rid) == digest, "unexpected_reply")
             return
         method, boundary = self.pending.pop(rid)
         require(self.rx > boundary, "premature_reply")
-        self.replies[rid] = msg
+        self.replies[rid] = digest
         if "error" in msg:
             code = msg["error"]["code"]
             require(type(code) is int, "invalid_error")
@@ -162,7 +177,9 @@ class ACPClient:
                 return
             raise ProtocolError("rpc_error")
         result = msg["result"]
-        if method == "session/prompt":
+        if method != "session/prompt":
+            self.results[rid] = result
+        else:
             usage = result.get("usage") or {}
             self.emit("reply", id=rid, stopReason=result["stopReason"],
                       usage={k: usage[k] for k in USAGE if type(usage.get(k)) is int and usage[k] >= 0})
@@ -201,7 +218,7 @@ class ACPClient:
             c = u["content"]
             require(c["type"] == "text" and isinstance(c["text"], str), "invalid_message")
             mid = u.get("messageId")
-            if self.terminal or not isinstance(mid, str) or not mid.strip():
+            if self.early_text or self.terminal or not isinstance(mid, str) or not mid.strip():
                 return self.emit("unattributed", reason="归属未核", deliverable=False, text=c["text"])
             self.emit("message", messageId=mid, text=c["text"])
         elif kind in ("tool_call", "tool_call_update"):
@@ -275,7 +292,10 @@ class ACPClient:
             summary = scan(self.events)["antigravity_meta"]["decision"]
         except (OSError, asyncio.TimeoutError, ValueError, KeyError, TypeError, AttributeError) as exc:
             reason = str(exc) if isinstance(exc, ProtocolError) else type(exc).__name__
-            summary = dict(rc=1 if self.phase == "session/prompt" else 3, reason=reason, phase=self.phase)
+            if self.early_text:
+                reason = "pre_prompt_message"
+            self.emit("protocol_error", phase=self.phase, reason=reason)
+            summary = dict(rc=1 if self.early_text or self.first_prompt is not None else 3, reason=reason, phase=self.phase)
         finally:
             reader.cancel()
             await asyncio.gather(reader, return_exceptions=True)

@@ -319,6 +319,8 @@ def scan_acp(events, state, meta):
             pending = None
         elif kind == "thinking":
             work_boundary = seq
+        elif kind == "protocol_error":
+            state["errors"].append(f"{e['phase']} {e['reason']}")
         elif kind == "rpc_error":
             state["errors"].append(f"{e['method']} id={rid!r} code={e['code']}")
 
