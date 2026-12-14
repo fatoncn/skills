@@ -66,6 +66,8 @@
 
 项目 foreman.toml 里写同名 `[roles.<名>]` 可覆盖档位与角色文件。项目级 `[roles.*]` 修改 `model` 视为偏离角色表的指定模型，须经用户同意后再加。
 
+四个引擎的 `run` 新线程在首轮绑定角色、引擎和模型。改角色默认模型后，已有绑定继续生效，续跑和收尾复用首轮同意原话。要用新的默认模型，请用 `--role <角色> --thread <新名>` 另起线程。老线程不迁移，仍逐轮按显式模型或当前角色默认值派发并校验同意。推理档可逐轮调整。
+
 ## [codex]
 
 | 字段 | 含义 | 默认 |
@@ -86,7 +88,7 @@
 | `max_budget_usd` | 每轮 CLI 预算上限，可用 `run --max-budget-usd` 覆盖 | 5 |
 | `question_timeout` | AskUserQuestion 等编排者回答的秒数；复审固定 0 | 1800 |
 
-反重力角色的 `model` 写带档位后缀的完整名。`run` / `review` 支持 `--model opus|sonnet|gemini` 简写，依次对应 `claude-opus-5-5`、`claude-sonnet-5-5`、`gemini-4-neon`。简写优先取 `--effort`，否则沿用角色模型后缀，角色未配模型时取 `medium`。Opus 和 Sonnet 支持 low / medium / high，Gemini 还支持 xhigh。角色的 `effort` 只在命令行省略 `--model` 和 `--effort` 时生效。换族或角色未配模型时，每轮须带 `--model-consent "<用户原话>"`。完全权限同意另配在本机的 `[engines.antigravity] full_access_consent`。
+反重力角色的 `model` 写带档位后缀的完整名。`run` / `review` 支持 `--model opus|sonnet|gemini` 简写，依次对应 `claude-opus-5-5`、`claude-sonnet-5-5`、`gemini-4-neon`。新线程、老线程和复审的简写优先取 `--effort`，否则沿用角色模型后缀，角色未配模型时取 `medium`。Opus 和 Sonnet 支持 low / medium / high，Gemini 还支持 xhigh。角色的 `effort` 只在命令行省略 `--model` 和 `--effort` 时生效。这些派发偏离角色模型族或角色未配模型时须带 `--model-consent "<用户原话>"`。已有绑定的反重力线程只允许同族换档，简写沿用绑定后缀，`--effort` 只改变本轮后缀。完全权限同意另配在本机的 `[engines.antigravity] full_access_consent`。
 
 实现角色配置示例
 

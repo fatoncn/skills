@@ -32,6 +32,7 @@ PY_APPSERVER="$SKILL_DIR/scripts/codex_appserver.py"
 PY_CLAUDE="$SKILL_DIR/scripts/claude_code.py"
 PY_ANTIGRAVITY="$SKILL_DIR/scripts/antigravity.py"
 PY_SUMMARIZE="$SKILL_DIR/scripts/summarize.py"
+PY_THREAD_MODEL="$SKILL_DIR/scripts/thread_model.py"
 PY_CONFIG="$SKILL_DIR/scripts/project_config.py"
 
 FOREMAN_ROOT="${FOREMAN_HOME:-$HOME/.foreman}"
@@ -807,8 +808,8 @@ publish_marker() { # 同目录原子替换，避免状态读者读到空 PID 或
 mark_dispatched() { [ -s "$1.started" ] || date +%s > "$1.started"; }
 # 一次调用的全部输入先落盘，后台执行体只认这些文件。文件族: <kind>-<n>.{argv,cwd,timeout,rmwt,engine,started,pid,rc,jsonl,stderr}
 begin_dispatch() { # 调用者持轮次锁。轮号一经分配，EXIT 即能留下终态。
-  local previous
-  previous="$(latest_n "$1" "$2")"
+  local previous="${3:-}"
+  [ -n "$previous" ] || previous="$(latest_n "$1" "$2")"
   DISPATCH_STEM=""
   trap 'cleanup_failed_dispatch "$DISPATCH_STEM"' EXIT
   trap 'exit 129' HUP
@@ -1360,14 +1361,20 @@ resolve_antigravity_model_effort() {  # <cmd> <role> <explicit model> <specified
     gemini) alias_family="gemini-4-neon" ;;
   esac
   if [ -n "$alias_family" ]; then
-    tier="${effort:-medium}"
-    if [ -z "$effort" ] && [ -n "$specified" ]; then
-      [[ "$specified" =~ -(low|medium|high|xhigh)$ ]] || die "${cmd}: 角色模型 '${specified}' 不带档位后缀，请用 --effort 指定档位"
+    tier=medium
+    if [[ "$specified" =~ -(low|medium|high|xhigh)$ ]]; then
       tier="${specified##*-}"
+    elif [ -z "$effort" ] && [ -n "$specified" ]; then
+      die "${cmd}: 角色模型 '${specified}' 不带档位后缀，请用 --effort 指定档位"
     fi
     model="${alias_family}-${tier}"
   fi
-  [ -n "$effort" ] || [ -n "$explicit" ] || effort="$(role_cfg "$role" antigravity.effort)"
+  if [ "${7:-}" = bound ]; then
+    [ "$(antigravity_family "$model")" = "$(antigravity_family "$specified")" ] || reject_model_change "$tname" "$specified"
+  fi
+  # 先记完整模型名；本轮 effort 只替换发给执行器的后缀。
+  AGY_BASE_MODEL="$model"
+  [ "${7:-}" = bound ] || [ -n "$effort" ] || [ -n "$explicit" ] || effort="$(role_cfg "$role" antigravity.effort)"
   if [ -n "$effort" ]; then
     case "$effort" in low|medium|high|xhigh) ;; *) die "${cmd}: antigravity --effort 只接受 low / medium / high / xhigh（收到 '$effort'）" ;; esac
     [[ "$model" =~ -(low|medium|high|xhigh)$ ]] || die "${cmd}: antigravity 模型 '${model}' 不带档位后缀（-low / -medium / -high / -xhigh），无法套用 --effort ${effort}；把 [roles.${role}.antigravity] model 配成带后缀的 slug"
@@ -1380,7 +1387,7 @@ resolve_antigravity_model_effort() {  # <cmd> <role> <explicit model> <specified
   elif allowed="$(antigravity_efforts "$model")"; [ -n "$allowed" ]; then
     die "${cmd}: antigravity 模型 '$model' 不带档位后缀，可用档位：$allowed"
   fi
-  if [ -n "$explicit" ]; then
+  if [ "${7:-}" != bound ] && [ -n "$explicit" ]; then
     require_model_consent "$(antigravity_family "$model")" "$(antigravity_family "$specified")" "$consent" 模型族
   fi
   AGY_MODEL="$model"; AGY_EFFORT="$effort"
@@ -1389,12 +1396,36 @@ require_model_consent() { # <覆盖值> <指定值> <用户原话> [模型|模�
   [ -z "$1" ] || [ "$1" = "$2" ] || [[ "$3" = *[![:space:]]* ]] ||
     die "指定${4:-模型}是 ${2:-（未配置）}；用别的${4:-模型}须经用户同意，带 --model-consent \"<原话>\""
 }
-record_model_consent() { # <轮次文件前缀> <用户原话>
+record_model_consent() { # <轮次文件前缀> <用户原话> [绑定来源轮号]
   if [[ "$2" = *[![:space:]]* ]]; then
     printf '%s' "$2" > "$1.model-consent"
-    printf '!! 本轮模型的用户同意原话: %s\n' "$2" >&2
+    if [ -n "${3:-}" ]; then
+      printf '!! 线程绑定，经同意：%s（run-%s）\n' "$2" "$3" >&2
+    else
+      printf '!! 本轮模型的用户同意原话: %s\n' "$2" >&2
+    fi
   else
     rm -f "$1.model-consent"
+  fi
+}
+
+reject_model_change() {
+  die "线程 '$1' 的模型是 $2，线程建立时就绑定了：换模型请 --thread <别的名字> 另起一条"
+}
+
+# cmd_run 持轮次锁。初读命中和原子发布遇到已有文件走同一条校验路径。
+apply_thread_model() {
+  local header="$1" bound_engine
+  bound_engine="${header%%$'\n'*}"; header="${header#*$'\n'}"
+  specified_model="${header%%$'\n'*}"; header="${header#*$'\n'}"
+  bound_run="${header%%$'\n'*}"; model_consent="${header#*$'\n'}"; model_consent="${model_consent%.}"
+  [ "$engine" = "$bound_engine" ] || die "线程 '$tname' 是 $bound_engine 引擎的，换引擎请 --thread <别的名字> 另起一条"
+  if [ "$engine" = antigravity ]; then
+    resolve_antigravity_model_effort run "$role" "$requested_model" "$specified_model" "$requested_effort" "" bound
+    model="$AGY_MODEL"; effort="$AGY_EFFORT"
+  else
+    [ -z "$requested_model" ] || [ "$requested_model" = "$specified_model" ] || reject_model_change "$tname" "$specified_model"
+    model="$specified_model"
   fi
 }
 
@@ -1454,7 +1485,7 @@ cmd_run() {
   [ -z "$wt" ] || [ -d "$wt" ] || die "PR「${PR_NAME}」的 worktree 不存在（被清理过？）: $wt"
   require_work_dir_in_project "$wt"
 
-  # ---- 对象模型：票下若干线程，每条线程建立时绑定一个角色和一个引擎（用户 09-11） ----
+  # ---- 对象模型：票下若干线程，每条线程建立时绑定角色、引擎和模型 ----
   # 线程名：显式 --thread > 收尾所在线程 > 按角色命名；非默认 PR 自动加 @<pr>，避免多 PR 串行排队。
   if [ -z "$tname" ]; then
     if [ "$closeout" -eq 1 ]; then
@@ -1499,15 +1530,23 @@ cmd_run() {
     [ "$closeout" -eq 0 ] || die "run: antigravity（beta）线程不做收尾（改文件不限目录、确认自动放行，不做 push 和开 PR）：用 --closeout --engine codex --thread <新线程名> 收尾，或由编排者手动收尾"
     [ -n "$wt" ] || die "run: antigravity 必须在 PR 工作树里跑（本轮没有工作目录；先 bootstrap / here）"
   fi
-  local specified_model; specified_model="$(specified_role_model "$role" "$engine")"
-  if [ "$engine" = antigravity ]; then
-    resolve_antigravity_model_effort run "$role" "$model" "$specified_model" "$effort" "$model_consent"
-    model="$AGY_MODEL"; effort="$AGY_EFFORT"
+  local binding specified_model bound_run="" requested_model="$model" requested_effort="$effort" base_model
+  binding="$(python3 "$PY_THREAD_MODEL" read "$dir" "$tname")"
+  if [ "$binding" = new ] || [ "$binding" = legacy ]; then
+    specified_model="$(specified_role_model "$role" "$engine")"
+    if [ "$engine" = antigravity ]; then
+      resolve_antigravity_model_effort run "$role" "$model" "$specified_model" "$effort" "$model_consent"
+      model="$AGY_MODEL"; effort="$AGY_EFFORT"
+      base_model="$AGY_BASE_MODEL"
+    else
+      require_model_consent "$model" "$specified_model" "$model_consent"
+      [ -n "$model" ] || model="$specified_model"
+      base_model="$model"
+    fi
+    require_role "$role"
   else
-    require_model_consent "$model" "$specified_model" "$model_consent"
-    [ -n "$model" ] || model="$specified_model"
+    apply_thread_model "$binding"
   fi
-  require_role "$role"
   if [ "$engine" != "claude" ] && [ -n "$max_turns$max_budget_usd" ]; then die "run: --max-turns / --max-budget-usd 只对 claude 引擎有效"; fi
   if [ "$engine" = "claude" ]; then
     local claude_effort; claude_effort="$(claude_role_cfg "$role" effort)"
@@ -1547,13 +1586,32 @@ cmd_run() {
   [ -n "$report_marker" ] || report_marker="$(report_marker_from_file "$(role_prompt_file "$rf_role")")"
   [ -n "$report_marker" ] || die "角色 ${rf_role} 的输出格式段没有二级标题，无法生成报告标记"
   [ "$engine" != antigravity ] || require_antigravity_slot   # 先于 begin_dispatch：被拒时不分配轮号、不在票上留 CANCELLED 轮次（真正的互斥在桥里的槽位锁和启动锁）
-  begin_dispatch "$dir" run
+  case "$engine" in
+    codex|claude) [ -z "$thinking" ] || die "run: --thinking 是 pi 档的开关；$engine 用 --effort" ;;
+    pi)
+      command -v pi >/dev/null || die "pi 未安装（可选执行器）。装法见 references/pi-cli.md，或改用默认的 codex"
+      [ "${#writable[@]}" -eq 0 ] || die "run: --writable 只对 codex 有意义（pi 没有沙箱）"
+      ;;
+  esac
+  [ "$engine" != claude ] || require_claude_slot
+  local previous winner thread_name orig_prompt
+  previous="$(latest_n "$dir" run)"
+  orig_prompt="$(python3 -c 'import os,sys; print(os.path.abspath(sys.argv[1]))' "$prompt_file")"
+  if [ "$engine" = codex ] || [ "$engine" = claude ]; then
+    thread_name="$(build_thread_name "$issue" "$title" "$orig_prompt" "$( [ "$closeout" -eq 1 ] && echo 收尾 || { [ "$previous" -gt 0 ] && echo "返工 第$((previous + 1))轮" || echo 实现; } )")"
+  fi
+  if [ "$binding" = new ]; then
+    [[ "$model_consent" = *[![:space:]]* ]] || model_consent=""
+    winner="$(python3 "$PY_THREAD_MODEL" create "$dir" "$tname" "$engine" "$base_model" "$model_consent" "$((previous + 1))")"
+    if [ -n "$winner" ]; then apply_thread_model "$winner"; fi
+  fi
+  begin_dispatch "$dir" run "$previous"
   local n="${DISPATCH_STEM##*-}"
   printf '%s' "$tname" > "$DISPATCH_STEM.thread"
   printf '%s' "$PR_NAME" > "$DISPATCH_STEM.pr"
   printf '%s' "$engine" > "$DISPATCH_STEM.engine"
-  [ "$engine" != claude ] || require_claude_slot
-  local orig_prompt; orig_prompt="$(python3 -c 'import os,sys; print(os.path.abspath(sys.argv[1]))' "$prompt_file")"
+  if [ "$binding" = legacy ]; then echo "!! 老线程未绑定模型" >&2; fi
+  record_model_consent "$DISPATCH_STEM" "$model_consent" "$bound_run"
   if [ "$closeout" -eq 1 ]; then
     # 收尾轮：prompt = 收尾阶段契约（skill 持有，只给实现者）+ 编排者写的收尾任务书
     local tmp_prompt; tmp_prompt="$(mktemp)"
@@ -1571,7 +1629,6 @@ cmd_run() {
   # run-N.role 给 summarize 选探针放行表：收尾轮写 closeout（阶段标记，放行对自己 PR 的 push / gh 写），其它写角色名
   if [ "$closeout" -eq 1 ]; then printf 'closeout' > "$dir/run-$n.role"; else printf '%s' "$role" > "$dir/run-$n.role"; fi
   if [ "$full_access" -eq 1 ]; then printf '%s' "$full_access_reason" > "$dir/run-$n.full-access"; else rm -f "$dir/run-$n.full-access"; fi
-  record_model_consent "$dir/run-$n" "$model_consent"
   thread_set "$issue" "$tname" engine "$engine"; thread_set "$issue" "$tname" role "$role"; thread_set "$issue" "$tname" kind run; thread_set "$issue" "$tname" runs "run-$n"
   # 只看不改的角色：起跑前记一份 worktree 的 git status，report 时比对。事件流里的 fileChange 只有 apply_patch 才有，
   # 执行者用 heredoc / 脚本写文件探针看不见，所以这道用 git 事实兜底。
@@ -1579,7 +1636,6 @@ cmd_run() {
 
   case "$engine" in
     codex)
-      [ -z "$thinking" ] || die "run: --thinking 是 pi 档的开关；codex 用 --effort"
       ensure_codex_home
       local role_file
       role_file="$(role_prompt_file "$rf_role")"
@@ -1587,7 +1643,6 @@ cmd_run() {
       # 上一轮若是 --detach 且没走过 wait，thread_id 已由执行体直接写进 meta；这里只需读
       local thread; thread="$(thread_get "$issue" "$tname" ref)"
       [ -n "$qtimeout" ] || qtimeout="$(cfg codex.question_timeout 1800)"
-      local thread_name; thread_name="$(build_thread_name "$issue" "$title" "$orig_prompt" "$( [ "$closeout" -eq 1 ] && echo 收尾 || { [ "$n" -gt 1 ] && echo "返工 第${n}轮" || echo 实现; } )")"
       local run_home="$CODEX_HOME_DIR"
       if [ -n "$thread" ]; then
         run_home="$(home_for_thread "$issue" "$tname" "$thread")"
@@ -1616,8 +1671,6 @@ cmd_run() {
       stage_call "$dir" run "$n" "$wt" "$timeout" "" codex -- python3 "$PY_APPSERVER" run "$dir/run-$n.request.json"
       ;;
     pi)
-      command -v pi >/dev/null || die "pi 未安装（可选执行器）。装法见 references/pi-cli.md，或改用默认的 codex"
-      [ "${#writable[@]}" -eq 0 ] || die "run: --writable 只对 codex 有意义（pi 没有沙箱）"
       local role_file
       role_file="$(role_prompt_file "$rf_role")"
       thread_set "$issue" "$tname" ref "${issue}-${tname}"
@@ -1631,18 +1684,16 @@ EOF
       fi
       [ -z "$model" ] || set -- "$@" --model "$model"
       [ -z "$thinking" ] || set -- "$@" --thinking "$thinking"
-      echo "==> pi run #$n  issue=$issue  role=$role  cwd=$PROJECT_ROOT  工作目录=${wt:-无}  timeout=${timeout}s"
+      echo "==> pi run #$n  issue=$issue  role=$role  model=$model  cwd=$PROJECT_ROOT  工作目录=${wt:-无}  timeout=${timeout}s"
       stage_call "$dir" run "$n" "$wt" "$timeout" "" pi -- "$@" "$(cat "$prompt_file")"
       ;;
     claude)
-      [ -z "$thinking" ] || die "run: --thinking 是 pi 档的开关；claude 用 --effort"
-      local role_file thread thread_json thread_name roots_json
+      local role_file thread thread_json roots_json
       role_file="$(role_prompt_file "$rf_role")"
       assemble_dev_instructions "$role_file" "$issue" "$extra_ctx" "$dir/run-$n.dev.md" 1
       thread="$(thread_get "$issue" "$tname" ref)"
       if [ -n "$thread" ]; then thread_json="$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$thread")"; else thread_json=null; fi
       [ -n "$qtimeout" ] || qtimeout="$(cfg claude.question_timeout 1800)"
-      thread_name="$(build_thread_name "$issue" "$title" "$orig_prompt" "$( [ "$closeout" -eq 1 ] && echo 收尾 || { [ "$n" -gt 1 ] && echo "返工 第${n}轮" || echo 实现; } )")"
       roots_json="$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1:]))' ${writable[@]+"${writable[@]}"})"
       if [ -n "$thread" ]; then echo "==> claude run #$n  issue=$issue  线程=$tname role=$role$([ "$closeout" -eq 1 ] && echo '(收尾)')  续 ${thread:0:8}…  model=$model effort=$effort"
       else echo "==> claude run #$n  issue=$issue  线程=$tname role=$role$([ "$closeout" -eq 1 ] && echo '(收尾)')  新开  model=$model effort=$effort"; fi
@@ -2127,7 +2178,13 @@ PY
     [ "$n" -gt 0 ] || die "$issue 还没有任何 $kind"
   fi
   if [ -n "$filter_pr" ] && [ "$(cat "$dir/$kind-$n.pr" 2>/dev/null || true)" != "$filter_pr" ]; then die "$kind-$n 不属于 PR「${filter_pr}」"; fi
-  if [ -s "$dir/$kind-$n.model-consent" ]; then
+  local binding_notice=""
+  if [ "$kind" = run ] && [ -s "$dir/run-$n.thread" ]; then
+    binding_notice="$(python3 "$PY_THREAD_MODEL" report "$dir" "$(cat "$dir/run-$n.thread")" "$n")" || return 1
+  fi
+  if [ -n "$binding_notice" ]; then
+    printf '⚠ %s\n' "$binding_notice"
+  elif [ -s "$dir/$kind-$n.model-consent" ]; then
     printf '⚠ 本轮模型的用户同意原话: %s\n' "$(cat "$dir/$kind-$n.model-consent")"
   fi
   if [ "$(call_state "$dir/$kind-$n")" = "CANCELLED" ]; then
@@ -3529,7 +3586,7 @@ foreman <command>            执行器: codex（默认，app-server）| claude�
                            --role research = 只读调研线程（排查 / 核事实 / 找锚点，交事实清单）；--role accept = 验收线程（产品真跑起来对清单看，只报不修）
                            两者都配 --writable <交付目录> 放开交付目录，探针把该目录当作内部
                            --closeout = PR 收尾轮：默认续目标 PR 最近的 implement / mechanical 实现线程（显式 --role / --thread 优先），prompt 顶部自动加收尾阶段契约
-                           --model 偏离指定模型须经用户同意，用 --model-consent 记录原话；--effort 可调
+                           新线程绑定模型，偏离指定模型须用 --model-consent 记录用户原话；换模型另起线程，--effort 可调
                            写码角色 rc=0 后自动 detached 跑 check；--no-check 只跳过本轮
                            codex 与 claude 使用独立并发池；claude 档位来自 [roles.<名>.claude]，池上限来自 [engines.claude] concurrency（默认 3）
                            antigravity（beta）：五个角色和 review 均可用、必须显式 --engine antigravity；改文件不限目录、边界完全靠本轮说明；所有需确认的动作自动放行，实测命令可联网、可读沙箱外配置；不要读取或输出凭证或密钥的值；需 --full-access "<原话>" 或本机 [engines.antigravity] full_access_consent；

@@ -24,7 +24,7 @@
 
 ## 对象模型：项目 · 仓库 · 票 · 线程 · 角色 · 引擎
 
-skill 以**仓库内的票**为工作单位；票下挂若干线程；每条线程建立时绑定一个角色和一个引擎。这层由脚本强制，不靠 prompt 约束：
+skill 以**仓库内的票**为工作单位；票下挂若干线程；每条线程建立时绑定角色、引擎和模型。这层由脚本强制，不靠 prompt 约束：
 
 | 对象 | 是什么 | 谁定 / 在哪 |
 |---|---|---|
@@ -32,11 +32,11 @@ skill 以**仓库内的票**为工作单位；票下挂若干线程；每条线�
 | **仓库** | 一个 git 检出，票的工作主仓库；票在仓库内（跟仓库无关的活也能在普通目录里立票）。跨仓库的活一仓一票，先后与同批合并由你按项目规则安排 | 运行时从当前目录推导 |
 | **票** | 一份工作，主键。一个 id（issue 号或任意标识符），下面挂线程和 PR。调研票也是票：同样 `bootstrap`，只是检出只读、线程走 `research` 角色、交付物写到 `--writable` 放开的目录，不开 PR | 第一次 `bootstrap` / `here` 立票 |
 | **PR** | 票下若干个，每个 = 一个 worktree + 一条分支 + 一个基线（`here` 登记的检出也算一个）。是框架对编排者的约束，线程感觉不到它 | `bootstrap <id> --pr <名>` 建，`cleanup <id> --pr <名>` 删；只有一个时各命令不用 `--pr` |
-| **线程** | 票下若干条。建立时绑定角色 + 引擎，记引擎内引用和轮次；cwd 永远是项目根，每轮针对票下的一个 PR 干活（`--pr`）；默认按角色命名，`--thread <名>` 另起，同角色可多条 | `run` 开或续，`review` 开复审线程，`threads <id>` 查 |
+| **线程** | 票下若干条。建立时绑定角色、引擎和模型，记引擎内引用和轮次；cwd 永远是项目根，每轮针对票下的一个 PR 干活（`--pr`）；默认按角色命名，`--thread <名>` 另起，同角色可多条 | `run` 开或续，`review` 开复审线程，`threads <id>` 查 |
 | **角色** | 线程干什么活、用什么档位：implement / review / mechanical 必需，再多的自定；每个角色一份角色文件（契约） | 本机 `~/.foreman/config.toml`，项目可覆盖 |
 | **引擎** | 线程属于且只属于一个：codex（app-server）/ claude（Claude Code CLI，beta）/ antigravity（反重力 agy，beta，五个角色与 review 均可用，改文件不限目录，需确认的动作自动放行）/ pi | 角色默认引擎，`--engine` 只在新开线程时可指定；codex / claude / antigravity 各用独立并发池 |
 
-脚本强制的几条：**跨引擎绝不共用一条线程**；**线程角色不中途换**（续线程时角色、引擎自动取记录，显式给的不一致直接拒绝，要换就 `--thread` 另起）；实现与收尾续同一条线程；复审永远新线程；PR 之间不共用目录；**同一 PR 同时只跑一条线程**（另一条还在跑就拒绝派发）。**真源是另一回事**：真源是需求从哪来（issue、文档、用户口径），写在任务书首段和 PR 描述里；票只把一份活和它的目录、分支、线程绑在一起。
+脚本强制的几条：**跨引擎绝不共用一条线程**；**线程角色和绑定模型不中途换**（续线程时角色、引擎和绑定模型自动取记录，显式给的不一致直接拒绝，要换就 `--thread` 另起）；实现与收尾续同一条线程；复审永远新线程；PR 之间不共用目录；**同一 PR 同时只跑一条线程**（另一条还在跑就拒绝派发）。**真源是另一回事**：真源是需求从哪来（issue、文档、用户口径），写在任务书首段和 PR 描述里；票只把一份活和它的目录、分支、线程绑在一起。
 
 脚本分四类，前三类是本体：① 执行器桥（起线程、续线程、后台跑、接提问与审批、解析事件流）；② 硬规矩与对象模型的机械执行；③ 票与线程的账本；④ 围绕账本的便利包装（`diff` / `pr`，等价于你自己敲 git / gh，只是从账本取 base 和分支）。
 
@@ -101,8 +101,11 @@ foreman run <id> --role research --prompt <research-id.md> --title "…" --writa
 
 调研不必先建 issue，票 id 用一个词就行；但**有背景 issue 就 `--gh-issue` 挂上**，线程名的 `{ids}` 才带号，桌面端一眼能认出它归哪张票。交付目录放项目约定的中间产物目录（项目没规定就 `~/.foreman/projects/<项目>/batches/<批次>/`）；`--writable` 把它放开，`report` 的越界探针把它当作内部，改到检出里的文件照样标出。调研票不走 `check` / `diff` / `pr`，验收就是你逐条核交付物（阶段 4）。追问用 `run <id> --role research [--pr <名>] --prompt <followup.md>`，脚本按同一角色和 PR 续线程。用完 `cleanup <id> --force`（分支没有提交，直接删）。任务书模板 `research-<id>.md` 见 `issue-pr-flow.md`：问事实不问方案。
 
-- **线程按对象模型走**：`run` 必须给 `--role`，按角色开或续线程。用 `--thread <已有线程>` 续线程或用 `--closeout` 时可省略角色。一票多 PR 时，非默认 PR 的 `run --pr <名>` 会自动用 `<角色>@<pr>`（如 `implement@b`）并行，仍可显式 `--thread` 覆盖。`--role mechanical` 走 `mechanical` 线程，`--role research` 走 `research` 线程（调研，见上），`--role accept` 走 `accept` 线程（验收，见阶段 4）。`--closeout` 默认续目标 PR 最近的 `implement` / `mechanical` 实现线程，显式 `--role` / `--thread` 优先，并把 `../assets/CLOSEOUT.md`「收尾阶段契约」放在 prompt 顶部、探针按收尾白名单判；`--role <角色> --thread <新名>` 另起；显式续已有线程可沿用记录的角色和引擎。同名线程不覆盖，要重开就 `release` 旧的再用 `--role <角色> --thread <新名>` 另起（旧线程的账本保留）；换引擎只能另起线程，它不记得旧线程干过什么，返工上下文要在 prompt 里补。复审每次新开 `review-N`。`threads <id>` 看全表；没有这本账，隔几个小时或换个会话回来就找不到之前的线程。
-- **模型和默认推理档**按角色和引擎从配置读取。单次 `--effort` 可调，`--model` 与指定模型不同时（反重力按模型族比较）须带 `--model-consent "<用户原话>"`，原话写入轮次记录并在 `report` 显示。升级前启动的 Codex 常驻执行体仍运行旧代码。若要派发偏离指定模型的轮次，先用 `release <id> --thread <名>` 释放对应的旧执行体，新启动的执行体才会按轮传模型。派活后看 `report` 首行的 `model= effort=` 确认，不要等验收才发现。到并发上限脚本拒绝派发，`status` 尾行显示当前在跑数。
+- **线程按对象模型走**：`run` 必须给 `--role`，按角色开或续线程。用 `--thread <已有线程>` 续线程或用 `--closeout` 时可省略角色。一票多 PR 时，非默认 PR 的 `run --pr <名>` 会自动用 `<角色>@<pr>`（如 `implement@b`）并行，仍可显式 `--thread` 覆盖。`--role mechanical` 走 `mechanical` 线程，`--role research` 走 `research` 线程（调研，见上），`--role accept` 走 `accept` 线程（验收，见阶段 4）。`--closeout` 默认续目标 PR 最近的 `implement` / `mechanical` 实现线程，显式 `--role` / `--thread` 优先，并把 `../assets/CLOSEOUT.md`「收尾阶段契约」放在 prompt 顶部、探针按收尾白名单判；`--role <角色> --thread <新名>` 另起；显式续已有线程可沿用记录的角色、引擎和绑定模型。同名线程不覆盖，要重开就 `release` 旧的再用 `--role <角色> --thread <新名>` 另起（旧线程的账本保留）；换引擎只能另起线程，它不记得旧线程干过什么，返工上下文要在 prompt 里补。复审每次新开 `review-N`。`threads <id>` 看全表；没有这本账，隔几个小时或换个会话回来就找不到之前的线程。
+- **新线程绑定模型**。四个引擎的 `run` 首轮默认用角色指定模型。显式 `--model` 偏离指定模型时须带 `--model-consent "<用户原话>"`。分配轮号时绑定，派发失败或取消也保留。续跑和 `--closeout` 自动沿用绑定模型，显式指定同一模型无需再次同意。有同意原话时，每轮都写入 `run-N.model-consent`，续跑横幅和 `report` 标明原话及来源轮号。角色配置变更不影响已有绑定。要换模型或采用新默认值，用 `--role <角色> --thread <新名>` 另起线程。推理档可逐轮调整。
+- **老线程不迁移**。已有派发记录、没有绑定文件的线程会提示「老线程未绑定模型」，继续逐轮按显式模型或当前角色默认值派发并校验同意。复审每次新开线程，仍逐次校验。
+- 票目录的 `thread-model-<线程名 UTF-8 的 SHA-256 十六进制摘要>.json` 只创建一次，存放 `thread`、`engine`、`model`、`consent`（无原话时为 null）、`run`（首轮号）和 `created_at`（Unix 秒）。`scripts/thread_model.py` 的 `read_binding(票目录, 线程名)` 返回字典或未绑定的 `None`。文件损坏时抛出含路径的 `ValueError`，派发停止，不自动重建。
+- 升级前启动的 Codex 常驻执行体仍运行旧代码。若要派发偏离指定模型的轮次，先用 `release <id> --thread <名>` 释放对应的旧执行体，新启动的执行体才会按轮传模型。派活后看 `report` 首行的 `model= effort=` 确认，不要等验收才发现。到并发上限脚本拒绝派发，`status` 尾行显示当前在跑数。
 - **线程由常驻执行体占着（写锁）**：第一次 `run` 起一个常驻执行体载入线程并一直持有它的写锁，之后每轮只是往它的队列丢请求（同一线程的轮次排队，`status` 里 `QUEUED`）；桌面端在此期间打不开这条线程，也就不会再出现「already has an active writer」。**编排者明确结束这轮工作时 `release <id>` 释放**，`cleanup` 也会释放；空闲超过 `codex.hold_idle_minutes`（默认 360）自动释放，免得编排者会话没了还永久占着。脚本按 PID、执行命令和 hold 目录核实执行体。读不到 argv 时按存活处理，保留原队列（例外：进程属主不是本用户时判为「不是本执行体」）；`release` 报「无法核实，未发信号」并返回非零。确认失联时，旧排队轮和已领取但未完成的轮次显示 `DEAD`。再次派发会先结清旧轮，再起新执行体跑本轮。
 - **并发派活一律 `--detach`**：宿主 shell 有 10 分钟上限，实现类一轮常超过 10 分钟。前台档只适合几分钟的小活。完整保留 `run` / `review` 的输出，不要接 `head` 等截断命令。后台派发成功以退出码为准；末行（指 stdout 的最后一行）应为「已进线程队列」或「已在后台启动」，stdout 与 stderr 合流后的先后顺序不保证。首行只回显本轮配置。
 - 收敛用 `status` / `wait [<id>...] --timeout <秒> [--progress <秒>]` / `tail <id>`。**推荐在 Monitor 下跑 `wait`**：Monitor 单次最长 30 分钟，`timeout_ms` 拉满至 1800000，`wait --timeout` 不超过 1800 秒；一轮预计超过 30 分钟就至少重挂一次。每收到一条 Monitor 到期通知，先跑一次 `status` 看有没有已结束的线程，再立刻重挂；到期通知不是普通进展行。（cookie 2026-09-28 实测：Monitor 到期会杀掉 wait，只发一条 expired 通知。）靠进展行看进度、终态专用行区分正常完成与异常结束、rc 3 接执行者提问。Bash `run_in_background` 最长 10 分钟，拿不到中途通知时把 `wait --timeout` 设为想看一眼的间隔，rc 2 的进展与事件尾就是这段摘要，看完再续；前台仍只适合几分钟的小活。`--progress` 是唤醒频率，长活调大、短活可调小，异常提示和终态专用行不受它限制，`0` 关闭周期进展。
@@ -229,11 +232,11 @@ Google Antigravity 官方 CLI `agy` 的接入，五个角色（`implement`、`me
   | `sonnet` | `claude-sonnet-5-5` | low / medium / high |
   | `gemini` | `gemini-4-neon` | low / medium / high / xhigh |
 
-  简写按 `--effort` 展开，省略时沿用角色模型名的档位后缀。角色未配反重力模型时，简写默认取 `medium`。例如默认 implement 用 `--model opus` 得到 `claude-opus-5-5-high`。显式给 `--model` 时忽略角色的 `antigravity.effort`。省略 `--model` 时需要配置角色模型，`--effort` 优先于角色的 `antigravity.effort`，两者都省略时保留模型名后缀。
+  新线程、老线程和复审的简写按 `--effort` 展开，省略时沿用角色模型名的档位后缀。角色未配反重力模型时，简写默认取 `medium`。例如默认 implement 用 `--model opus` 得到 `claude-opus-5-5-high`。显式给 `--model` 时忽略角色的 `antigravity.effort`。省略 `--model` 时需要配置角色模型，`--effort` 优先于角色的 `antigravity.effort`，两者都省略时保留模型名后缀。
 
   foreman 用 `--effort` 替换档位后缀，只把最终模型名传给 agy。表中已知族的非法档位在分配轮号前报错。表外模型交给 agy 判断，显式换档仍要求原名带档位后缀，且新档位为 low / medium / high / xhigh。
 
-  模型同意按去掉档位后缀的模型族比较，简写和完整名规则相同。换族或角色未配反重力模型时，每轮都须带 `--model-consent "<用户原话>"`。同族换档免模型同意。
+  模型同意按去掉档位后缀的模型族比较，简写和完整名规则相同。新线程、老线程或复审偏离角色模型族或角色未配反重力模型时，须带 `--model-consent "<用户原话>"`。已绑定线程只能同族换档，简写沿用绑定后缀，完整名可指定本轮后缀。`--effort` 只影响本轮，下轮省略模型和档位即恢复绑定后缀，无需再次同意。
 - **改文件不限目录，必须有用户同意原话**：agy 没法把写入限制在工作目录内。`run` 二选一：本次 `run --full-access "<原话>"`，或本机 `[engines.antigravity] full_access_consent = "<原话>"`；`review` 不接 `--full-access`，必须先配本机 `[engines.antigravity] full_access_consent`。`[roles.<名>].full_access = true` 不算（它只对 codex 生效）。同意原话写进 `run-N.full-access` / `review-N.full-access`，`status` 显示 `!FULL`，`report` 横幅展示原话。仓库模板不预置同意。
 - **并发：最多 N 个，启动串行、运行并发**。`[engines.antigravity] concurrency` 取 1-3（缺省 1；实测只覆盖到 3，超过直接报错）。为防范旧版 agy 启动时恢复无关会话（google-antigravity/antigravity-cli#1884），桥保留以下措施。
   - **槽位**：`$FOREMAN_HOME/antigravity.slot.<i>` 加 flock(LOCK_NB)，逐个尝试，都占满就判 rc 3「并发已满」（不排队）；槽位文件登记桥 pid 和 agy pid，持有者已死的槽位不算占用（flock 随进程释放，登记按过期处理）。

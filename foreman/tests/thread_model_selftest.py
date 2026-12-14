@@ -1,0 +1,134 @@
+"""Integration checks in selftest.sh's isolated project, using only replay engines."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+script, temp, directory = map(Path, sys.argv[1:])
+sys.path.insert(0, str(script.parent))
+from thread_model import binding_path, create_binding, read_binding
+
+tests = script.parents[1] / "tests"
+pi = temp / "bin/pi"
+pi.write_text("#!/bin/sh\necho pi-completed\n")
+pi.chmod(0o755)
+env = dict(os.environ, FOREMAN_SELFTEST="1", CLAUDE_BIN=str(tests / "claude_replay.py"),
+           CLAUDE_REPLAY_SCENARIO="success", FOREMAN_AGY_BIN=str(tests / "antigravity_replay.py"),
+           FOREMAN_AGY_PROCESS_PATTERN="NO-SUCH-AGY-PROCESS-TOKEN", AGY_REPLAY_ARGV=str(temp / "binding.argv"))
+
+
+def command(*args, rc=0):
+    result = subprocess.run([script, *args], env=env, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True, timeout=60)
+    assert result.returncode == rc, (args, result.returncode, result.stdout[-800:])
+    return result.stdout
+
+
+def snapshot(thread):
+    path = binding_path(directory, thread)
+    return (path.read_bytes(), path.stat().st_mtime_ns) if path.exists() else None
+
+
+def run(thread, *args, expected=None, error=None, rc=4):
+    before = snapshot(thread)
+    records = set(directory.glob("run-*.*"))
+    options = ["--thread", thread] if thread else []
+    out = command("run", "role-model", "--pr", "here", "--prompt", temp / "brief.md", "--no-check",
+                  "--title", "binding", *options, *args, rc=1 if error else rc)
+    if error:
+        assert error in out and records == set(directory.glob("run-*.*")), out
+        assert before == snapshot(thread)
+        print(next(line for line in out.splitlines() if error in line))
+        return
+    n = max(int(p.name.split(".")[0][4:]) for p in directory.glob("run-*.argv"))
+    stem = directory / f"run-{n}"
+    assert stem.with_suffix(".argv") not in records
+    binding = read_binding(directory, thread or "alternate")
+    if before:
+        assert before == snapshot(thread)
+    if binding and binding["consent"]:
+        assert stem.with_suffix(".model-consent").read_text() == binding["consent"]
+        if before or not thread:
+            notice = f"线程绑定，经同意：{binding['consent']}（run-{binding['run']}）"
+            assert notice in out, out
+    if binding and binding["engine"] == "pi":
+        argv = stem.with_suffix(".argv").read_bytes().split(b"\0")
+        actual = argv[argv.index(b"--model") + 1].decode()
+    else:
+        actual = json.loads(stem.with_suffix(".request.json").read_text())["model"]
+    assert actual == expected and f"model={expected}" in out, (actual, expected, out)
+    print(f"run-{n} {thread or 'closeout'} {args} → {actual}")
+    return out
+
+
+def reject(thread, model, other):
+    run(thread, "--model", other, "--model-consent", "仍须拒绝",
+        error=f"线程 '{thread}' 的模型是 {model}，线程建立时就绑定了：换模型请 --thread <别的名字> 另起一条")
+
+
+run("invalid", "--role", "implement", "--thinking", "high", error="--thinking 是 pi 档的开关")
+assert read_binding(directory, "invalid") is None
+original = snapshot("alternate")
+command("here", "role-model")
+command("bootstrap", "role-model", "--pr", "extra", "--slug", "model-extra", "--no-install")
+assert snapshot("alternate") == original
+run("alternate", expected="alternate-model")
+assert "线程绑定，经同意：x（run-5）" in command("report", "role-model", "6")
+run("", "--closeout", expected="alternate-model")
+run("alternate", "--model", "alternate-model", expected="alternate-model")
+reject("alternate", "alternate-model", "gpt-6.3-astra")
+
+for engine, model, other, rc in [("pi", "test/pi", "gpt-6.3-astra", 0), ("claude", "haiku", "opus", 0)]:
+    run(engine, "--role", "implement", "--engine", engine, "--model", model,
+        "--model-consent", "同意", expected=model, rc=rc)
+    run(engine, expected=model, rc=rc)
+    run(engine, "--model", model, expected=model, rc=rc)
+    reject(engine, model, other)
+
+
+def agy(thread, expected, *args):
+    run(thread, "--full-access", "测试同意", *args, expected=expected, rc=6)
+    argv = (temp / "binding.argv").read_bytes().split(b"\0")
+    assert argv[argv.index(b"--model") + 1].decode() == expected
+
+
+for role, alias, full in [("research", "sonnet", "claude-sonnet-5-5-medium"),
+                          ("implement", "opus", "claude-opus-5-5-high")]:
+    agy(alias, full, "--role", role, "--engine", "antigravity", "--model", alias, "--model-consent", "同意")
+    agy(alias, full)
+    agy(alias, full, "--model", alias)
+    reject(alias, full, "gemini")
+agy("opus", "claude-opus-5-5-medium", "--model", "claude-opus-5-5-medium")
+agy("opus", "claude-opus-5-5-low", "--effort", "low")
+agy("opus", "claude-opus-5-5-high")
+run("opus", "--effort", "xhigh", error="模型族 'claude-opus-5-5' 不支持档位 'xhigh'")
+
+agy("first-low", "claude-opus-5-5-low", "--role", "implement", "--engine", "antigravity",
+    "--model", "opus", "--model-consent", "同意", "--effort", "low")
+agy("first-low", "claude-opus-5-5-high")
+
+config = Path(env["FOREMAN_HOME"]) / "config.toml"
+saved = config.read_text()
+try:
+    config.write_text(saved.replace("gpt-6.3-astra", "new-default"))
+    run("implement", expected="gpt-6.3-astra")
+    run("fresh", "--role", "implement", expected="new-default")
+    (directory / "run-80.thread").write_text("old")
+    (directory / "run-80.cancelled").write_text("旧记录")
+    assert "老线程未绑定模型" in run("old", "--role", "implement", expected="new-default")
+    run("old", "--model", "custom", "--model-consent", "同意", expected="custom")
+    assert read_binding(directory, "old") is None
+finally:
+    config.write_text(saved)
+
+assert create_binding(directory, "race", "codex", "winner", "同意", 83)
+before = snapshot("race")
+assert not create_binding(directory, "race", "codex", "loser", None, 84)
+assert before == snapshot("race")
+run("race", "--role", "implement", "--model", "loser", error="另起")
+run("race", "--role", "implement", expected="winner")
+for name, content in [("broken", "{"), ("missing", "{}")]:
+    path = binding_path(directory, name)
+    path.write_text(content)
+    run(name, "--role", "implement", error=f"线程模型绑定文件损坏或无法读取：{path}")

@@ -779,10 +779,12 @@ import sys,re; p=sys.argv[1]; s=open(p).read(); s=re.sub(r'(?m)^thread_name = .*
 PY
 ptoml="$FOREMAN_HOME/projects/proj/foreman.toml"
 python3 -c 'import sys,re; p=sys.argv[1]; s=open(p).read(); s=s.replace("[engines]\n","[engines]\nconcurrency = 0\n",1) if "concurrency" not in s else re.sub(r"(?m)^concurrency = .*$","concurrency = 0",s); open(p,"w").write(s)' "$ptoml"
+expect_grep "新线程首轮并发取消" "并发已达上限" "$F" run 1 --thread cancelled-model --role implement --model retained --model-consent "同意" --prompt "$T/brief.md" --title x --timeout 30
 expect_grep "项目并发上限 0 → 拒绝派发" "并发已达上限" "$F" run 1 --role implement --prompt "$T/brief.md" --title x --timeout 30
 expect_grep "并发拒绝的轮次仍在 status 中可见" 'run#.*CANCELLED.*未开跑' "$F" status 1
 expect_rc "并发拒绝后的 wait 返回失败" 1 "$F" wait 1 --timeout 2 --interval 1 --no-report
 python3 -c 'import sys,re; p=sys.argv[1]; s=open(p).read(); s=re.sub(r"(?m)^concurrency = .*$","concurrency = 20",s); open(p,"w").write(s)' "$ptoml"
+expect_grep "首轮取消后仍沿用绑定模型" "model=retained" "$F" run 1 --thread cancelled-model --prompt "$T/brief.md" --title x --timeout 30
 printf '\n[broken\n' >> "$ptoml"
 expect_grep "项目 toml 语法错误被拦" "语法错误" "$F" status
 python3 -c 'import sys; p=sys.argv[1]; s=open(p).read().replace("\n[broken\n",""); open(p,"w").write(s)' "$ptoml"
@@ -1347,7 +1349,7 @@ expect_rc "Claude 回放整体退出码 0" 0 test "$claude_replay_rc" -eq 0
 echo "== claude 摘要器 =="
 python3 -B "$SKILL_DIR/tests/claude_events_replay.py" --selftest && ok "claude 事件夹具与旧引擎黄金输出" || bad "claude 事件夹具与旧引擎黄金输出"
 
-expect_rc "Claude --model haiku 经用户同意可单次覆盖" 0 env FOREMAN_SELFTEST=1 CLAUDE_BIN="$SKILL_DIR/tests/claude_replay.py" CLAUDE_REPLAY_SCENARIO=success "$F" run 1 --role implement --thread claude-haiku --engine claude --model haiku --model-consent "同意这轮用 haiku" --effort low --prompt "$T/brief.md" --title haiku --timeout 30 --no-check
+expect_rc "Claude --model haiku 经用户同意可建线程" 0 env FOREMAN_SELFTEST=1 CLAUDE_BIN="$SKILL_DIR/tests/claude_replay.py" CLAUDE_REPLAY_SCENARIO=success "$F" run 1 --role implement --thread claude-haiku --engine claude --model haiku --model-consent "同意这轮用 haiku" --effort low --prompt "$T/brief.md" --title haiku --timeout 30 --no-check
 claude_req="$(find "$steer_dir" -maxdepth 1 -name 'run-*.request.json' -print | sort -V | tail -1)"
 python3 - "$claude_req" <<'PY2' && ok "Claude 首轮写 session 且 argv 使用真实模板" || bad "Claude 首轮 argv / session"
 import json,pathlib,sys
@@ -1582,7 +1584,7 @@ if [ "$(cat "$model_dir/run-4.thread")" = worker ] && [ "$(cat "$model_dir/run-4
 else
   bad "closeout 线程 / 角色记录"
 fi
-"${model_run[@]}" --role implement --model alternate-model --model-consent x > "$T/model-consent.out" 2> "$T/model-consent.stderr"; model_rc=$?
+"${model_run[@]}" --role implement --thread alternate --model alternate-model --model-consent x > "$T/model-consent.out" 2> "$T/model-consent.stderr"; model_rc=$?
 if [ "$model_rc" -eq 4 ] && [ "$(cat "$model_dir/run-5.model-consent")" = x ] &&
     grep -Fq '本轮模型的用户同意原话: x' "$T/model-consent.stderr" &&
     python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))["model"]=="alternate-model"' "$model_dir/run-5.request.json"; then
@@ -1591,6 +1593,9 @@ else
   bad "run 模型同意留痕" "rc=$model_rc"
 fi
 expect_grep "run 报告展示用户同意原话" "本轮模型的用户同意原话: x" "$F" report role-model 5
+
+python3 -B "$SKILL_DIR/tests/thread_model_selftest.py" "$F" "$T" "$model_dir" &&
+  ok "四引擎模型绑定、收尾、配置变更、老线程、原子发布与损坏拒绝" || bad "线程模型绑定"
 
 source "$SKILL_DIR/tests/antigravity_selftest.sh"
 antigravity_selftest
