@@ -464,6 +464,11 @@ require_claude_slot() {
 
 require_antigravity_slot() {  # 友好预检；真正的保证是桥里的槽位锁
   local running limit; limit="$(antigravity_concurrency_limit)"; running="$(active_antigravity_runs)"
+  if [ "${1:-print}" = acp ] || { [ "${FOREMAN_SELFTEST:-}" = 1 ] && [ "${FOREMAN_SELFTEST_ACP:-}" = 1 ]; }; then
+    [ "$running" -eq 0 ] || die "整机同一时间最多 1 个 antigravity 轮次（ACP）"
+    python3 "$PY_ANTIGRAVITY" acp-preflight "$FOREMAN_ROOT/antigravity.slot"
+    return
+  fi
   [ "$running" -lt "$limit" ] || die "整机同一时间最多 ${limit} 个 antigravity 轮次：已有 $running 个在跑（所有项目合计）。先 foreman wait 等一个结束，或改 [engines.antigravity] concurrency（上限 3；agy 已知 bug #1884：并发启动会接管别的会话）"
 }
 
@@ -855,7 +860,11 @@ exec_call() {
   { kill "$wd" && wait "$wd"; } >/dev/null 2>&1 || true
   # review --out：复审者只读写不了文件，由脚本把报告（最后一条消息）拷到编排者指定的位置；先拷再写 rc，wait 看到结束时文件已在（antigravity 由桥自己在写 .rc 前完成）
   if [ "$engine" != "antigravity" ] && [ -s "$f.out" ] && [ -s "$f.last.md" ]; then cp "$f.last.md" "$(cat "$f.out")" 2>/dev/null || true; fi
-  printf '%s' "$rc" > "$f.rc"
+  if [ "$engine" = antigravity ] && python3 -c 'import json,sys; sys.exit(json.load(open(sys.argv[1])).get("transport") != "acp")' "$f.request.json"; then
+    [ -s "$f.rc" ] || publish_marker "$f.rc" 1
+  else
+    printf '%s' "$rc" > "$f.rc"
+  fi
   rm -f "$f.pid"
   if [ -n "$rmwt" ] && [ -d "$rmwt" ]; then
     git -C "$MAIN_REPO" worktree remove --force "$rmwt" || echo "!! 一次性副本未能删除: $rmwt" >&2
@@ -2679,6 +2688,7 @@ EOF
       if [ "$eng" = antigravity ] && [ -f "$f.request.json" ]; then
         model_detail="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("model") or "")' "$f.request.json" 2>/dev/null || true)"
         model_detail="${model_detail:+  model=$model_detail}"
+        if [ "$st" = RUNNING ] && [ -f "$f.reaping" ]; then model_detail="$model_detail  正在回收"; fi
       fi
       case "$st" in
         DEAD)            echo "$id  $kind#$n  $eng  DEAD  $(lost_reason "$f")$model_detail" ;;

@@ -5,13 +5,18 @@ import io
 import json
 import os
 from pathlib import Path
+import signal
+import subprocess
 import sys
+import time
+from unittest.mock import patch
 import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from antigravity_acp import ACPClient, EOF, FRAME_LIMIT, USAGE, open_acp
 import summarize
+import antigravity as bridge
 
 MODEL, BG, FINAL = "claude-sonnet-5-5", "STEERED_BG_130", "FINAL_REPORT_130"
 # input / output / cachedRead / cachedWrite / thought / total
@@ -63,7 +68,16 @@ def server(case, load):
     choices = dict(mode=["default", "auto"], model=[current["model"], MODEL], thought_level=["high", "low", "xhigh"])
     if case == "A":  # 载入后即使值相同也须逐项重设
         current.update(mode="auto", model=MODEL, thought_level="low")
+    if "ACP_CASE" in os.environ:
+        assert os.getpgrp() == os.getpid()
+        with open("starts", "a") as fh:
+            print(os.getpid(), file=fh)
     init = read("initialize")
+    if case == "auth":
+        print("Authentication required", file=sys.stderr, flush=True)
+        return
+    if case == "startup":
+        return send(id=init["id"], error=dict(code=500, message="Eligibility check failed"))
     assert init["params"]["protocolVersion"] == 1 and init["params"]["clientCapabilities"] == dict(
         fs=dict(readTextFile=False, writeTextFile=False), terminal=False, elicitation=dict(form={}))
     send(id=init["id"], result=dict(protocolVersion=1, agentCapabilities=dict(loadSession=case != "unsupported")))
@@ -118,8 +132,30 @@ def server(case, load):
     if case in ("early_text", "early_before"):
         return send(method="barrier")
     m = read("session/prompt")
-    assert m["params"] == dict(sessionId="s", prompt=[dict(type="text", text="task")])
+    expected = "role\n\n---\n\ntask" if "ACP_CASE" in os.environ else "task"
+    assert m["params"] == dict(sessionId="s", prompt=[dict(type="text", text=expected)])
     rid = m["id"]
+    if case in ("quota", "business"):
+        return send(id=rid, error=dict(code=429, message="RESOURCE_EXHAUSTED" if case == "quota" else "429"))
+    if case == "hold":
+        command("sleep")
+        Path("ready").touch()
+        assert read("session/cancel") == dict(jsonrpc="2.0", method="session/cancel", params=dict(sessionId="s"))
+        send(id=rid, result=dict(stopReason="cancelled"))
+        send(id="q", method="elicitation/create", params=dict(sessionId="s"))
+        send(id=7, method="session/request_permission", params=dict(sessionId="s"))
+        assert read()["result"] == dict(action="cancel")
+        assert read()["result"] == dict(outcome=dict(outcome="cancelled"))
+        time.sleep(.05)
+        command("sleep", "failed")
+        return
+    if case == "orphan":
+        child = subprocess.Popen([sys.executable, "-c", "import signal,time; signal.signal(signal.SIGTERM,signal.SIG_IGN); time.sleep(8)"],
+                                 start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+        Path("child").write_text(str(child.pid))
+        command("bg")
+        time.sleep(.4)
+        command("bg", "completed")
     if case == "before_next":
         text(3, "old")
         text(5, "## STATUS")
@@ -407,6 +443,98 @@ class Replay(unittest.IsolatedAsyncioTestCase):
             log.flush()
             self.assertEqual(summarize.report(log.name, None), 0)
         return out.getvalue()
+
+
+class Lifecycle(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        d = self.d = Path(tmp.name).resolve()
+        (d / "agy").write_text(f'#!/bin/sh\nexec "{sys.executable}" -B "{Path(__file__).resolve()}" "$@" "$ACP_CASE" 0\n')
+        (d / "agy").chmod(0o700)
+        (d / "dev").write_text("role")
+        (d / "task").write_text("task")
+        self.env = dict(os.environ, FOREMAN_SELFTEST="1", FOREMAN_TEST_ACP_SCALE=".12",
+                        FOREMAN_AGY_PROCESS_PATTERN="NO-SUCH-AGY", FOREMAN_AGY_BIN=str(d / "agy"), PYTHONDONTWRITEBYTECODE="1")
+        self.req = dict(transport="acp", model=MODEL, effort="low", work_dir=str(d), timeout=10, concurrency=3,
+                        dev_instructions_path=str(d / "dev"), prompt_path=str(d / "task"), slot_prefix=str(d / "slot"),
+                        launch_lock_path=str(d / "launch"), report_marker="## STATUS", full_access_reason="test",
+                        user_explicitly_approved_full_access=True)
+
+    def request(self, case, **extra):
+        path = self.d / (case + ".request.json")
+        path.write_text(json.dumps(dict(self.req, jsonl_path=str(self.d / (case + ".log")),
+                                        last_path=str(self.d / (case + ".last.md")), **extra)))
+        return path
+
+    def launch(self, case, **extra):
+        path = self.request(case, **extra)
+        return subprocess.Popen([sys.executable, bridge.__file__, "run", str(path)], env=dict(self.env, ACP_CASE=case))
+
+    def check(self, case, rc, proc=None, **extra):
+        proc = proc or self.launch(case, **extra)
+        self.assertEqual(proc.wait(timeout=24), rc, case)
+        self.assertEqual((self.d / (case + ".rc")).read_text(), str(rc))
+        events = list(map(json.loads, (self.d / (case + ".log")).read_text().splitlines()))
+        self.summary = events[-1]["_foreman"]
+        self.assertEqual(self.summary["rc"], rc)
+        return events
+
+    def test_codes(self):
+        for case, rc in (("startup", 3), ("auth", 4), ("quota", 4), ("business", 1), ("last", 6), ("ok", 0)):
+            self.check(case, rc, out_path=str(self.d / "out"))
+            self.assertEqual(self.summary["prompt_ready"], case not in ("startup", "auth"))
+        self.assertEqual(len((self.d / "starts").read_text().splitlines()), 6)
+        self.assertEqual((self.d / "out").read_text(), "  ## STATUS  \n答复")
+        self.env["FOREMAN_AGY_PROCESS_PATTERN"] = ".*"
+        self.check("foreign", 3)
+        self.assertIn("外来", self.summary["reason"])
+
+    def test_cancel(self):
+        for release in (True, False):
+            proc = self.launch("hold", timeout=10 if release else 1)
+            if release:
+                for _ in range(100):
+                    if (self.d / "ready").exists():
+                        break
+                    time.sleep(.05)
+                self.check("busy", 3)
+                self.assertIn("并发", self.summary["reason"])
+                self.assertEqual(bridge.verify_and_term(str(self.d / "hold.request.json"), proc.pid, True), 0)
+            events = self.check("hold", 143, proc)
+            self.assertEqual([e["choice"] for e in events if "choice" in e], ["cancel", "cancelled"])
+            self.assertEqual([e["status"] for e in events if e.get("acp") == "late_tool"], ["failed"])
+
+    def test_orphan(self):
+        events = self.check("orphan", 1)
+        self.assertEqual([e["signal"] for e in events if "signal" in e], ["SIGTERM", "SIGKILL"])
+        self.assertNotIn((self.d / "child").read_text(), bridge.acp_processes())
+        self.assertFalse((self.d / "slot.acp-cleanup.json").exists())
+
+    def test_residual(self):
+        record = self.d / "slot.acp-cleanup.json"
+        sample = bridge.ACPFamily.sample
+        with patch.dict(os.environ, self.env, ACP_CASE="orphan"), patch.object(bridge, "SELFTEST", True), \
+                patch.object(bridge.ACPFamily, "sample", lambda family, sig=None: sample(family)):
+            self.assertEqual(bridge.run_bridge(self.request("orphan")), 1)
+        self.assertEqual(json.loads(record.read_text())["state"], "residual")
+        self.check("blocked", 3)
+        self.assertIn("人工核对", self.summary["reason"])
+        child = (self.d / "child").read_text()
+        for _ in range(90):
+            if child not in bridge.acp_processes():
+                break
+            time.sleep(.1)
+        self.check("clear", 0)
+        self.assertFalse(record.exists())
+
+    def test_identity(self):
+        rows = bridge.acp_processes()
+        pid = str(os.getpid())
+        family = bridge.ACPFamily(self.d / "slot.acp-cleanup.json", pid, {pid: dict(rows[pid], start="old")})
+        with patch.object(os, "kill") as kill:
+            family.sample(signal.SIGTERM)
+            kill.assert_not_called()
 
 
 if __name__ == "__main__":

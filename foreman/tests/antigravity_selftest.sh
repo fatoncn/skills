@@ -369,6 +369,12 @@ p = pathlib.Path(sys.argv[1]); p.write_text(p.read_text().replace("[engines.anti
 PY2
   local sleepers=() i
   sleep 60 & sleepers+=($!); printf '%s' "$!" > "$steer_dir/run-95.pid"; printf 'antigravity' > "$steer_dir/run-95.engine"
+  touch "$steer_dir/run-95.jsonl" "$steer_dir/run-95.reaping"; printf '{"transport":"acp"}' > "$steer_dir/run-95.request.json"
+  expect_grep "ACP 回收期间保持 RUNNING" "run#95 .*RUNNING .*正在回收" "$F" status 1
+  rm -f "$steer_dir/run-95.jsonl" "$steer_dir/run-95.reaping" "$steer_dir/run-95.request.json"
+  files_before="$(ls "$steer_dir" | grep -E '^run-[0-9]+\.' | sort)"
+  agy_expect_reject "ACP 配置 3 仍只允许 1 个" "最多 1 个 antigravity" env FOREMAN_SELFTEST_ACP=1 "${run_agy[@]}" --thread agy-acp --full-access "测试同意"
+  [ "$files_before" = "$(ls "$steer_dir" | grep -E '^run-[0-9]+\.' | sort)" ] && ok "ACP 拒派不分配轮号" || bad "ACP 拒派新增轮次"
   sleep 60 & sleepers+=($!); printf '%s' "$!" > "$steer_dir/review-96.pid"; printf 'antigravity' > "$steer_dir/review-96.engine"
   expect_grep "status 末行显示 antigravity 上限 3（含 review 轮次）" "antigravity: 2 / 上限 3" "$F" status 1
   "${agy_env[@]}" "$F" run 1 --role implement --engine antigravity --thread agy-n3a --prompt "$T/brief.md" --full-access "测试同意" --title n3a --no-check --timeout 60 > "$T/agy-n3a.out" 2>&1

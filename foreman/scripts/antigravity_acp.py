@@ -51,7 +51,9 @@ class ACPClient:
         self.phase = "initialize"
         self.received = self.rx = 0
         self.loading_after = self.configured_at = self.first_prompt = None
-        self.terminal = self.early_text = False
+        self.terminal = self.early_text = self.cancelling = False
+        self.rpc_message = ""
+        self.stopped = lambda: False
         self.results = {}  # 同步 RPC 取走结果后，replies 只保留本轮去重摘要
 
     def log(self, **event):
@@ -114,6 +116,10 @@ class ACPClient:
         return rid
 
     async def rpc(self, method, **params):
+        async with asyncio.timeout(None if method == "session/load" else 30):
+            return await self._rpc(method, params)
+
+    async def _rpc(self, method, params):
         self.phase = method
         rid = await self.request(method, **params)
         while rid in self.pending:
@@ -169,9 +175,12 @@ class ACPClient:
         method, boundary = self.pending.pop(rid)
         require(self.rx > boundary, "premature_reply")
         self.replies[rid] = digest
+        if self.cancelling and method == "session/prompt" and not self.pending:
+            self.terminal = True
         if "error" in msg:
             code = msg["error"]["code"]
             require(type(code) is int, "invalid_error")
+            self.rpc_message = str(msg["error"].get("message") or "")
             self.emit("rpc_error", id=rid, method=method, code=code)
             if method == "session/prompt":
                 return
@@ -194,8 +203,11 @@ class ACPClient:
         choice, sent = None, False
         try:
             require(self.sid and p.get("sessionId") == self.sid, "foreign_request")
-            require(not self.terminal, "request_after_terminal")
-            if permission:
+            self.cancelling |= self.stopped()
+            require(self.cancelling or not self.terminal, "request_after_terminal")
+            if permission and self.cancelling:
+                choice, result = "cancelled", {"outcome": {"outcome": "cancelled"}}
+            elif permission:
                 identifier(tool["toolCallId"])
                 choices = [o["optionId"] for o in p["options"] if o["kind"] == "allow_once"]
                 require(len(choices) == 1, "no_unique_allow_once")
@@ -275,20 +287,26 @@ class ACPClient:
         if self.configured_at is not None and self.first_prompt is None:
             await self.drain_received()
             self.phase = "session/prompt"
-        require(self.phase == "session/prompt" and not self.terminal, "not_ready")
+        require(self.phase == "session/prompt" and not self.terminal and not self.stopped(), "not_ready")
         return await self.request("session/prompt", sessionId=self.sid, prompt=[dict(type="text", text=text)])
 
-    async def run(self, req, prompt, ref=None):
+    def begin(self, req, ref):
         marker = {k: req.get(k) for k in ("role", "model", "effort", "full_access_reason", "work_dir", "report_marker")}
         self.log(_foreman=dict(engine="antigravity", transport="acp", conversation_id=ref, **marker))
+
+    async def exchange(self, req, prompt, ref):
+        await self.start(req, ref)
+        await self.prompt(prompt)
+        while self.pending:
+            await self.receive()
+        self.terminal = True
+        await self.drain_received()
+
+    async def run(self, req, prompt, ref=None):
+        self.begin(req, ref)
         reader = asyncio.create_task(self.read())
         try:
-            await self.start(req, ref)
-            await self.prompt(prompt)
-            while self.pending:
-                await self.receive()
-            self.terminal = True
-            await self.drain_received()
+            await self.exchange(req, prompt, ref)
             summary = scan(self.events)["antigravity_meta"]["decision"]
         except (OSError, asyncio.TimeoutError, ValueError, KeyError, TypeError, AttributeError) as exc:
             reason = str(exc) if isinstance(exc, ProtocolError) else type(exc).__name__

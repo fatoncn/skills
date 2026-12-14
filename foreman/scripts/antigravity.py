@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Antigravity CLI（agy）非交互桥（beta）。
 
+transport=acp 仅供内部测试，单槽且不重试。以下说明适用于默认 print 路径。
 每轮一个 ``agy -p`` 进程；stdout 的 NDJSON 原样写入 jsonl，首尾补 foreman 账本事件。
 agy 的退出码不透传：成功只看 result 事件，再按 claude 桥的 rc 语义映射
 （0 成功 / 1 agy 跑了但失败 / 3 未开跑 / 4 引擎不可用 / 6 缺报告标记 / 143 被 foreman 终止）。
@@ -10,6 +11,8 @@ agy 的退出码不透传：成功只看 result 事件，再按 claude 桥的 rc
 """
 from __future__ import annotations
 
+import asyncio
+from contextlib import ExitStack
 import fcntl
 import json
 import os
@@ -273,11 +276,258 @@ def classify(res: dict | None, expected: str | None, marker: str = "") -> tuple[
     return 0, "success", "success"
 
 
+def acp_processes():
+    """只读可执行名，不取 argv。固定区域与时区，让跨轮 lstart 可比较。"""
+    out = subprocess.run(["ps", "-axww", "-o", "pid=,ppid=,pgid=,uid=,stat=,lstart=,comm="],
+                         env=dict(os.environ, LC_ALL="C", TZ="UTC"), capture_output=True, text=True,
+                         errors="replace", timeout=1, check=True).stdout
+    rows = {}
+    for line in out.splitlines():
+        pid, parent, group, uid, state, *rest = line.split(None, 10)
+        if len(rest) < 5:
+            raise ValueError("missing lstart")
+        if not state.startswith("Z"):
+            rows[pid] = dict(ppid=parent, pgid=group, uid=uid, start=" ".join(rest[:5]), comm=rest[5] if len(rest) > 5 else "")
+    if str(os.getpid()) not in rows:
+        raise ValueError("incomplete process table")
+    return rows
+
+
+class ACPFamily:
+    def __init__(self, path, root, members):
+        self.path, self.root, self.members = path, root, members
+
+    def save(self, state):
+        write_json(self.path, dict(state=state, bridge_pid=os.getpid(), root=self.root, members=self.members))
+
+    def sample(self, sig=None, state="tracking"):
+        rows = acp_processes()
+        before = len(self.members)
+        if not before:
+            root = rows[self.root]
+            if root["ppid"] != str(os.getpid()) or root["pgid"] != self.root:
+                raise ValueError("unverified root")
+            self.members[self.root] = root
+        live = {p for p, old in self.members.items() if p in rows and rows[p]["start"] == old["start"]
+                and rows[p]["uid"] == old["uid"]}
+        while new := {p for p, row in rows.items() if row["ppid"] in live} - self.members.keys():
+            self.members.update({p: rows[p] for p in new})
+            live.update(new)
+        if len(self.members) != before:
+            self.save(state)
+        if sig:
+            for pid in live:  # 仅发给刚核过的成员，不对可能混入其他进程的组广播
+                try:
+                    os.kill(int(pid), sig)
+                except (ProcessLookupError, PermissionError):
+                    pass  # 继续复查，仍存活则升级或记残留
+        return live or any(row["pgid"] == self.root for row in rows.values())
+
+
+def reserve_acp(prefix, stack):
+    # 独占整个 print 槽池，也防止另一个项目在 ACP 期间从槽 1/2 启动。
+    for limit in range(1, SLOT_MAX + 1):
+        fd = take_slot(prefix, limit)
+        if fd is None:
+            raise RuntimeError("antigravity ACP 并发已满（全机最多 1 个）")
+        stack.callback(os.close, fd)
+        if limit == 1:
+            slot = fd
+    record = pathlib.Path(prefix + ".acp-cleanup.json")
+    if record.exists():
+        try:
+            old = json.loads(record.read_text())
+            family = ACPFamily(record, old["root"], old["members"])
+            if old["state"] != "residual" or family.root not in family.members or family.sample(state="residual"):
+                raise ValueError
+            record.unlink()
+        except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError):
+            raise RuntimeError(f"ACP 清理未核清，请人工核对 {record}")
+    return slot, record
+
+
+async def reap_acp(client, family, proc, reader, stop):
+    from antigravity_acp import ProtocolError
+    scale = float(os.getenv("FOREMAN_TEST_ACP_SCALE", "1")) if SELFTEST else 1
+    start = stop.when or time.monotonic()
+    forced = False
+    if any(method == "session/prompt" for method, _ in client.pending.values()):
+        client.cancelling = True
+        try:
+            async with asyncio.timeout_at(start + 4 * scale):
+                await client.write(method="session/cancel", params=dict(sessionId=client.sid))
+                while client.pending:
+                    await client.drain_received()
+                    if client.pending:
+                        family.sample()
+                        await asyncio.sleep(.05)
+                client.terminal = True
+        except (OSError, ProtocolError) as exc:
+            client.emit("cancel_error", reason=type(exc).__name__)
+        until = min(start + 7 * scale, time.monotonic() + 3 * scale)
+        while not reader.done() and time.monotonic() < until:
+            try:
+                async with asyncio.timeout_at(until):
+                    await client.drain_received()
+            except (OSError, ProtocolError) as exc:
+                client.emit("cancel_error", reason=type(exc).__name__)
+            family.sample()
+            await asyncio.sleep(.05)
+    proc.stdin.close()
+    closed = min(start + 7 * scale, time.monotonic())
+    for sig, seconds in ((None, 3), (signal.SIGTERM, 13), (signal.SIGKILL, 15)):
+        if sig:
+            forced = True
+            client.emit("reap", signal=sig.name)
+        while True:
+            live = family.sample(sig)
+            sig = None
+            if not live and proc.returncode is not None and reader.done():
+                family.path.unlink()
+                await client.drain_received()
+                return forced
+            if time.monotonic() >= closed + seconds * scale:
+                break
+            await asyncio.sleep(.08)
+    family.save("residual" if live else "unverified")
+    return True
+
+
+async def run_acp(req, stem, jsonl, stderr_path, stack, stop):
+    from antigravity_acp import ACPClient, ProtocolError, open_acp, require, scan
+    log = stack.enter_context(jsonl.open("w", encoding="utf-8", buffering=1))
+
+    def record_event(event):
+        print(json.dumps(event, ensure_ascii=False), file=log)
+        if event.get("acp") == "session":
+            lock.close()
+        if event.get("acp") == "tool" and event.get("status") in ("pending", "in_progress"):
+            family.sample()
+
+    client = ACPClient(None, None, record_event)
+    ref = req.get("conversation_id") or None
+    client.stopped = stop.is_set
+    client.begin(req, ref)
+    client.phase = "preflight"
+    proc = job = family = failure = down = None
+    forced = False
+    try:
+        consent = req.get("full_access_reason")
+        require(req.get("user_explicitly_approved_full_access") is True and isinstance(consent, str)
+                and consent.strip().lower() not in ("", "true", "false"), "missing_consent")
+        require(req.get("work_dir") and req["slot_prefix"] and req["launch_lock_path"], "missing_paths")
+        prompt = "\n\n---\n\n".join(pathlib.Path(req[k]).read_text() for k in ("dev_instructions_path", "prompt_path"))
+        slot, record = reserve_acp(req["slot_prefix"], stack)
+        stack.callback(os.ftruncate, slot, 0)
+        client.phase = "launch"
+        launch = take_launch_lock(req["launch_lock_path"], stop)
+        require(launch is not None, "launch_lock_timeout")
+        lock = stack.enter_context(ExitStack())
+        lock.callback(os.close, launch)
+        require(not live_agy_processes(), "外来 agy，请先关闭再派")
+        stderr = stack.enter_context(stderr_path.open("w+b"))
+        require(not stop.is_set(), "interrupted")
+        write_json(record, dict(state="spawning", bridge_pid=os.getpid()))
+        try:
+            proc = await open_acp(resolve_agy(req), "acp", cwd=req["work_dir"], start_new_session=True, stderr=stderr)
+        except OSError:
+            record.unlink()
+            raise
+        client.reader, client.writer = proc.stdout, proc.stdin
+        reader = asyncio.create_task(client.read())
+        family = ACPFamily(record, str(proc.pid), {})
+        family.save("tracking")
+        family.sample()
+        write_slot(slot, bridge_pid=os.getpid(), agy_pid=proc.pid)
+        asyncio.get_running_loop().call_later(LAUNCH_WAIT, lock.close)
+        job = asyncio.create_task(client.exchange(req, prompt, ref))
+        while not stop.is_set():
+            if client.first_prompt is None:
+                down = engine_failure(None, stderr_path.read_text(errors="replace"), True, False)[0]
+                if down:
+                    break
+            if job.done():
+                await job
+                break
+            await asyncio.wait([job], timeout=.1)
+            family.sample()
+    except Exception as exc:
+        failure = str(exc) if isinstance(exc, (ProtocolError, RuntimeError)) else type(exc).__name__
+        client.emit("protocol_error", phase=client.phase, reason=failure)
+    finally:
+        if family:
+            reaping = pathlib.Path(str(stem) + ".reaping")
+            lock.close()
+            if job:
+                job.cancel()
+                await asyncio.gather(job, return_exceptions=True)
+            try:
+                reaping.touch()
+                forced = await reap_acp(client, family, proc, reader, stop)
+            except Exception as exc:
+                proc.stdin.close()
+                if family.path.exists():
+                    family.save("unverified")
+                failure = failure or type(exc).__name__
+                client.emit("cleanup_error", reason=type(exc).__name__)
+            reader.cancel()
+            await asyncio.gather(reader, return_exceptions=True)
+            reaping.unlink(missing_ok=True)
+    meta = scan(client.events)["antigravity_meta"]
+    decision = meta["decision"]
+    rc, reason = decision["rc"], decision["reason"]
+    ready = client.first_prompt is not None
+    down = down or engine_failure(None, client.rpc_message, True, False)[0]
+    if failure:
+        rc, reason = (1 if ready or client.early_text else 3), failure
+    if forced:
+        rc, reason = 1, "forced_cleanup"
+    if down:
+        rc, reason = 4, down
+    if stop.is_set():
+        rc, reason = 143, "interrupted"
+    cleanup = bool(family and family.path.exists())
+    if cleanup and rc != 143:
+        rc, reason = 1, "cleanup_unverified"
+    mid = decision.get("messageId")
+    body = meta["messages"].get(mid, {}).get("text", "")
+    if rc:
+        note = f"请人工核对 {family.path}" if cleanup else ""
+        body = f"## foreman：ACP 本轮失败（rc={rc} {reason}）\n{note}\n\n" + body
+    try:
+        write_out_file(pathlib.Path(req["last_path"]), body)
+        if req.get("out_path"):
+            write_out_file(pathlib.Path(req["out_path"]), body)
+    except OSError:
+        if rc == 0:
+            rc, reason = 1, "out_copy_failed"
+    client.log(_foreman=dict(type="turn_summary", rc=rc, reason=reason, phase=client.phase, prompt_ready=ready,
+                             pending=list(client.pending), unknown=dict(client.unknown), raw_rc=proc.returncode if proc else None,
+                             usage_basis="per_prompt", messageId=mid, cleanup_unverified=cleanup, ended_at=now_iso()))
+    write_out_file(pathlib.Path(str(stem) + ".rc"), str(rc))
+    return rc
+
+
 def run_bridge(request_path: pathlib.Path) -> int:
     req = json.loads(request_path.read_text(encoding="utf-8"))
     stem = pathlib.Path(str(request_path)[:-len(".request.json")])
     jsonl = pathlib.Path(req["jsonl_path"])
     stderr_path = pathlib.Path(req.get("stderr_path") or str(stem) + ".stderr")
+    if req.get("transport") == "acp":
+        with ExitStack() as stack:
+            stop = threading.Event()
+            stop.when = None
+
+            def interrupt(*_):
+                if stop.when is None:
+                    stop.when = time.monotonic()
+                    stop.set()
+
+            for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGALRM):
+                stack.callback(signal.signal, sig, signal.signal(sig, interrupt))
+            signal.setitimer(signal.ITIMER_REAL, max(.001, float(req["timeout"])))
+            stack.callback(signal.setitimer, signal.ITIMER_REAL, 0)
+            return asyncio.run(run_acp(req, stem, jsonl, stderr_path, stack, stop))
     final_rc, subtype, reason = 3, "launch_error", ""
     raw_rc, interrupted = None, False
     proc: subprocess.Popen | None = None
@@ -541,6 +791,16 @@ def run_bridge(request_path: pathlib.Path) -> int:
 
 
 def main() -> int:
+    if sys.argv[1:2] == ["acp-preflight"] and len(sys.argv) == 3:
+        try:
+            with ExitStack() as stack:
+                reserve_acp(sys.argv[2], stack)
+                if live_agy_processes():
+                    raise RuntimeError("外来 agy，请先关闭再派")
+            return 0
+        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            print(f"foreman: {exc}", file=sys.stderr)
+            return 3
     if len(sys.argv) in (4, 5) and sys.argv[1] == "verify" and sys.argv[2:4] and sys.argv[3].isdigit():
         return verify_and_term(sys.argv[2], int(sys.argv[3]), send=sys.argv[4:] == ["TERM"])
     if len(sys.argv) != 3 or sys.argv[1] != "run":
