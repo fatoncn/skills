@@ -287,6 +287,11 @@ assert json.load(open(sys.argv[1]))["ref"] == sys.argv[2]
 PY2
   then ok "antigravity 续跑（replay 响应无报告标记 → rc 6）：第二轮 session/load 带 <第一轮 id>，同意取自本机配置"; else bad "antigravity 续跑" "rc=${rc} conv=${conv_run}"; fi
   expect_grep "本机配置的同意原话进 report 横幅" "用户同意原话 本机配置同意原话" "$F" report 1
+  local review_before
+  review_before="$(ls "$steer_dir" | grep -E '^review-[0-9]+\.' | sort)"
+  agy_expect_reject "ACP 复审拒绝无档位模型" "ACP 每轮必须设置档位，该模型不支持" "${agy_env[@]}" "$F" review 1 --engine antigravity --model gemini-pro-orchestrator --model-consent "同意" --effort high
+  [ "$review_before" = "$(ls "$steer_dir" | grep -E '^review-[0-9]+\.' | sort)" ] && ok "无档位模型复审不分配轮号" || bad "无档位模型留下复审轮次"
+
   cp "$T/config.before-antigravity.toml" "$cfg"
 
   # ---- 推理档：--effort / 角色配置 effort 换模型名的档位后缀 ----
@@ -383,14 +388,6 @@ PY2
   agy_expect_reject "ACP 第 4 路预检拒绝" "最多 3 个 antigravity" "${acp_probe[@]}"
   [ "$files_before" = "$(ls "$steer_dir" | grep -E '^run-[0-9]+\.' | sort | tr '\n' ' ')" ] && ok "N=3 被拒同样不分配轮号" || bad "N=3 被拒后票上留下了轮次"
   kill "${sleepers[@]}" 2>/dev/null; wait "${sleepers[@]}" 2>/dev/null; rm -f "$steer_dir"/run-9[567].* "$steer_dir"/review-96.*
-  python3 - "$cfg" <<'PY2'
-import pathlib, sys
-p = pathlib.Path(sys.argv[1]); p.write_text(p.read_text().replace("[engines.antigravity]\nconcurrency = 3\n", "[engines.antigravity]\nconcurrency = 4\n", 1))
-PY2
-  expect_grep "concurrency > 3 派发时明确报错" "只能是 1-3" "${run_agy[@]}" --thread agy-n4 --full-access "测试同意" --title n4
-  expect_grep "concurrency > 3 时 status 不崩，提示非法" "只能是 1-3" "$F" status 1
-  cp "$T/config.before-antigravity.toml" "$cfg"
-
   # ---- release 能停反重力轮次 ----
   rm -f "$T/agy-rel.pids"
   "${agy_env[@]}" AGY_REPLAY_SCENARIO=hang AGY_REPLAY_PIDS="$T/agy-rel.pids" "$F" run 1 --role implement --engine antigravity --thread agy-rel --prompt "$T/brief.md" \
@@ -398,6 +395,13 @@ PY2
   for i in $(seq 1 100); do [ -f "$T/agy-rel.pids" ] && [ "$(wc -w < "$T/agy-rel.pids")" -ge 2 ] && break; sleep 0.1; done
   local rel_n rel_agy rel_child; read -r rel_agy rel_child < "$T/agy-rel.pids"
   rel_n="$(ls "$steer_dir" | sed -n 's/^run-\([0-9]*\)\.engine$/\1/p' | sort -n | tail -1)"
+  expect_grep "同线程二派前还有两个空槽" "antigravity: 1 / 上限 配置 3，ACP 有效 3" "$F" status 1
+  files_before="$(ls "$steer_dir" | grep -E '^run-[0-9]+\.' | sort)"
+  agy_expect_reject "ACP 有空槽仍拒绝同线程二派" "该线程上一轮还在跑" "${run_agy[@]}" --thread agy-rel --full-access "测试同意" --detach
+  if [ "$files_before" = "$(ls "$steer_dir" | grep -E '^run-[0-9]+\.' | sort)" ] && kill -0 "$rel_agy"; then
+    ok "同线程二派未留下轮次文件，原轮仍在跑"
+  else bad "同线程二派污染轮次或中断了原轮"; fi
+  expect_grep "同线程二派后 status 仍显示原轮在跑" "run#$rel_n .*RUNNING" "$F" status 1
   sleep 60 & pid=$!; printf '%s' "$pid" > "$steer_dir/run-98.pid"; printf 'antigravity' > "$steer_dir/run-98.engine"; printf 'agy-rel' > "$steer_dir/run-98.thread"
   local rel_t0=$SECONDS rel_out; rel_out="$("$F" release 1 --thread agy-rel 2>&1)"
   if printf '%s' "$rel_out" | grep -q "已停止 antigravity 轮次" && [ $((SECONDS - rel_t0)) -lt 10 ]; then ok "release 停反重力轮次，且 rc 文件一出现就返回（没白等满宽限期）"
@@ -407,6 +411,14 @@ PY2
   else bad "release 后轮次状态" "rc=$(cat "$steer_dir/run-$rel_n.rc" 2>/dev/null) agy=$rel_agy child=$rel_child"; fi
   if kill -0 "$pid" 2>/dev/null; then ok "release 核实身份：pid 文件指向别的进程时不发信号"; else bad "release 误杀了身份不符的进程"; fi
   kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; rm -f "$steer_dir"/run-98.*
+
+  python3 - "$cfg" <<'PY2'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1]); p.write_text(p.read_text().replace("[engines.antigravity]\nconcurrency = 3\n", "[engines.antigravity]\nconcurrency = 4\n", 1))
+PY2
+  expect_grep "concurrency > 3 派发时明确报错" "只能是 1-3" "${run_agy[@]}" --thread agy-n4 --full-access "测试同意" --title n4
+  expect_grep "concurrency > 3 时 status 不崩，提示非法" "只能是 1-3" "$F" status 1
+  cp "$T/config.before-antigravity.toml" "$cfg"
 
   if printf '%s\n' "$doctor_nogit_out" | grep -q -- '--- antigravity' && printf '%s\n' "$doctor_nogit_out" | grep -q 'agy fake-1.0'; then
     ok "doctor 有 antigravity 小节且走假 agy"

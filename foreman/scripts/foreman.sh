@@ -1381,6 +1381,10 @@ resolve_antigravity_model_effort() {  # <cmd> <role> <explicit model> <specified
   local cmd="$1" role="$2" explicit="$3" specified="$4" effort="$5" consent="$6"
   local model="${explicit:-$specified}" alias_family="" tier
   [ -n "$model" ] || die "角色 ${role} 没有 antigravity 档位，在 [roles.${role}.antigravity] 配 model，或用 --model 加 --model-consent"
+  case "$(antigravity_family "$model")" in
+    gemini-pro-orchestrator|gemini-pro-orchestrator-neon|gemini-pro-orchestrator-argon)
+      die "${cmd}: ACP 每轮必须设置档位，该模型不支持：$model" ;;
+  esac
   case "$explicit" in
     opus|sonnet) alias_family="claude-${explicit}-5-5" ;;
     gemini) alias_family="gemini-4-neon" ;;
@@ -1572,6 +1576,17 @@ cmd_run() {
   local binding specified_model bound_run="" requested_model="$model" requested_effort="$effort"
   local transport=() thread
   if [ "$engine" = antigravity ]; then
+    # 持轮次锁检查全部在跑的轮次，不能让较新的失败轮次遮住仍在跑的同线程。
+    local active_pid active_stem
+    for active_pid in "$dir"/run-*.pid; do
+      [ -f "$active_pid" ] || continue
+      active_stem="${active_pid%.pid}"
+      [ ! -e "$active_stem.rc" ] && [ -f "$active_stem.thread" ] || continue
+      [ "$(cat "$active_stem.thread")" = "$tname" ] || continue
+      if round_live_pid "$active_stem" antigravity >/dev/null; then
+        die "run: 该线程上一轮还在跑（${tname}，${active_stem##*/}），请等它结束或 release 后再派"
+      fi
+    done
     thread="$(thread_get "$issue" "$tname" ref)"
     transport=(acp "${rec_role:-$rec_engine}" "$thread" "$(thread_get "$issue" "$tname" runs)")
   fi

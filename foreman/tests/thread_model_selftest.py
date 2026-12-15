@@ -189,6 +189,12 @@ agy("opus", "claude-opus-5-5-high")
 run("opus", "--effort", "max", error="只接受 low / medium / high / xhigh")
 
 
+for suffix in ("", "-neon", "-argon"):
+    for effort in ((), ("--effort", "high")):
+        preflight_error("ACP 每轮必须设置档位，该模型不支持", "--engine", "antigravity",
+                        "--model", "gemini-pro-orchestrator" + suffix, "--model-consent", "同意",
+                        "--full-access", "测试同意", *effort)
+
 config = Path(env["FOREMAN_HOME"]) / "config.toml"
 saved = config.read_text()
 try:

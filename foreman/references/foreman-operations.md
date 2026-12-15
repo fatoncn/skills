@@ -215,7 +215,9 @@ HEAD 已进入 `origin/<base>` 时一律按「无新提交」判断，跳过 PR 
 
 - 用 `--detach` 派发。`run` 支持 `steer <票> --thread <名> "补充"`。启动中或 WAITING 时先入箱，待可投递时按序发送。封口后会拒收，请随下一次 `run` 提交。不支持 `--from-queue`。
 - 执行者一次只能提交一张表、一道题。`wait` 返回 3 且状态为 WAITING 时，用 `questions <票>` 查看，`answer <票> --thread <名> "回答"` 精确单选或按表单允许的方式填自由文本。用 `answer <票> --thread <名> --cancel` 取消。超时或不支持的表单也回取消。用 `run --question-timeout <秒>` 设置时限，默认 1800 秒。独立 `review` 不接 steer，提问立即超时。
-- **权限**　ACP 使用 auto 模式，客户端对收到的权限请求自动允许单次操作，内部决策未必可见。agy 1.5.30 单路验收没有收到权限回调。独立复审实测用 `read_file` 读取了工作树外 Foreman 票目录的三份指定复审材料（S10）。命令联网、读取其他工作区外文件和执行者向工作区外写文件均未实测。`--out` 由桥写入。不要读取或输出凭证。Foreman 不提供目录隔离，`--writable` 仅登记范围，不能依赖沙箱或事后探针保证以下边界。
+- **权限与验证范围**　客户端在 ACP auto 模式下仅对当前会话中带唯一有效 `allow_once` 选项的权限请求自动允许一次，离线回放覆盖了该选择及手动取消提问。原生 ACP 探针验证了内置编辑工具能写入获授权的仓库外文件。
+  - Foreman 真机验收覆盖单选、允许自由输入的选项表单、超时取消和独立复审读取工作树外指定材料。agy 1.5.30 冒烟（`accept-acp-4b/S2-permission-readback.json`）中，首次 curl 联网失败后，agy 以 `BypassSandbox=true` 自动重试成功，读取工作区外文件和 push 到本地裸仓库也成功，权限回调和 soft-deny 均为 0 条。
+  - Foreman 真机仍未实测收到权限请求后自动允许、纯自由文本表单、手动取消提问及用内置编辑工具写工作区外文件。桥负责写 `--out`。不要读取或输出凭证。Foreman 不提供目录隔离，`--writable` 仅登记范围，不能依赖沙箱或事后探针保证以下边界。
   - `review`（含 `foreman review --engine antigravity`）：只读，不修改、不创建、不删除任何文件，不 commit；结论写在最后一条消息里。每次 `review` 照旧开新线程，无只读沙箱；位置说明去掉可写措辞与临时文件例外。
   - `research`、`accept`：只往 `--writable` 登记的目录写交付物，不改 worktree 里的文件，不 commit。
   - `implement`、`mechanical`：只改本轮 worktree 里的文件；带 `--writable` 时注明该目录只用来写交付物。
@@ -230,12 +232,12 @@ HEAD 已进入 `origin/<base>` 时一律按「无新提交」判断，跳过 PR 
 
   新线程和复审的简写按 `--effort` 展开，省略时沿用角色模型名的档位后缀。角色未配反重力模型时，简写默认取 `medium`。例如默认 implement 用 `--model opus` 得到 `claude-opus-5-5-high`。显式给 `--model` 时忽略角色的 `antigravity.effort`。省略 `--model` 时需要配置角色模型，`--effort` 优先于角色的 `antigravity.effort`，两者都省略时保留模型名后缀。
 
-  新开和续跑分别用 ACP 的 `session/new`、`session/load`。每轮重新设置并回读模式、基础模型和推理档位，校验失败不发送任务。不接 `--thinking`、`--max-turns`、`--max-budget-usd`。
+  新开和续跑分别用 ACP 的 `session/new`、`session/load`。每轮重新设置并回读模式、基础模型和推理档位，校验失败不发送任务。ACP 每轮必须设置档位，`gemini-pro-orchestrator`、`gemini-pro-orchestrator-neon` 和 `gemini-pro-orchestrator-argon` 均不支持档位，即使指定 `--effort` 也会在绑定和分配轮号前拒绝。不接 `--thinking`、`--max-turns`、`--max-budget-usd`。
 
   模型同意按去掉档位后缀的模型族比较，简写和完整名规则相同。新线程或复审偏离角色模型族或角色未配反重力模型时，须带 `--model-consent "<用户原话>"`。新线程绑定首轮实际生效的后缀，例如首轮 `--model opus --effort low` 绑定 `claude-opus-5-5-low`。续跑只能同族换档，简写沿用绑定后缀，完整名或 `--effort` 可调整本轮档位。下轮省略模型和档位即恢复绑定后缀，无需再次同意。
 - **必须有用户同意原话**。`run` 二选一：本次 `run --full-access "<原话>"`，或本机 `[engines.antigravity] full_access_consent = "<原话>"`；`review` 不接 `--full-access`，必须先配本机 `[engines.antigravity] full_access_consent`。`[roles.<名>].full_access = true` 不算（它只对 codex 生效）。同意原话写进 `run-N.full-access` / `review-N.full-access`，`status` 显示 `!FULL`，`report` 横幅展示原话。仓库模板不预置同意。
-- **并发**　`[engines.antigravity] concurrency` 控制全机上限（含复审），取 1–3，缺省 1。启动串行、运行并发。不同配置并存时以当前配置和活跃槽位中的最小值为准。`status` 和 `doctor` 显示配置和有效上限。实测三路并行时第四路预检拒绝，不分配轮号。检测到外来 agy 会挡住派发（按可执行路径中的 `/antigravity-cli/` 识别），轮次运行期间不要手动开 agy。
-- **结算**　每轮只启动一次，不自动重试。用量按 prompt 累加。rc 0 成功，1 执行或清理失败，3 未开跑，4 明确认证或额度错误，6 缺报告标记，143 被终止。独立复审用 `--out` 时先交付再写 rc。
+- **并发**　`[engines.antigravity] concurrency` 控制全机上限（含复审），取 1–3，缺省 1。启动串行、运行并发。同线程上一轮还在跑时，即使有空槽也会在分配轮号前拒绝二次派发。不同配置并存时以当前配置和活跃槽位中的最小值为准。`status` 和 `doctor` 显示配置和有效上限。实测三路并行时第四路预检拒绝，不分配轮号。检测到外来 agy 会挡住派发（按可执行路径中的 `/antigravity-cli/` 识别），轮次运行期间不要手动开 agy。
+- **结算**　每轮只启动一次，不自动重试。用量按 prompt 累加。rc 0 成功，1 执行或清理失败，3 未开跑，4 明确认证或额度错误（离线回放覆盖分类规则，真实错误样本未实测），6 缺报告标记，143 被终止。独立复审用 `--out` 时先交付再写 rc。
 - **停止**　`release <票> [--thread <名>]` 核实桥身份后请求停止。实测 release 和 `--timeout` 硬截止都能取消轮次并回收已跟踪进程，未答表单随轮次取消。不能保证发现采样间脱离的子进程。
 
 **已知限制**
@@ -246,7 +248,7 @@ HEAD 已进入 `origin/<base>` 时一律按「无新提交」判断，跳过 PR 
 **清理账本的人工核对（由用户操作）**
 
 1. 桥被强杀后，下次派发会复查残留。若报清理未核清或已封存，先暂停派发，按报错路径查看 `.acp-cleanup.json`（含 `unverified` 或只读封存）或 `.acp-cleanup.checking`。不要删除或改权限重试。
-2. 用 `LC_ALL=C ps -axo pid,ppid,pgid,uid,lstart,comm` 查 `bridge_pid`、`root` 和 `members` 中的 PID 是否存活。逐个比对启动时间、用户、命令、父进程和进程组，并检查是否还有相关后代。PID 可能复用，**不要对身份不符或无法核实的 PID 发信号**。
+2. 用 `LC_ALL=C TZ=UTC ps -axww -o pid,ppid,pgid,uid,stat,lstart,comm` 查 `bridge_pid`、`root` 和 `members` 中的 PID 是否存活。对根进程和成员逐一比对 UTC 启动时间、用户、命令、父进程和进程组，检查是否还有相关后代。`bridge_pid` 只是编号，桥的身份须结合请求文件路径、轮次记录等独立证据核实。PID 可能复用，**不要对身份不符或无法核实的 PID 发信号**。
 3. 若仍有本轮进程或归属不明，保留账本，继续核查。确认该轮桥和相关进程均已退出、无残留后，把报错所指账本移到槽位目录外另存，再尝试派发。不要直接删账本。
 
 ## 边界与成本
