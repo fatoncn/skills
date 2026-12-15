@@ -47,7 +47,7 @@
 
 `[engines.claude] concurrency`：Claude 独立池上限，默认 3；与 codex 一样按本机所有项目的活进程合计，两个池不混算。
 
-`[engines.antigravity]`（beta，本机 `config.toml`，见[操作手册](foreman-operations.md#antigravity反重力beta引擎)）：`full_access_consent`（可写在全局 `config.toml`，也可写在项目的本机 `foreman.toml`，都在本机、都不进仓库）= 用户对「agy 无法限制在工作目录内、完全权限运行」的同意原话（非空字符串；用户明确同意后才写，模板只留注释示例；`[roles.implement].full_access` 不算）；`bin` = agy 路径（环境变量 `FOREMAN_AGY_BIN` 优先，默认取 PATH 上的 `agy`）。`concurrency` = 本机同时跑的 agy 轮次数，1-3（缺省 1；实测只覆盖到 3，超过直接报错）。
+`[engines.antigravity]`（beta，本机 `config.toml`，见[操作手册](foreman-operations.md#antigravity反重力beta引擎)）：`full_access_consent`（可写在全局 `config.toml`，也可写在项目的本机 `foreman.toml`，都在本机、都不进仓库）= 用户对「Foreman 不为 agy 提供目录隔离、完全权限运行」的同意原话（非空字符串；用户明确同意后才写，模板只留注释示例；`[roles.implement].full_access` 不算）；`bin` = agy 路径（环境变量 `FOREMAN_AGY_BIN` 优先，默认取 PATH 上的 `agy`）。`concurrency` = 全机 ACP 实际并发上限，含 run 和独立 review，取 1–3，缺省 1。不同配置同时在用时取活跃槽位与当前配置的最小值。
 
 ## 全局配置 `~/.foreman/config.toml`（本机一份，跨项目）
 
@@ -66,7 +66,7 @@
 
 项目 foreman.toml 里写同名 `[roles.<名>]` 可覆盖档位与角色文件。项目级 `[roles.*]` 修改 `model` 视为偏离角色表的指定模型，须经用户同意后再加。
 
-四个引擎的 `run` 新线程在首轮绑定角色、引擎和模型。改角色默认模型后，已有绑定继续生效，续跑和收尾复用首轮同意原话。要用新的默认模型，请用 `--role <角色> --thread <新名>` 另起线程。老线程不迁移，仍逐轮按显式模型或当前角色默认值派发并校验同意。推理档可逐轮调整。
+四个引擎的 `run` 新线程在首轮绑定角色、引擎和模型。改角色默认模型后，已有绑定继续生效，续跑和收尾复用首轮同意原话。要用新的默认模型，请用 `--role <角色> --thread <新名>` 另起线程。旧 print 线程和无绑定的反重力线程须另开新线程。其他引擎的无绑定老线程不迁移，仍逐轮按显式模型或当前角色默认值派发并校验同意。推理档可逐轮调整。
 
 ## [codex]
 
@@ -88,7 +88,7 @@
 | `max_budget_usd` | 每轮 CLI 预算上限，可用 `run --max-budget-usd` 覆盖 | 5 |
 | `question_timeout` | AskUserQuestion 等编排者回答的秒数；复审固定 0 | 1800 |
 
-反重力角色的 `model` 写带档位后缀的完整名。`run` / `review` 支持 `--model opus|sonnet|gemini` 简写，依次对应 `claude-opus-5-5`、`claude-sonnet-5-5`、`gemini-4-neon`。新线程、老线程和复审的简写优先取 `--effort`，否则沿用角色模型后缀，角色未配模型时取 `medium`。Opus 和 Sonnet 支持 low / medium / high，Gemini 还支持 xhigh。显式指定 `--model` 时不套用角色的 `effort`，只有省略 `--model` 和 `--effort` 时才使用角色档位。这些派发偏离角色模型族或角色未配模型时须带 `--model-consent "<用户原话>"`。新线程绑定首轮实际生效的模型名和档位。已有绑定的反重力线程只允许同族换档，简写沿用绑定后缀，续跑的 `--effort` 只改变本轮后缀。完全权限同意另配在本机的 `[engines.antigravity] full_access_consent`。
+反重力角色的 `model` 写带档位后缀的完整名。`run` / `review` 支持 `--model opus|sonnet|gemini` 简写，依次对应 `claude-opus-5-5`、`claude-sonnet-5-5`、`gemini-4-neon`。新线程和复审的简写优先取 `--effort`，否则沿用角色模型后缀，角色未配模型时取 `medium`。Opus 和 Sonnet 支持 low / medium / high，Gemini 还支持 xhigh。显式指定 `--model` 时不套用角色的 `effort`，只有省略 `--model` 和 `--effort` 时才使用角色档位。这些派发偏离角色模型族或角色未配模型时须带 `--model-consent "<用户原话>"`。新线程绑定首轮实际生效的模型名和档位。已有绑定的 ACP 线程只允许同族换档，简写沿用绑定后缀，续跑的 `--effort` 只改变本轮后缀。完全权限同意另配在本机的 `[engines.antigravity] full_access_consent`。
 
 实现角色配置示例
 

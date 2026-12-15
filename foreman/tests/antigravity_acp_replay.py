@@ -75,7 +75,11 @@ def server(case, load):
                                    for k, v in current.items()])
     current = dict(mode="default", model="gemini-4-neon", thought_level="high")
     choices = dict(mode=["default", "auto"], model=[current["model"], MODEL], thought_level=["high", "low", "xhigh"])
-    if case == "dispatch":
+    if case == "cli":
+        choices["model"] += ["claude-opus-5-5", "foo-bar"]
+        choices["thought_level"].append("medium")
+        send_models = dict(models=dict(availableModels=[dict(modelId=f"{b}-{t}") for b in choices["model"] for t in choices["thought_level"]]))
+    elif case == "dispatch":
         models = [dict(modelId=MODEL + "-" + tier) for tier in ("low", "high")]
         send_models = dict(models=dict(availableModels=models))
     else:
@@ -97,7 +101,12 @@ def server(case, load):
     send(id=init["id"], result=dict(protocolVersion=1, agentCapabilities=dict(loadSession=case != "unsupported")))
     if case == "unsupported":
         return
-    m = read("session/load" if load else "session/new")
+    if case == "cli":
+        m = json.loads(input())
+        load = m["method"] == "session/load"
+        assert load or m["method"] == "session/new"
+    else:
+        m = read("session/load" if load else "session/new")
     if case == "fast_auth":
         print("Authentication required", file=sys.stderr, flush=True)
     assert m["params"] == dict(cwd=os.getcwd(), mcpServers=[], **({"sessionId": "s"} if load else {}))
@@ -119,11 +128,14 @@ def server(case, load):
     effort = os.environ["ACP_EFFORT"] if case == "dispatch" else "low"
     for key, value in (("mode", "auto"), ("model", MODEL), ("thought_level", effort)):
         m = read("session/set_config_option")
+        if case == "cli" and key != "mode":
+            value = m["params"]["value"]
+            assert value in choices[key]
         assert m["params"] == dict(sessionId=sid, configId=key, value=value)
         update("config_option_update", sid=sid, **config())  # 迟到的旧通知
         if key != case:
             current[key] = value
-        if key == "model":
+        if key == "model" and case != "cli":
             choices["thought_level"] = ["high"] if case == "changed" else ["low", "high"]
         drift = key == "thought_level" and case in ("drift", "model_drift")
         if drift:
@@ -152,6 +164,20 @@ def server(case, load):
     if case in ("early_text", "early_before"):
         return send(method="barrier")
     m = read("session/prompt")
+    if case == "cli":
+        prompt = m["params"]["prompt"][0]["text"]
+        slug = current["model"] + "-" + current["thought_level"]
+        Path(os.environ["AGY_REPLAY_LOG"]).write_text(json.dumps(dict(model=slug, prompt=prompt, ref=sid if load else None)))
+        scenario = os.getenv("AGY_REPLAY_SCENARIO")
+        if scenario == "hang":
+            with subprocess.Popen(["sleep", "90"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL) as child:
+                command("sleep")
+                Path(os.environ["AGY_REPLAY_PIDS"]).write_text(f"{os.getpid()} {child.pid}\n")
+                read("session/cancel")
+                child.terminate()
+                return send(id=m["id"], result=dict(stopReason="cancelled"))
+        text(5, "## 总体印象" if scenario == "review_success" else "OK")
+        return reply(m["id"], A)
     if case == "dispatch":
         prompt = m["params"]["prompt"][0]["text"]
         assert "ACP auto" in prompt and "--dangerously-skip-permissions" not in prompt
@@ -587,7 +613,6 @@ class Lifecycle(unittest.TestCase):
         (d / "task").write_text("task")
         self.env = dict(os.environ, FOREMAN_SELFTEST="1", FOREMAN_TEST_ACP_SCALE=".12",
                         FOREMAN_AGY_PROCESS_PATTERN="NO-SUCH-AGY", FOREMAN_AGY_BIN=str(d / "agy"), PYTHONDONTWRITEBYTECODE="1")
-        self.env.pop("FOREMAN_AGY_ACP_SLOTS", None)
         self.req = dict(transport="acp", model=MODEL, effort="low", work_dir=str(d), timeout=10, concurrency=3,
                         dev_instructions_path=str(d / "dev"), prompt_path=str(d / "task"), slot_prefix=str(d / "slot"),
                         launch_lock_path=str(d / "launch"), report_marker="## STATUS", full_access_reason="test",
@@ -638,7 +663,6 @@ class Lifecycle(unittest.TestCase):
         self.fail("未到达预期状态 " + "".join(f.read_text() for f in self.d.glob("*.stderr")))
 
     def test_startup_overlap(self):
-        self.env["FOREMAN_AGY_ACP_SLOTS"] = "3"
         prefix = self.req["slot_prefix"]
         async def barrier(*args, **kwargs):
             child = await open_acp(*args, **kwargs)
@@ -661,21 +685,6 @@ class Lifecycle(unittest.TestCase):
         fd = bridge.take_launch_lock(str(prefix) + ".pool", threading.Event())
         threading.Timer(1.3, os.close, (fd,)).start()
 
-    def test_print_pool(self):
-        from antigravity_replay import Case
-        case, wait = Case(self.d, "success"), subprocess.Popen.wait
-        def after_exit(proc, *args, **kwargs):
-            rc = wait(proc, *args, **kwargs)
-            if proc.args[1:2] == ["-p"]:
-                proc.stdout.close()
-                self.contend(case.slot_prefix)
-                self.pool_started = time.monotonic()
-            return rc
-        with patch.dict(os.environ, case.env), patch.object(bridge, "SELFTEST", True), patch.object(subprocess.Popen, "wait", after_exit):
-            self.assertEqual(bridge.run_bridge(self.d/"run-1.request.json"), 0)
-            self.assertEqual(case.summary["raw_rc"], 0)
-            self.assertGreaterEqual(time.monotonic() - self.pool_started, 1.25)
-
     def test_cancel_pool(self):
         reap = bridge.reap_acp
         async def late_child(client, family, proc, reader, stop):
@@ -696,7 +705,7 @@ class Lifecycle(unittest.TestCase):
         self.req["full_access_reason"] = "同意\u2028测试"
         self.mailbox("run-1")
         meta = self.d/"meta.json"
-        with patch.dict(os.environ, self.env, FOREMAN_AGY_ACP_SLOTS="3", ACP_CASE="ok"), patch.object(bridge, "SELFTEST", True):
+        with patch.dict(os.environ, self.env, ACP_CASE="ok"), patch.object(bridge, "SELFTEST", True):
             def failed(name, reason):
                 (self.d/f"{name}.thread").write_text("implement")
                 log = self.d/f"{name}.jsonl"
@@ -707,7 +716,7 @@ class Lifecycle(unittest.TestCase):
                 failed("run-1", "TimeoutError")
             with patch.object(bridge, "live_agy_processes", return_value=["foreign"]):
                 with contextlib.ExitStack() as stack, patch.object(bridge, "LAUNCH_LOCK_CAP", .2):
-                    bridge.reserve_slot(self.req["slot_prefix"], stack, 3, True)
+                    bridge.reserve_slot(self.req["slot_prefix"], stack, 3)
                     bridge.reserve_acp(self.req["slot_prefix"], None, 3)  # 首桥未发布，预检延后判外来
                     failed("run-2", "launch_lock_timeout")
                 log = failed("run-3", "外来")
@@ -723,8 +732,8 @@ class Lifecycle(unittest.TestCase):
     def test_slot_identity(self):
         prefix = self.req["slot_prefix"]
         row = dict(ppid="100", pgid="101", uid="501", comm="agy", start="Mon Dec 7 16:00:00 2026")
-        with patch.dict(os.environ, FOREMAN_AGY_ACP_SLOTS="3"), contextlib.ExitStack() as stack:
-            fd, record, _, info = bridge.reserve_slot(prefix, stack, 3, True, "busy")
+        with contextlib.ExitStack() as stack:
+            fd, record, _, info = bridge.reserve_slot(prefix, stack, 3, "busy")
             info.update(bridge_pid=100, agy_pid=101, members={"101": row})
             for change in (dict(bridge_pid=200), dict(agy_pid=201), dict(sessionId=123)):
                 bridge.write_slot(fd, **dict(info, **change))
@@ -745,7 +754,6 @@ class Lifecycle(unittest.TestCase):
 
     def test_parallel(self):
         root, tickets = self.d, []
-        self.env["FOREMAN_AGY_ACP_SLOTS"] = "3"
         for case in ("run-4", "run-5"):
             self.d = root
             self.mailbox(case, case[-1])
@@ -760,8 +768,6 @@ class Lifecycle(unittest.TestCase):
         self.check("collision", 3, conversation_id="run-5", thread="other")
         self.assertIn("sessionId", self.summary["reason"])
         self.assertEqual(len((root/"starts").read_text().splitlines()), 2)
-        self.check("print", 3, transport="print")
-        self.assertIn("不能混跑", self.summary["terminal_reason"])
         hold = self.launch("hold")
         self.until((root/"ready").exists)
         self.check("fourth", 3)
@@ -776,7 +782,7 @@ class Lifecycle(unittest.TestCase):
 
     def test_adopted(self):
         sleeper = self.d / f"marked-sleep-{os.getpid()}"
-        self.env.update(FOREMAN_AGY_ACP_SLOTS="3", FOREMAN_AGY_PROCESS_PATTERN=sleeper.name, ACP_SLEEP=str(sleeper))
+        self.env.update(FOREMAN_AGY_PROCESS_PATTERN=sleeper.name, ACP_SLEEP=str(sleeper))
         sleeper.symlink_to("/bin/sleep")
         proc = self.launch("hold", timeout=15)
         try:
@@ -802,7 +808,6 @@ class Lifecycle(unittest.TestCase):
         self.assertNotIn(pid, bridge.acp_processes())
 
     def test_other_slots(self):
-        self.env["FOREMAN_AGY_ACP_SLOTS"] = "3"
         for suffix in ("json", "checking"):
             record = self.d / ("slot.2.acp-cleanup." + suffix)
             record.write_text('{"state":"unverified"}')
@@ -810,10 +815,6 @@ class Lifecycle(unittest.TestCase):
             self.assertIn(str(record), self.summary["reason"])
             self.assertEqual(record.read_text(), '{"state":"unverified"}')
             record.unlink()
-        with contextlib.ExitStack() as stack:
-            bridge.reserve_slot(self.req["slot_prefix"], stack, 3)
-            self.check("blocked", 3)
-            self.assertIn("不能混跑", self.summary["reason"])
 
     def test_dialogue(self):
         self.mailbox("run-1")
@@ -1032,7 +1033,7 @@ class Lifecycle(unittest.TestCase):
 
     def test_cancel(self):
         for release in (True, False):
-            proc = self.launch("hold", timeout=10 if release else 1)
+            proc = self.launch("hold", concurrency=1, timeout=10 if release else 1)
             if release:
                 for _ in range(100):
                     if (self.d / "ready").exists():
@@ -1152,8 +1153,8 @@ class Lifecycle(unittest.TestCase):
             bridge.reserve_acp(prefix, None)
             self.assertFalse(path.exists())
 
-            with patch.dict(os.environ, FOREMAN_AGY_ACP_SLOTS="3"), contextlib.ExitStack() as held:
-                fd, _, _, info = bridge.reserve_slot(prefix, held, 3, True, "busy")
+            with contextlib.ExitStack() as held:
+                fd, _, _, info = bridge.reserve_slot(prefix, held, 3, "busy")
                 bridge.write_slot(fd, **dict(info, bridge_pid=100, agy_pid=101, members={"101":dict(root, ppid="100", pgid="101")}))
                 mail.write_json(path, tracking)
                 def drop_bridge():

@@ -80,7 +80,7 @@ def steer(directory, thread, text, file, source):
         stem = directory / meta["runs"][-1]
         req = load(stem.with_suffix(".request.json"))
         if not stem.name.startswith("run-") or req.get("transport") != "acp":
-            raise ValueError("antigravity print 不支持 steer，请写进下一轮 run 的任务书")
+            raise ValueError("该轮未使用 ACP，不接 steer，请 --thread <新名> 另开线程")
         if source:
             raise ValueError("ACP 不支持 --from-queue")
         if req.get("thread", thread) != thread or closed(stem):

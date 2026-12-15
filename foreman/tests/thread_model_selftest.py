@@ -17,7 +17,7 @@ pi.write_text("#!/bin/sh\necho pi-completed\n")
 pi.chmod(0o755)
 env = dict(os.environ, FOREMAN_SELFTEST="1", CLAUDE_BIN=str(tests / "claude_replay.py"),
            CLAUDE_REPLAY_SCENARIO="success", FOREMAN_AGY_BIN=str(tests / "antigravity_replay.py"),
-           FOREMAN_AGY_PROCESS_PATTERN="NO-SUCH-AGY-PROCESS-TOKEN", AGY_REPLAY_ARGV=str(temp / "binding.argv"))
+           FOREMAN_AGY_PROCESS_PATTERN="NO-SUCH-AGY-PROCESS-TOKEN", AGY_REPLAY_LOG=str(temp / "binding.json"))
 
 
 # 直接在分号后触发 TERM，尚未来得及写 .thread。
@@ -90,6 +90,8 @@ def run(thread, *args, expected=None, error=None, rc=4):
         request = json.loads(stem.with_suffix(".request.json").read_text())
         assert request["timeout"] == 30
         actual = request["model"]
+        if request.get("transport") == "acp" and rc == 6:
+            actual += "-" + request["effort"]
     assert actual == expected and f"model={expected}" in out, (actual, expected, out)
     print(f"run-{n} {thread or 'closeout'} {args} → {actual}")
     return out
@@ -172,8 +174,7 @@ for engine, model, other, rc in [("pi", "test/pi", "gpt-6.3-astra", 0), ("claude
 
 def agy(thread, expected, *args):
     run(thread, "--full-access", "测试同意", *args, expected=expected, rc=6)
-    argv = (temp / "binding.argv").read_bytes().split(b"\0")
-    assert argv[argv.index(b"--model") + 1].decode() == expected
+    assert json.loads((temp / "binding.json").read_text())["model"] == expected
 
 
 for role, alias, full in [("research", "sonnet", "claude-sonnet-5-5-medium"),
@@ -185,11 +186,8 @@ for role, alias, full in [("research", "sonnet", "claude-sonnet-5-5-medium"),
 agy("opus", "claude-opus-5-5-medium", "--model", "claude-opus-5-5-medium")
 agy("opus", "claude-opus-5-5-low", "--effort", "low")
 agy("opus", "claude-opus-5-5-high")
-run("opus", "--effort", "xhigh", error="模型族 'claude-opus-5-5' 不支持档位 'xhigh'")
+run("opus", "--effort", "max", error="只接受 low / medium / high / xhigh")
 
-agy("no-tier", "gemini-pro-orchestrator", "--role", "implement", "--engine", "antigravity",
-    "--model", "gemini-pro-orchestrator", "--model-consent", "同意")
-reject("no-tier", "gemini-pro-orchestrator", "opus")
 
 config = Path(env["FOREMAN_HOME"]) / "config.toml"
 saved = config.read_text()
@@ -206,7 +204,7 @@ try:
     default = 'model = "gemini-4-neon-high"'
     assert default in saved
     config.write_text(saved.replace(default, 'model = "gemini-4-neon-xhigh"', 1))
-    preflight_error("不支持档位 'xhigh'", "--engine", "antigravity", "--model", "opus", "--model-consent", "同意")
+    preflight_error("不支持档位 'xhigh'", "--engine", "antigravity", "--model", "opus", "--model-consent", "同意", "--full-access", "测试")
     agy("first-low", "claude-opus-5-5-low", "--role", "implement", "--engine", "antigravity",
         "--model", "opus", "--model-consent", "同意", "--effort", "low")
     assert read_binding(directory, "first-low")["model"] == "claude-opus-5-5-low"
@@ -224,6 +222,7 @@ try:
     (directory / "run-80.cancelled").write_text("旧记录")
     assert "老线程未绑定模型" in run("old", "--role", "implement", expected="new-default")
     run("old", "--model", "custom", "--model-consent", "同意", expected="custom")
+    assert "老线程未绑定模型" in run("old", "--engine", "codex", expected="new-default")
     assert read_binding(directory, "old") is None
 finally:
     config.write_text(saved)
@@ -263,13 +262,25 @@ fake.chmod(0o700)
 slug = "claude-sonnet-5-5-high"
 opts = ("--engine", "antigravity", "--model", slug, "--model-consent", "测试")
 try:
-    with patch.dict(env, FOREMAN_AGY_TRANSPORT="acp", FOREMAN_AGY_BIN=str(fake), ACP_EFFORT="high", ACP_LOAD="0"):
+    with patch.dict(env, FOREMAN_AGY_BIN=str(fake), ACP_EFFORT="high", ACP_LOAD="0"):
         preflight_error("必须有用户同意原话", *opts)
-        run("opus", error="不能切换 transport")
-        (directory / "run-88.cancelled").touch()
-        (directory / "run-88.thread").write_text("old-agy")
-        (directory / "run-88.request.json").write_text('{"transport":"acp"}')
-        run("old-agy", "--role", "implement", "--engine", "antigravity", error="未绑定模型")
+        (directory / "run-97.thread").write_text("old-agy")
+        (directory / "run-97.request.json").write_text('{"transport":"acp"}')
+        run("old-agy", "--role", "implement", "--engine", "antigravity", error="未绑定模型，不能续跑 ACP，请 --thread <新名> 另开线程")
+        assert create_binding(directory, "printed", "antigravity", slug, "同意", 98)
+        meta_path = directory / "meta.json"
+        meta = json.loads(meta_path.read_text())
+        meta["threads"]["printed"] = dict(engine="antigravity", role="implement", runs=["run-98"], ref="old")
+        meta_path.write_text(json.dumps(meta))
+        header = json.dumps({"_foreman": dict(engine="antigravity", model=slug, role="implement")})
+        for ext, value in dict(thread="printed", engine="antigravity", role="implement", rc="0",
+                               jsonl=header + "\n" + (tests / "fixtures/antigravity/success.out").read_text()).items():
+            (directory / f"run-98.{ext}").write_text(value)
+        (directory / "run-98.request.json").write_text(json.dumps(dict(model=slug, thread="printed")))
+        run("printed", error="使用过 print，不能续跑 ACP，请 --thread <新名> 另开线程")
+        assert "PROBE-MARK" in command("report", "role-model", "98")
+        assert "[result] SUCCESS" in command("tail", "role-model", "--run", "98")
+        assert re.search("run#98 .*antigravity .*DONE .*model=" + slug, command("status", "role-model"))
         project.write_text(original_project.replace("commands = []", 'commands = ["echo acp-check"]') +
                            '\n[engines.antigravity]\nconcurrency = 3\nfull_access_consent = "同意"\n')
         start = ("run", "role-model", "--pr", "here", "--thread", "acp", "--prompt", temp / "brief.md", "--timeout", "30")
@@ -282,9 +293,7 @@ try:
         assert req["full_access_source"] == "--full-access"
         assert req["full_access_reason"] == "本轮授权" and (directory / f"run-{n}.check.rc").read_text() == "0"
         assert data["model"] == slug and "acp-check" in (directory / f"run-{n}.check.log").read_text()
-        assert "配置 3，ACP 有效 1" in command("status", "role-model")
-        with patch.dict(env, FOREMAN_AGY_TRANSPORT="print"):
-            run("acp", error="不能切换 transport")
+        assert "配置 3，ACP 有效 3" in command("status", "role-model")
         reject("acp", slug, "gemini")
         for i, (tier, args) in enumerate([("low", ("--model", slug, "--effort", "low")),
                                          ("low", ("--model", "claude-sonnet-5-5-low")), ("high", ())], 1):
@@ -303,8 +312,7 @@ try:
         assert out.read_text() == "## 总体印象" and out.stat().st_ino != inode
         assert out.stat().st_mtime_ns <= (directory / "review-1.rc").stat().st_mtime_ns
         assert "独立 review 不接 steer" in command("steer", "role-model", "--thread", "review-1", "test", rc=1)
-        with patch.dict(env, FOREMAN_AGY_TRANSPORT=""):
-            run("review-1", *opts, error="每次复审请用 foreman review 新开")
+        run("review-1", *opts, error="每次复审请用 foreman review 新开")
         with patch.dict(env, ACP_LOAD="1"):
             command(*start, "--model", "claude-sonnet-5-5-medium", rc=3)
         log = list(map(json.loads, (directory / f"run-{n+4}.jsonl").read_text().splitlines()))
@@ -327,10 +335,8 @@ try:
         run("retry-tier", *alias, "--effort", "high", expected=slug[:-5], rc=0)
         assert read_binding(directory, "retry-tier")["model"] == slug
 
-        # 已登记线程和绑定，尚未写 request 就中断。分别用 print、ACP 重派。
-        meta_path = directory / "meta.json"
-        for mode in ("print", "acp"):
-            name = "retry-" + mode
+        # 已登记线程和绑定，尚未写 request 就中断。
+        def retry_interrupted(name):
             number = 1 + max(int(p.stem[4:]) for p in directory.glob("run-*.thread"))
             stem = directory / f"run-{number}"
             assert create_binding(directory, name, "antigravity", slug, "同意", number)
@@ -350,12 +356,9 @@ try:
             stem.with_suffix(".started").touch()
             run(name, error="缺少请求记录")
             stem.with_suffix(".started").unlink()
-            if mode == "print":
-                with patch.dict(env, FOREMAN_AGY_TRANSPORT="", FOREMAN_AGY_BIN=str(tests / "antigravity_replay.py")):
-                    agy(name, slug)
-            else:
-                run(name, expected=slug[:-5], rc=0)
-                assert json.loads(meta_path.read_text())["threads"][name]["ref"] == "s"
+            run(name, expected=slug[:-5], rc=0)
+            assert json.loads(meta_path.read_text())["threads"][name]["ref"] == "s"
+        retry_interrupted("retry-acp")
 finally:
     project.write_text(original_project)
 print(f"线程绑定自测通过，{commands} 次 CLI 调用符合预期")

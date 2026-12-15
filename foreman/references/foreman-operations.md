@@ -34,7 +34,7 @@ skill 以**仓库内的票**为工作单位；票下挂若干线程；每条线�
 | **PR** | 票下若干个，每个 = 一个 worktree + 一条分支 + 一个基线（`here` 登记的检出也算一个）。是框架对编排者的约束，线程感觉不到它 | `bootstrap <id> --pr <名>` 建，`cleanup <id> --pr <名>` 删；只有一个时各命令不用 `--pr` |
 | **线程** | 票下若干条。建立时绑定角色、引擎和模型，记引擎内引用和轮次；cwd 永远是项目根，每轮针对票下的一个 PR 干活（`--pr`）；默认按角色命名，`--thread <名>` 另起，同角色可多条 | `run` 开或续，`review` 开复审线程，`threads <id>` 查 |
 | **角色** | 线程干什么活、用什么档位：implement / review / mechanical 必需，再多的自定；每个角色一份角色文件（契约） | 本机 `~/.foreman/config.toml`，项目可覆盖 |
-| **引擎** | 线程属于且只属于一个：codex（app-server）/ claude（Claude Code CLI，beta）/ antigravity（反重力 agy，beta，五个角色与 review 均可用，改文件不限目录，需确认的动作自动放行）/ pi | 角色默认引擎，`--engine` 只在新开线程时可指定；codex / claude / antigravity 各用独立并发池 |
+| **引擎** | 线程属于且只属于一个：codex（app-server）/ claude（Claude Code CLI，beta）/ antigravity（反重力 agy，beta，五个角色与 review 均可用，ACP auto，客户端自动允许单次请求）/ pi | 角色默认引擎，`--engine` 只在新开线程时可指定；codex / claude / antigravity 各用独立并发池 |
 
 脚本强制的几条：**跨引擎绝不共用一条线程**；**线程角色和绑定模型不中途换**（续线程时角色、引擎和绑定模型自动取记录，显式给的不一致直接拒绝，要换就 `--thread` 另起）；实现与收尾续同一条线程；复审永远新线程；PR 之间不共用目录；**同一 PR 同时只跑一条线程**（另一条还在跑就拒绝派发）。**真源是另一回事**：真源是需求从哪来（issue、文档、用户口径），写在任务书首段和 PR 描述里；票只把一份活和它的目录、分支、线程绑在一起。
 
@@ -103,7 +103,7 @@ foreman run <id> --role research --prompt <research-id.md> --title "…" --writa
 
 - **线程按对象模型走**：`run` 必须给 `--role`，按角色开或续线程。用 `--thread <已有线程>` 续线程或用 `--closeout` 时可省略角色。一票多 PR 时，非默认 PR 的 `run --pr <名>` 会自动用 `<角色>@<pr>`（如 `implement@b`）并行，仍可显式 `--thread` 覆盖。`--role mechanical` 走 `mechanical` 线程，`--role research` 走 `research` 线程（调研，见上），`--role accept` 走 `accept` 线程（验收，见阶段 4）。`--closeout` 默认续目标 PR 最近的 `implement` / `mechanical` 实现线程，显式 `--role` / `--thread` 优先，并把 `../assets/CLOSEOUT.md`「收尾阶段契约」放在 prompt 顶部、探针按收尾白名单判；`--role <角色> --thread <新名>` 另起；显式续已有线程可沿用记录的角色、引擎和绑定模型。同名线程不覆盖，要重开就 `release` 旧的再用 `--role <角色> --thread <新名>` 另起（旧线程的账本保留）；换引擎只能另起线程，它不记得旧线程干过什么，返工上下文要在 prompt 里补。复审每次新开 `review-N`。`threads <id>` 看全表；没有这本账，隔几个小时或换个会话回来就找不到之前的线程。
 - **新线程绑定模型**。四个引擎的 `run` 首轮默认用角色指定模型。显式 `--model` 偏离指定模型时须带 `--model-consent "<用户原话>"`。前置校验通过后，分配轮号时绑定首轮实际派发的完整模型名，派发失败或取消也保留。续跑和 `--closeout` 自动沿用绑定模型，显式指定同一模型无需再次同意。有同意原话时，每轮都写入 `run-N.model-consent`，续跑横幅和 `report` 标明原话及来源轮号。角色配置变更不影响已有绑定。要换模型或采用新默认值，用 `--role <角色> --thread <新名>` 另起线程。推理档可逐轮调整。
-- **老线程不迁移**。仅有任务书不算派发记录。已有派发记录、没有绑定文件的线程会提示「老线程未绑定模型」，继续逐轮按显式模型或当前角色默认值派发并校验同意。复审每次新开线程，仍逐次校验。
+- **老线程不迁移**。仅有任务书不算派发记录。反重力旧 print 和无绑定线程须另开。其他引擎已有派发记录、没有绑定文件的线程会提示「老线程未绑定模型」，继续逐轮按显式模型或当前角色默认值派发并校验同意。复审每次新开线程，仍逐次校验。
 - 票目录的 `thread-model-<线程名 UTF-8 的 SHA-256 十六进制摘要>.json` 只创建一次，存放 `thread`、`engine`、`model`、`consent`（无原话时为 null）、`run`（首轮号）和 `created_at`（Unix 秒）。`scripts/thread_model.py` 的 `read_binding(票目录, 线程名)` 返回字典或未绑定的 `None`。文件损坏时抛出含路径的 `ValueError`，派发停止，不自动重建。
 - 升级前启动的 Codex 常驻执行体仍运行旧代码。若要派发偏离指定模型的轮次，先用 `release <id> --thread <名>` 释放对应的旧执行体，新启动的执行体才会按轮传模型。派活后看 `report` 首行的 `model= effort=` 确认，不要等验收才发现。到并发上限脚本拒绝派发，`status` 尾行显示当前在跑数。
 - **线程由常驻执行体占着（写锁）**：第一次 `run` 起一个常驻执行体载入线程并一直持有它的写锁，之后每轮只是往它的队列丢请求（同一线程的轮次排队，`status` 里 `QUEUED`）；桌面端在此期间打不开这条线程，也就不会再出现「already has an active writer」。**编排者明确结束这轮工作时 `release <id>` 释放**，`cleanup` 也会释放；空闲超过 `codex.hold_idle_minutes`（默认 360）自动释放，免得编排者会话没了还永久占着。脚本按 PID、执行命令和 hold 目录核实执行体。读不到 argv 时按存活处理，保留原队列（例外：进程属主不是本用户时判为「不是本执行体」）；`release` 报「无法核实，未发信号」并返回非零。确认失联时，旧排队轮和已领取但未完成的轮次显示 `DEAD`。再次派发会先结清旧轮，再起新执行体跑本轮。
@@ -113,7 +113,7 @@ foreman run <id> --role research --prompt <research-id.md> --title "…" --writa
 - **按需深入查看**：等待较久且无法判断进展时，主动用 `tail <id> 20 --thread <名> --verbose` 看公开文字、工具参数与结果，再决定继续等待或 `steer`；不是每轮必走步骤。`--thread` 取该线程最新登记轮次（可能仍排队）；要检查具体正在跑或历史轮次，用 `--run N`（也接受 `run-N`、`reviewN`、`review-N`），两种选择互斥。`--skip 20` 跳过末尾 20 条，向前回看；这是相对当前日志尾的偏移，运行中新增事件会改变窗口。详情每轮默认最多 16000 字符，截断时减少条数或显式调大 `--max-chars`；摘要和详情的记录粒度不同，翻页时保持同一模式。只展示已落盘内容；Codex 未采集运行中的输出增量，上游缺失或截断的正文无法恢复。普通 `tail`、`wait` 与报告输出保持不变。
 - **执行者会向你提问**：阻塞问题用 `request_user_input` 问编排者并等答复；`status` 显示 `WAITING` 时，用 `questions <id>` 看问题、`answer <id> --qid <问题 id> "回答"` 回复，执行体通常 2 秒内读取并继续。`wait` 遇到 WAITING 返回 3，回答后再等；超过 `codex.question_timeout` 才给兜底答复。这靠执行体探测可用后默认带的功能位 `default_mode_request_user_input`（缺失时不传，只记 `feature_missing`，用 doctor 检查），不开它 codex 默认模式不会调用这个工具；项目可设 `codex.request_user_input = false` 关闭（重起 hold 生效）。只有红线和真正定不了的口径才问，其它按合理理解做完列进报告的「需要澄清」。派出后要盯 WAITING，别把 wait 丢后台就走。
 - **多题一次答完**。例如 `foreman answer 1 --thread implement --qid batch_path "沿用原目录" --qid scope "只做第 3 段"`。Codex 和 Claude 读到答复就会继续，分两次执行只能合并尚未被消费的答案。同一命令中每个题号只写一次，后一次命令可以更新该题。省略 `--qid` 时，文本或 `--file` 内容统一用于全部题目，清除先前的逐题答案。
-- **中途变化默认立刻 `steer`**：纠偏、撤回及下一轮预告都直接通知正在跑的线程，再用 `tail` 确认方向。只有追加内容与本轮无关、留到下一轮也不会造成两轮改同一处，才用 `run` 排队。已排队的轮次用 `steer --from-queue N` 转成立即引导；若已经被拿起则拒绝，因为它已经在跑。steer 时 turn 已结束会自动转回完整新排队轮，`report` 可看 `steer_requeued`。默认线程 implement，其它线程显式带 `--thread`。
+- **中途变化默认立刻 `steer`**：纠偏、撤回及下一轮预告都直接通知正在跑的线程，再用 `tail` 确认方向。只有追加内容与本轮无关、留到下一轮也不会造成两轮改同一处，才用 `run` 排队。已排队的轮次用 `steer --from-queue N` 转成立即引导；若已经被拿起则拒绝，因为它已经在跑。codex 的 steer 在 turn 已结束时会自动转回完整新排队轮，`report` 可看 `steer_requeued`。默认线程 implement，其它线程显式带 `--thread`。
 - **线程命名自动化**：每次 `run` / `review` 都按本机 `config.toml` 的 `codex.thread_name` 模板给 codex 线程命名，模板由使用者定，skill 只约束它必须含 `{ids}`（这张票相关的全部 issue / PR 号，`+` 连接）和 `{title}`（具体工作内容）。**每次 `run` / `review` 都给 `--title`，写这一轮真实做的事**（返工写返的是什么、复审写审的是什么），不给才回落到任务书首个标题、再回落到阶段词「实现 / 返工 第 N 轮 / 收尾 / 复审」并打警告。shared 模式下桌面端按这个名字找线程。
 - **执行器不可用就告知用户，不自己排障**：`status` / `wait` 出现 `ENGINE_DOWN`、`report` 顶部有 ⛔ 横幅、或 `doctor` 握手失败（404 / 5xx / 连接失败 / 额度用尽 / 登录失效）→ 一句话告诉用户 codex 暂时无法使用并附原始报错，让用户决定等、换 `--engine`、还是改 spawn；不要自己排代理、换节点、反复重试刷额度。
 
@@ -209,22 +209,18 @@ HEAD 已进入 `origin/<base>` 时一律按「无新提交」判断，跳过 PR 
 
 ## antigravity（反重力）beta 引擎
 
-Google Antigravity 官方 CLI `agy` 的接入，五个角色（`implement`、`mechanical`、`review`、`research`、`accept`）和 `foreman review --engine antigravity` 均可用。此前已在本机实测 agy 1.5.20，并于 2026-12-03 在 1.5.22 上复验通过。
-
-2026-12-14 经 foreman 1.5.50 在 agy 1.5.30 上复验，带联网命令的单跑返回 rc 0。三路并发（一个续跑加两个新会话）时，启动锁按序放行，满三路后第四轮被拒，前三轮均自然结束（rc 0）。`release` 约 1.3 秒返回，agy 进程约 1 秒内消失，被中止的轮次返回 rc 143。1.5.22 建立的会话在 1.5.30 上续跑成功，上下文保留。
+**升级到 1.5.58 前先排空在跑的 agy 轮次**。五个角色和独立 `review` 统一走 `agy acp`，新开时须显式指定 `--engine antigravity`。旧 print 线程及无模型绑定的反重力线程不能续跑，请 `--thread <新名>` 另开线程并补齐上下文。历史轮次仍可用 `report`、`status`、`tail` 查看。
 
 **怎么用**
 
-- 五个角色和 `review` 都可用，但仍只在显式 `--engine antigravity`（或续已有的 antigravity 线程）时使用；角色配置和默认引擎不会选中它。`--closeout`、`steer`（含 `--from-queue`）、`--thinking` / `--max-turns` / `--max-budget-usd` / `--question-timeout` 一律明确拒绝（`--effort` 见下）。
-- **改文件不限目录，角色边界只靠 prompt**：agy 无法限制写入范围，也不做按角色的权限兜底、不新增事后写入核对。角色约束完全依赖角色文件加上「本轮位置」里的角色边界说明：
+- 用 `--detach` 派发。`run` 支持 `steer <票> --thread <名> "补充"`。启动中或 WAITING 时先入箱，待可投递时按序发送。封口后会拒收，请随下一次 `run` 提交。不支持 `--from-queue`。
+- 执行者一次只能提交一张表、一道题。`wait` 返回 3 且状态为 WAITING 时，用 `questions <票>` 查看，`answer <票> --thread <名> "回答"` 精确单选或按表单允许的方式填自由文本。用 `answer <票> --thread <名> --cancel` 取消。超时或不支持的表单也回取消。用 `run --question-timeout <秒>` 设置时限，默认 1800 秒。独立 `review` 不接 steer，提问立即超时。
+- **权限**　ACP 使用 auto 模式，客户端对收到的权限请求自动允许单次操作，内部决策未必可见。agy 1.5.30 单路验收没有收到权限回调。独立复审实测用 `read_file` 读取了工作树外 Foreman 票目录的三份指定复审材料（S10）。命令联网、读取其他工作区外文件和执行者向工作区外写文件均未实测。`--out` 由桥写入。不要读取或输出凭证。Foreman 不提供目录隔离，`--writable` 仅登记范围，不能依赖沙箱或事后探针保证以下边界。
   - `review`（含 `foreman review --engine antigravity`）：只读，不修改、不创建、不删除任何文件，不 commit；结论写在最后一条消息里。每次 `review` 照旧开新线程，无只读沙箱；位置说明去掉可写措辞与临时文件例外。
   - `research`、`accept`：只往 `--writable` 登记的目录写交付物，不改 worktree 里的文件，不 commit。
   - `implement`、`mechanical`：只改本轮 worktree 里的文件；带 `--writable` 时注明该目录只用来写交付物。
   - 所有角色都保留「不改写 git 历史（不用 `reset --hard` / `push -f` / `rebase -i`），撤销已提交的改动用 `git revert`」。
-- **命令与确认**：foreman 每轮传 `--dangerously-skip-permissions`，所有需要确认的动作自动放行。实测命令能联网、能读沙箱外的配置（例如 `~/.codex`）；改文件不受目录限制，边界完全靠本轮说明。不要读取或输出任何凭证或密钥的值。安全审查（monitor）仍给出风险判断，但不会挡住执行。
-  - 背景：1.5.48 之前不带这个参数时，命令在沙箱里，出沙箱需要人工确认；无人值守时会整轮取消。
-- **`--writable` 放开**：登记方式与 codex / claude 一致（写进 `request.json`、事件流首行标记和本轮位置说明），`report` 照常把它当作内部目录（不标越界，不混入代码改动列表）。
-- 模型来自 `[roles.<角色>.antigravity] model`，配置里写完整模型名。默认模板为 implement 配了 `gemini-4-neon-high`。在 `run` 和 `review` 中，`--model` 可以用下表的简写，也可以直接给完整名。本账号的 `agy models` 已在 1.5.20、1.5.22 和 1.5.30 上核实下表。1.5.30 上这三个模型族均无 `max` 档。
+- 模型来自 `[roles.<角色>.antigravity] model`，配置里写完整模型名。默认模板为 implement 配了 `gemini-4-neon-high`。在 `run` 和 `review` 中，`--model` 可以用下表的简写，也可以直接给完整名。
 
   | 简写 | 模型族 | 可用档位 |
   |---|---|---|
@@ -232,46 +228,30 @@ Google Antigravity 官方 CLI `agy` 的接入，五个角色（`implement`、`me
   | `sonnet` | `claude-sonnet-5-5` | low / medium / high |
   | `gemini` | `gemini-4-neon` | low / medium / high / xhigh |
 
-  新线程、老线程和复审的简写按 `--effort` 展开，省略时沿用角色模型名的档位后缀。角色未配反重力模型时，简写默认取 `medium`。例如默认 implement 用 `--model opus` 得到 `claude-opus-5-5-high`。显式给 `--model` 时忽略角色的 `antigravity.effort`。省略 `--model` 时需要配置角色模型，`--effort` 优先于角色的 `antigravity.effort`，两者都省略时保留模型名后缀。
+  新线程和复审的简写按 `--effort` 展开，省略时沿用角色模型名的档位后缀。角色未配反重力模型时，简写默认取 `medium`。例如默认 implement 用 `--model opus` 得到 `claude-opus-5-5-high`。显式给 `--model` 时忽略角色的 `antigravity.effort`。省略 `--model` 时需要配置角色模型，`--effort` 优先于角色的 `antigravity.effort`，两者都省略时保留模型名后缀。
 
-  foreman 用 `--effort` 替换档位后缀，只把最终模型名传给 agy。表中已知族的非法档位在分配轮号前报错。表外模型交给 agy 判断，显式换档仍要求原名带档位后缀，且新档位为 low / medium / high / xhigh。
+  新开和续跑分别用 ACP 的 `session/new`、`session/load`。每轮重新设置并回读模式、基础模型和推理档位，校验失败不发送任务。不接 `--thinking`、`--max-turns`、`--max-budget-usd`。
 
-  模型同意按去掉档位后缀的模型族比较，简写和完整名规则相同。新线程、老线程或复审偏离角色模型族或角色未配反重力模型时，须带 `--model-consent "<用户原话>"`。新线程绑定首轮实际生效的后缀，例如首轮 `--model opus --effort low` 绑定 `claude-opus-5-5-low`。续跑只能同族换档，简写沿用绑定后缀，完整名或 `--effort` 可调整本轮档位。下轮省略模型和档位即恢复绑定后缀，无需再次同意。
-- **改文件不限目录，必须有用户同意原话**：agy 没法把写入限制在工作目录内。`run` 二选一：本次 `run --full-access "<原话>"`，或本机 `[engines.antigravity] full_access_consent = "<原话>"`；`review` 不接 `--full-access`，必须先配本机 `[engines.antigravity] full_access_consent`。`[roles.<名>].full_access = true` 不算（它只对 codex 生效）。同意原话写进 `run-N.full-access` / `review-N.full-access`，`status` 显示 `!FULL`，`report` 横幅展示原话。仓库模板不预置同意。
-- **并发：最多 N 个，启动串行、运行并发**。`[engines.antigravity] concurrency` 取 1-3（缺省 1；实测只覆盖到 3，超过直接报错）。为防范旧版 agy 启动时恢复无关会话（google-antigravity/antigravity-cli#1884），桥保留以下措施。
-  - **槽位**：`$FOREMAN_HOME/antigravity.slot.<i>` 加 flock(LOCK_NB)，逐个尝试，都占满就判 rc 3「并发已满」（不排队）；槽位文件登记桥 pid 和 agy pid，持有者已死的槽位不算占用（flock 随进程释放，登记按过期处理）。
-  - **启动锁** `$FOREMAN_HOME/antigravity.launch.lock`（带上限的阻塞锁）：持有到 init 事件出现、agy 退出或最多 15 秒。锁内先查有没有**外来 agy 进程**（`ps` 的可执行文件路径含 `/antigravity-cli/`，只认可执行文件、不认命令行里提到该路径；不在任何有效槽位登记里、祖先也不在登记里的才算外来，用户自己开的交互式 agy 就是），有就拒绝（rc 3）并提示先关掉；再启动 agy、**立刻**把 agy pid 登记进本槽位。这样同秒启动、日志撞名（`cli-<秒>.log`）和 #1956 的竞争都被串行化挡掉。
-  - `run` 与 `review` 另有一道友好预检（`status` 末行显示 antigravity 并发 / 上限 N），被拒时不分配轮号。
-  - **残留风险**。1.5.24 修复了 print 和交互模式启动时恢复无关会话的问题（#1884 的主要形态），1.5.28 将修复扩展到 ACP。对**正在运行**的会话显式续跑或分叉仍会取消原轮（#2159，1.5.30 有复现）。多进程刷新凭据时仍有登录失效的报告（#1959、#2380）。foreman 轮次运行期间，**不要自己启动 agy**。
-- **失败自动重试**：只在本次尝试**还没出现 init 事件**时、只对瞬时原因重试——`Eligibility check failed`（含 5xx、EOF）、空 conversation id、`initialized by another opener`。最多重试 2 次，间隔 30 秒、60 秒；等待期间只占槽位、不占启动锁，SIGTERM 能打断（rc 143、不再重试）；每次重试重新拿启动锁、重查外来进程，续跑的重试带同一个 `--conversation`。**不重试**：认证失败、额度用尽、无效模型 / 档位、软拒绝、已经开跑之后的任何失败。事件流里每次尝试留 `_foreman` 的 `attempt` / `retry` 记录，被重试掉的那次失败不计入报告阻塞项；不用 `AGY_ERROR` 的 `retryable` 决定是否重试（#1018：额度用尽时它也是 true）。
-- **额度查询**。agy 1.5.22 起可运行 `agy usage --json`，不建会话。1.5.22 实测约 6 秒返回，`Gemini Models` 和 `Claude and GPT models` 两组各有两个额度窗口，`reset_time` 为 UTC ISO 8601 时间。1.5.30 仍按 `command.data.groups[].buckets[]` 返回额度窗口。本次样本中每个窗口都有 `remaining_fraction`（0–1）。1.5.28 起官方说明该字段可能缺省，读取方要容忍缺失。2026-12-14 在一轮运行期间查询一次，该轮未受影响。foreman 本身不调用它。
-- **rc 4（引擎不可用）**：认证失败、额度用尽、瞬时原因重试用尽。`status` 显示 ENGINE_DOWN，`report` 顶部出 `ENGINE_DOWN` 横幅。认证失败有部分实测样本（空 profile 下 `Authentication required` / `authentication timed out`，和真实 token 过期可能不同）；无终端时 agy 会在 `Authentication required` 之后干等 60 秒，桥见到这行就立即结束 agy 进程组、不再空等。额度用尽按文档和 issue 里的文本判（`RESOURCE_EXHAUSTED` / `Individual quota reached` / `credits balance is too low`），**未实测**，命中不了的照旧判 rc 1。
-- 成功只看 agy 的 `result` 事件：`status == SUCCESS`、无 `denied_actions`、`conversation_id` 与 `response` 非空，**不看 agy 退出码**。rc 映射：0 成功；1 agy 跑了但失败（含软拒绝、print_timeout、被中断、无 result）；3 未开跑（槽位已满 / 等启动锁超时 / 外来 agy 进程 / 同意 / 找不到 agy / 续跑返回的 id 与请求不一致 / 有 init 但 conversation_id 为空）；6 最后一条消息缺报告标记（与 claude 一致）；143 被 foreman 超时或终止（桥收到 SIGTERM / SIGHUP 后向 agy 进程组发 SIGTERM，宽限期后 SIGKILL；foreman 超时或终止时不留孤儿）。antigravity 轮次一律用 `--detach` 派发；rc 4 = 引擎不可用（认证 / 额度 / 开跑前的瞬时原因重试用尽；没有 init 时的空 conversation_id 会先重试，用尽后判 rc 4）。重试等待（30 秒 + 60 秒）计入 `--timeout`：`--timeout` 给得太紧时可能在等待中被终止，判 rc 143。
-- 续跑：线程 id 就是 `conversation_id`，下一轮自动带 `--conversation`；`usage` / `num_turns` 是整段会话的累计值，报告里标「会话累计」。已经进入 agy 会话的轮次，被 release 或超时中断后也计入累计 `num_turns`。实测 S3 成功时为 1，下一轮被 release 后为 2，再续跑一轮为 3。等待启动锁时就被停掉的轮次尚未启动 agy，没有进入会话，不计数。每轮都会重新带上角色文件与批次背景（agy 没有 system prompt 参数，拼在 prompt 前面）。
-
-**怎么提前停一轮**
-
-- `foreman release <票> [--thread <名>]` 能停在跑的 antigravity 轮次（含 `run` 和 `review`）：核实 `run-N.pid` / `review-N.pid` 确是跑这份 `request.json` 的桥（`antigravity.py run <request>`，防 pid 复用误杀）后发 SIGTERM，桥走自己的清理——向 agy 进程组发 SIGTERM（含 agy 起的子命令），宽限期后仍不退才 SIGKILL，轮次以 rc 143 收尾，agy 与子进程都清干净。核实不通过（pid 已被别的进程复用）就不发信号；无法核实时明确提示。
-- 停下后 `status` 显示 `DONE rc=143`（`wait` 提示「超时或中断」），`last.md` 写明被终止，线程 id 已记，下一轮可续跑。（claude 引擎的 release 仍无效，不在此列。）
-- `--timeout` 是兜底（到点由看门狗发同样的 SIGTERM）：派发时按任务量给紧一点，不要用默认 1800 秒。
-- 派发契约：位置块写明**不改写 git 历史**（不用 `reset --hard` / `push -f` / `rebase -i`，撤销已提交的改动用 `git revert`）——第二轮实测里 agent 收到改口径后自己执行了 `git reset --hard HEAD~1`。
+  模型同意按去掉档位后缀的模型族比较，简写和完整名规则相同。新线程或复审偏离角色模型族或角色未配反重力模型时，须带 `--model-consent "<用户原话>"`。新线程绑定首轮实际生效的后缀，例如首轮 `--model opus --effort low` 绑定 `claude-opus-5-5-low`。续跑只能同族换档，简写沿用绑定后缀，完整名或 `--effort` 可调整本轮档位。下轮省略模型和档位即恢复绑定后缀，无需再次同意。
+- **必须有用户同意原话**。`run` 二选一：本次 `run --full-access "<原话>"`，或本机 `[engines.antigravity] full_access_consent = "<原话>"`；`review` 不接 `--full-access`，必须先配本机 `[engines.antigravity] full_access_consent`。`[roles.<名>].full_access = true` 不算（它只对 codex 生效）。同意原话写进 `run-N.full-access` / `review-N.full-access`，`status` 显示 `!FULL`，`report` 横幅展示原话。仓库模板不预置同意。
+- **并发**　`[engines.antigravity] concurrency` 控制全机上限（含复审），取 1–3，缺省 1。启动串行、运行并发。不同配置并存时以当前配置和活跃槽位中的最小值为准。`status` 和 `doctor` 显示配置和有效上限。实测三路并行时第四路预检拒绝，不分配轮号。检测到外来 agy 会挡住派发（按可执行路径中的 `/antigravity-cli/` 识别），轮次运行期间不要手动开 agy。
+- **结算**　每轮只启动一次，不自动重试。用量按 prompt 累加。rc 0 成功，1 执行或清理失败，3 未开跑，4 明确认证或额度错误，6 缺报告标记，143 被终止。独立复审用 `--out` 时先交付再写 rc。
+- **停止**　`release <票> [--thread <名>]` 核实桥身份后请求停止。实测 release 和 `--timeout` 硬截止都能取消轮次并回收已跟踪进程，未答表单随轮次取消。不能保证发现采样间脱离的子进程。
 
 **已知限制**
 
-- **改文件没有工作目录隔离**：各角色行为与写入范围只靠角色文件和「本轮位置」里的角色边界说明约束，不做按角色的权限兜底。`report` 仍会照常呈现写文件工具调用、禁用命令探针和 `--writable` 内部目录判定。
-- 工作区 `AGENTS.md` 和全局 skills 自动加载，每轮固定约 1.5 万输入 token 的开销；关不掉。
-- 会话文件累积在 `~/.gemini/antigravity-cli/`，foreman 不清理。CLI 日志含账号邮箱，foreman 不拷贝。
-- 不支持 steer 和提问桥；需要澄清的写进交付报告。
-- 1.5.48 之前，headless 下需要审批的动作会被软拒绝并**取消整轮**（agy 仍退出 0、response 为空）；例如 run-38 因申请绕过沙箱而 rc=1 / `soft_denied`。report 横幅会标出软拒绝，之后的 tool DONE 事件不代表已执行。
-- 只检测 Homebrew 安装路径的 agy 进程（`/antigravity-cli/`）；其他安装方式的 agy 不会被识别。
-- 桥被 SIGKILL 时 agy 可能残留（不是孤儿清理的保证范围）：它不在任何有效槽位登记里，下一轮会被外来进程检查拦住。
-- 失败细分：额度用尽的判定只按文档文本，未实测；agy 根本没起轮次、又不属于上面的瞬时 / 认证 / 额度原因时，仍记成 rc 1。
-- 如果 init 事件已经带了会话 id，但 result 里的 `conversation_id` 为空，线程 id 已经写入，而这一轮判为失败。
-- antigravity 线程不做 `--closeout`（改文件不限目录、确认自动放行，不做 push 和开 PR）：用 `--closeout --engine codex --thread <新线程名>` 收尾，或由编排者手动收尾。
+- 偶发进程跟踪失核时保守结束（rc 1），在轮次 JSONL 的 `tracking_lost` 事件查诊断。启动后等待池锁没有时限，可能延迟回收。
+- 同一时间仅接一张表、一道题。封口后的 steer 需随下次 `run` 提交。拒绝 `--closeout`，请另开 codex 线程收尾。
+
+**清理账本的人工核对（由用户操作）**
+
+1. 桥被强杀后，下次派发会复查残留。若报清理未核清或已封存，先暂停派发，按报错路径查看 `.acp-cleanup.json`（含 `unverified` 或只读封存）或 `.acp-cleanup.checking`。不要删除或改权限重试。
+2. 用 `LC_ALL=C ps -axo pid,ppid,pgid,uid,lstart,comm` 查 `bridge_pid`、`root` 和 `members` 中的 PID 是否存活。逐个比对启动时间、用户、命令、父进程和进程组，并检查是否还有相关后代。PID 可能复用，**不要对身份不符或无法核实的 PID 发信号**。
+3. 若仍有本轮进程或归属不明，保留账本，继续核查。确认该轮桥和相关进程均已退出、无残留后，把报错所指账本移到槽位目录外另存，再尝试派发。不要直接删账本。
 
 ## 边界与成本
 
-- 执行者没有人工审批环节，约束靠四层：OS 沙箱（线程 cwd = 项目根，整个项目可写）、自动审查、「本轮位置」+ 角色文件里的分工边界、`report` 的事后探针（越界命令、工作目录之外的改动）。
+- codex 执行者没有人工审批环节，约束靠四层：OS 沙箱（线程 cwd = 项目根，整个项目可写）、自动审查、「本轮位置」+ 角色文件里的分工边界、`report` 的事后探针（越界命令、工作目录之外的改动）。
 - worktree 里有真实 `.env`。不要在 prompt 里让执行者打印、外发或提交任何凭证。要用凭证的活让执行者**内联取用**（如 `psql "$(security find-generic-password … -w)"`），不落文件、不 echo，事件流里留下的只是命令原文。
 - codex 无美元成本、只计 token；`list` 看全批用量，`doctor` 看订阅额度百分比。单票用量明显异常就停下来问。
 
@@ -287,7 +267,7 @@ Google Antigravity 官方 CLI `agy` 的接入，五个角色（`implement`、`me
 | `foreman here <id> [--base] [--context] [--gh-issue]` | 不建 worktree，把当前检出登记为票的一个 PR「here」（不在 git 仓库里也行） |
 | `foreman run <id> --role 名 --prompt f --title 内容 [--pr 名] [--thread 名] [--closeout] [--writable dir] [--engine codex\|claude\|pi\|antigravity] [--model m] [--model-consent "<原话>"] [--effort] [--detach] [--timeout] [--full-access "<原话>"]` | 跑一轮。用 `--thread` 续已有线程或用 `--closeout` 时可省略 `--role`。并发一律 `--detach`；claude 一轮一进程并用 session resume |
 | `foreman review <id> [--pr 名] [--prompt f] [--out 文件] --title 内容 [--engine] [--model m] [--model-consent "<原话>"] [--effort] [--detach]` | 对抗性复审（只读、新线程）；`--prompt` 给需求口径与关注点，只提意见你拍板；报告是最后一条消息（`review-N.last.md`），`--out` 让脚本拷一份到指定文件 |
-| `foreman steer <id> [--thread <名>] <文本> / --file <f> / --from-queue N` | 口径变化默认立刻通知；`tail` 确认方向已改；刚排队的任务用 `--from-queue` 立刻生效 |
+| `foreman steer <id> [--thread <名>] <文本> / --file <f> / --from-queue N` | 口径变化默认立刻通知；`tail` 确认方向已改；codex 刚排队的任务用 `--from-queue` 立刻生效 |
 | `foreman questions [<id>]` / `answer <id> [--thread <名>] <文本>` | 查看提问 / 统一回答。逐题回答可重复 `--qid <题号> <文本>` |
 | `foreman status` / `wait [<id>...] [--timeout 秒] [--progress 秒]` / `tail <id>` | 收敛与进度；推荐在 Monitor 下等，单次最长 30 分钟：`timeout_ms` 拉满 1800000，`wait --timeout` 不超过 1800；每条到期通知先 `status` 查已结束线程、再立刻重挂，到期通知不是进展行，一轮超过 30 分钟至少重挂一次（cookie 2026-09-28 实测：Monitor 到期杀掉 wait，只发 expired 通知）；Bash `run_in_background` 最长 10 分钟；`--progress 0` 只关周期进展，WAITING 返回 3，仍在跑返回 2 并附事件尾 |
 | `foreman threads <id>` | 这张票下的全部线程（名字 / 引擎 / 角色 / 引擎内引用 / 轮次） |

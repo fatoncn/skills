@@ -2,7 +2,6 @@
 # foreman selftest：零 token 自测。隔离 FOREMAN_HOME + 假 codex（连接被拒）+ 本地 bare 远端，把主要命令和守卫走一遍。
 # 改过 scripts/ 就跑它；任何一项 FAIL 都别把 skill 交出去。用法: foreman selftest [--keep]
 set -uo pipefail
-unset FOREMAN_AGY_TRANSPORT FOREMAN_AGY_ACP_SLOTS
 SKILL_DIR="$(cd "$(dirname "$0")/.." && pwd)"; F="$SKILL_DIR/scripts/foreman.sh"
 KEEP=0; [ "${1:-}" = "--keep" ] && KEEP=1
 T="$(mktemp -d "${TMPDIR:-/tmp}/foreman-selftest.XXXXXX")"
