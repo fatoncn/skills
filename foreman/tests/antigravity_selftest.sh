@@ -365,6 +365,8 @@ PY2
 
   local acp_probe=(env FOREMAN_AGY_TRANSPORT=acp "${run_agy[@]}" --thread agy-gate --full-access "测试同意")
   { python3 -c 'import fcntl; fcntl.flock(8, fcntl.LOCK_EX)' 8>&8
+    expect_grep "ACP status 标出查询失败原因" "无法核实.*槽位" env FOREMAN_AGY_TRANSPORT=acp "$F" status 1
+    agy_expect_reject "ACP doctor 查询失败" "无法核实.*槽位" env FOREMAN_AGY_TRANSPORT=acp FOREMAN_DOCTOR_FAKE=1 FOREMAN_DOCTOR_ARGV_LOG="$T/doctor.argv" "$F" doctor
     agy_expect_reject "ACP 预检命中实际槽锁" "ACP 并发已满" "${acp_probe[@]}"
   } 8>"$FOREMAN_HOME/antigravity.slot.0"
   printf '{"state":"unverified"}' > "$FOREMAN_HOME/antigravity.slot.acp-cleanup.json"

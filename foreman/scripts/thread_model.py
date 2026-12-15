@@ -89,13 +89,22 @@ def has_runs(directory, thread):
 
 
 def cancelled_before_start(directory, thread, runs):
-    """仅允许派发中断或 ACP 启动锁超时、确定没有启动的历史轮次。"""
+    """仅允许派发中断或有证据确认 ACP 未启动的历史轮次。"""
     for name in runs:
         if not re.fullmatch(r"run-\d+", name):
             return False
         stem = directory / name
-        if (stem.with_suffix(".launch-timeout").is_file() and stem.with_suffix(".thread").read_text().strip() == thread
-                and stem.with_suffix(".request.json").is_file() and stem.with_suffix(".rc").read_text().strip() in ("3", "143")):
+        if stem.with_suffix(".acp-unstarted").is_file():
+            try:
+                req = json.loads(stem.with_suffix(".request.json").read_text())
+                if (req["transport"] != "acp" or req["thread"] != thread or stem.with_suffix(".thread").read_text().strip() != thread
+                        or stem.with_suffix(".rc").read_text().strip() not in ("3", "143")):
+                    return False
+                events = stem.with_suffix(".jsonl").read_text().splitlines()
+                if not events or any(json.loads(line).get("acp") in ("session", "prompt") for line in events):
+                    return False
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                return False
             continue
         if not stem.with_suffix(".cancelled").is_file():
             return False

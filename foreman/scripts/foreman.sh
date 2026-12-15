@@ -441,7 +441,11 @@ acp_limit() {
 }
 antigravity_limit_display() {
   local limit; limit="$(antigravity_concurrency_limit)" || return 1
-  if [ "$AGY_TRANSPORT" = acp ]; then printf '配置 %s，ACP 有效 %s' "$limit" "$(acp_limit "$limit")"; else printf '%s' "$limit"; fi
+  if [ "$AGY_TRANSPORT" = acp ]; then
+    local effective
+    effective="$(acp_limit "$limit" 2>&1)" || { echo "ACP 并发无法核实：${effective#foreman: }"; return 1; }
+    printf '配置 %s，ACP 有效 %s' "$limit" "$effective"
+  else printf '%s' "$limit"; fi
 }
 active_antigravity_runs() {  # 本机所有项目里仍在跑的 antigravity 轮次
   local d f seen=""
@@ -484,8 +488,8 @@ require_claude_slot() {
 require_antigravity_slot() {  # 友好预检；真正的保证是桥里的槽位锁
   local running limit; limit="${1:-$(antigravity_concurrency_limit)}"; running="$(active_antigravity_runs "$AGY_TRANSPORT")"
   if [ "$AGY_TRANSPORT" = acp ]; then
-    echo "    antigravity ACP 并发：配置 ${limit}，有效 $(acp_limit "$limit")"
-    limit="$(acp_limit "$limit")"
+    local configured="$limit"; limit="$(acp_limit "$configured")" || return 1
+    echo "    antigravity ACP 并发：配置 ${configured}，有效 ${limit}"
   fi
   [ "$running" -lt "$limit" ] || die "整机同一时间最多 ${limit} 个 antigravity 轮次：已有 $running 个在跑（所有项目合计）。先 foreman wait 等一个结束，或改 [engines.antigravity] concurrency（上限 3；agy 已知 bug #1884：并发启动会接管别的会话）"
   python3 "$PY_ANTIGRAVITY" "$AGY_TRANSPORT-preflight" "$FOREMAN_ROOT/antigravity.slot" "$limit"
@@ -3532,7 +3536,7 @@ doctor_antigravity() {  # 随 doctor_claude 一起打印；agy 不会被执行�
   done
   [ -n "$configured" ] && echo "  [OK]  已配 [roles.<名>.antigravity] model: $configured" || echo "  [!!]  未配置 [roles.<名>.antigravity] model"
   local lim; if lim="$(antigravity_limit_display 2>&1)"; then echo "  并发池: $(active_antigravity_runs) / 上限 ${lim}（[engines.antigravity] concurrency，1-3）"
-  else echo "  [!!]  ${lim#foreman: }"; fi
+  else echo "  [!!]  ${lim#foreman: }"; [ "$AGY_TRANSPORT" != acp ]; fi
 }
 
 doctor_claude() (

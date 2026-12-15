@@ -13,6 +13,7 @@ import sys
 import time
 from unittest.mock import patch
 import tempfile
+import threading
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
@@ -594,7 +595,7 @@ class Lifecycle(unittest.TestCase):
 
     def request(self, case, **extra):
         path = self.d / (case + ".request.json")
-        path.write_text(json.dumps(dict(self.req, jsonl_path=str(self.d / (case + ".log")),
+        path.write_text(json.dumps(dict(self.req, jsonl_path=extra.pop("jsonl_path", str(self.d / (case + ".log"))),
                                         last_path=str(self.d / (case + ".last.md")), **extra)))
         return path
 
@@ -656,15 +657,65 @@ class Lifecycle(unittest.TestCase):
             (self.d/"ok.log").unlink()
             (self.d/"ok.rc").unlink()
 
+    def contend(self, prefix):
+        fd = bridge.take_launch_lock(str(prefix) + ".pool", threading.Event())
+        threading.Timer(1.3, os.close, (fd,)).start()
+
+    def test_print_pool(self):
+        from antigravity_replay import Case
+        case, wait = Case(self.d, "success"), subprocess.Popen.wait
+        def after_exit(proc, *args, **kwargs):
+            rc = wait(proc, *args, **kwargs)
+            if proc.args[1:2] == ["-p"]:
+                proc.stdout.close()
+                self.contend(case.slot_prefix)
+                self.pool_started = time.monotonic()
+            return rc
+        with patch.dict(os.environ, case.env), patch.object(bridge, "SELFTEST", True), patch.object(subprocess.Popen, "wait", after_exit):
+            self.assertEqual(bridge.run_bridge(self.d/"run-1.request.json"), 0)
+            self.assertEqual(case.summary["raw_rc"], 0)
+            self.assertGreaterEqual(time.monotonic() - self.pool_started, 1.25)
+
+    def test_cancel_pool(self):
+        reap = bridge.reap_acp
+        async def late_child(client, family, proc, reader, stop):
+            rows = bridge.acp_processes()
+            rows["99999999"] = dict(rows[family.root], ppid=family.root)
+            self.contend(self.req["slot_prefix"])
+            with patch.object(bridge, "acp_processes", return_value=rows):
+                family.sample()
+                self.assertIn("99999999", family.members)
+            return await reap(client, family, proc, reader, stop)
+        with patch.dict(os.environ, self.env, ACP_CASE="hold", FOREMAN_TEST_ACP_SCALE="1"), \
+                patch.object(bridge, "SELFTEST", True), patch.object(bridge, "reap_acp", late_child):
+            self.assertEqual(bridge.run_bridge(self.request("hold", timeout=1)), 143)
+        self.assertTrue((self.d/"ready").exists())
+        self.assertFalse((self.d/"slot.acp-cleanup.json").exists())
+
     def test_launch_timeout_retry(self):
         self.mailbox("run-1")
         meta = self.d/"meta.json"
-        with patch.dict(os.environ, self.env, FOREMAN_AGY_ACP_SLOTS="3", ACP_CASE="ok"):
-            with contextlib.ExitStack() as stack, patch.object(bridge, "LAUNCH_LOCK_CAP", .2):
-                bridge.reserve_slot(self.req["slot_prefix"], stack, 3, True)
-                self.assertEqual(bridge.run_bridge(self.request("run-1")), 3)
-            mail.write_json(meta, dict(threads=dict(implement=dict(engine="antigravity", runs=["run-1","run-2"]))))
-            self.assertEqual(bridge.run_bridge(self.request("run-2", thread="implement", meta_path=str(meta))), 0)
+        with patch.dict(os.environ, self.env, FOREMAN_AGY_ACP_SLOTS="3", ACP_CASE="ok"), patch.object(bridge, "SELFTEST", True):
+            def failed(name, reason):
+                (self.d/f"{name}.thread").write_text("implement")
+                log = self.d/f"{name}.jsonl"
+                self.assertEqual(bridge.run_bridge(self.request(name, thread="implement", jsonl_path=str(log))), 3)
+                self.assertIn(reason, json.loads(log.read_text().splitlines()[-1])["_foreman"]["reason"])
+                return log
+            with bridge.pool_lock(self.req["slot_prefix"]):
+                failed("run-1", "TimeoutError")
+            with patch.object(bridge, "live_agy_processes", return_value=["foreign"]):
+                with contextlib.ExitStack() as stack, patch.object(bridge, "LAUNCH_LOCK_CAP", .2):
+                    bridge.reserve_slot(self.req["slot_prefix"], stack, 3, True)
+                    bridge.reserve_acp(self.req["slot_prefix"], None, 3)  # 首桥未发布，预检延后判外来
+                    failed("run-2", "launch_lock_timeout")
+                log = failed("run-3", "外来")
+            mail.write_json(meta, dict(threads=dict(implement=dict(engine="antigravity", runs=["run-1","run-2","run-3","run-4"]))))
+            self.assertEqual(bridge.run_bridge(self.request("run-4", thread="implement", meta_path=str(meta))), 0)
+            from thread_model import cancelled_before_start
+            for event in ("prompt", "session"):
+                log.write_text(json.dumps({"acp":event}))
+                self.assertFalse(cancelled_before_start(self.d, "implement", ["run-3"]))
             self.assertEqual(mail.load(meta)["threads"]["implement"]["ref"], "s")
 
     def test_slot_identity(self):
@@ -681,6 +732,8 @@ class Lifecycle(unittest.TestCase):
             with patch.object(bridge, "acp_processes", return_value={"101": dict(row, ppid="1")}):
                 with self.assertRaisesRegex(RuntimeError, "外来"):
                     bridge.reserve_acp(prefix, None, 3)
+            with patch.object(bridge, "acp_processes", return_value={"100": dict(row, ppid="1")}):
+                bridge.reserve_acp(prefix, None, 3)  # live-S2 根先退出，桥仍持锁
             def lost():
                 record.write_text('{"state":"unverified"}')
                 stack.close()
