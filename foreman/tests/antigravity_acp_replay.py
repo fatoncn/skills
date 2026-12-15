@@ -765,6 +765,21 @@ class Lifecycle(unittest.TestCase):
         self.cli("answer", "--thread", "implement", "明确")
         self.assertEqual(mail.load(self.d / "run-1.answer.json"), {"all": "明确"})
 
+    def test_damaged_terminal_thread(self):
+        self.mailbox("run-1")
+        mail.write_json(self.d / "run-1.questions.json", {"questions": [{"id": "scope"}]})
+        (self.d / "run-2.questions.json").write_text("{")
+        (self.d / "run-2.thread").write_text("other")
+        for ext in ("rc", "cancelled", "lost"):
+            marker = self.d / f"run-2.{ext}"
+            marker.touch()
+            self.cli("answer", "--qid", "scope", ext)
+            self.assertEqual(mail.load(self.d / "run-1.answer.json"), {"answers": {"scope": [ext]}})
+            marker.unlink()
+        (self.d / "run-2.rc").touch()
+        (self.d / "run-2.thread").write_text("implement")
+        self.cli("answer", "同线程不确定", rc=1)
+
     def test_codes(self):
         for case, rc in (("startup", 3), ("auth", 4), ("quota", 4), ("business", 1), ("last", 6), ("ok", 0)):
             self.check(case, rc, out_path=str(self.d / "out"))

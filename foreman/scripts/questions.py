@@ -9,7 +9,7 @@ from codex_appserver import runs_lock, write_json
 
 
 def forms(directory, target="", qids=None):
-    latest = {}
+    latest, damaged = {}, []
     paths = ((int(m[1]), p) for p in directory.glob("*-*.questions.json")
              if (m := re.fullmatch(r"(?:run|review)-(\d+)\.questions\.json", p.name)))
     for _, path in sorted(paths, reverse=True):
@@ -32,15 +32,19 @@ def forms(directory, target="", qids=None):
         except (ValueError, TypeError, KeyError, OverflowError, OSError):
             error = f"{directory.name}/{stem.name} 提问文件损坏或不可读"
             if qids is not None and name not in latest:
-                raise ValueError(error + "，无法确认目标，请核对 --thread") from None
+                damaged.append((stem, name))
             print(error, file=sys.stderr)
             continue
         if not qids or qids <= ids:
             latest.setdefault(name, (stem, name, form))
     rows = list(latest.values())
     # 前台等待超时可能先写 rc，只有跨线程消歧时才参考终态。
-    if len(rows) > 1:
-        rows = [row for row in rows if not any(row[0].with_suffix(ext).exists() for ext in (".rc", ".cancelled", ".lost"))]
+    def finished(stem):
+        return any(stem.with_suffix(ext).exists() for ext in (".rc", ".cancelled", ".lost"))
+    if len(rows) > 1 or damaged:
+        rows = [row for row in rows if not finished(row[0])]
+    if damaged and (len(rows) != 1 or any(name == rows[0][1] or not finished(stem) for stem, name in damaged)):
+        raise ValueError("无法确认目标，请核对 --thread")
     return rows
 
 
