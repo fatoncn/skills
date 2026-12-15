@@ -693,6 +693,7 @@ class Lifecycle(unittest.TestCase):
         self.assertFalse((self.d/"slot.acp-cleanup.json").exists())
 
     def test_launch_timeout_retry(self):
+        self.req["full_access_reason"] = "同意\u2028测试"
         self.mailbox("run-1")
         meta = self.d/"meta.json"
         with patch.dict(os.environ, self.env, FOREMAN_AGY_ACP_SLOTS="3", ACP_CASE="ok"), patch.object(bridge, "SELFTEST", True):
@@ -710,6 +711,7 @@ class Lifecycle(unittest.TestCase):
                     bridge.reserve_acp(self.req["slot_prefix"], None, 3)  # 首桥未发布，预检延后判外来
                     failed("run-2", "launch_lock_timeout")
                 log = failed("run-3", "外来")
+                self.assertIn("同意\u2028测试", log.read_text())
             mail.write_json(meta, dict(threads=dict(implement=dict(engine="antigravity", runs=["run-1","run-2","run-3","run-4"]))))
             self.assertEqual(bridge.run_bridge(self.request("run-4", thread="implement", meta_path=str(meta))), 0)
             from thread_model import cancelled_before_start
@@ -1124,6 +1126,30 @@ class Lifecycle(unittest.TestCase):
             self.assertEqual(bridge.run_bridge(self.request("gap")), 1)
         self.assertEqual(json.loads((self.d / "slot.acp-cleanup.json").read_text())["state"], "unverified")
         self.check("blocked", 3)
+
+    def test_killed_bridge(self):
+        prefix = self.req["slot_prefix"]
+        path = self.d/"slot.1.acp-cleanup.json"
+        root = dict(ppid="86212", pgid="86300", uid="501", start="Tue Dec 15 16:58:57 2026", comm="agy")
+        tracking = dict(state="tracking", bridge_pid=86212, root="86300", members={"86300":root})
+        with patch.object(bridge, "live_agy_processes", return_value=[]) as foreign, patch.object(bridge, "acp_processes", return_value={}) as ps:
+            mail.write_json(path, tracking)
+            bridge.reserve_acp(prefix, None)
+            self.assertFalse(path.exists())
+            for row in (dict(root, ppid="1"), dict(root, start="new", pgid="42")):
+                mail.write_json(path, tracking)
+                ps.return_value = {"86300":row}
+                with self.assertRaisesRegex(RuntimeError, "PID 86300"):
+                    bridge.reserve_acp(prefix, None)
+                self.assertEqual(mail.load(path)["state"], "residual")
+            mail.write_json(path, dict(state="spawning", bridge_pid=86212))
+            foreign.return_value = ["foreign"]
+            with self.assertRaisesRegex(RuntimeError, "外来"):
+                bridge.reserve_acp(prefix, None)
+            self.assertEqual(mail.load(path)["state"], "spawning")
+            foreign.return_value = []
+            bridge.reserve_acp(prefix, None)
+            self.assertFalse(path.exists())
 
     def test_recheck(self):
         root = dict(ppid=str(os.getpid()), pgid="55887", uid="501", comm="agy", start="Mon Dec 7 16:00:00 2026")

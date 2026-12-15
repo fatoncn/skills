@@ -147,7 +147,7 @@ def reserve_slot(prefix, stack, limit, acp=False, ref=None, snapshot=False, stop
     if acp:
         cap = os.getenv("FOREMAN_AGY_ACP_SLOTS")
         limit = min(limit, int(cap) if cap in ("2", "3") else 1)
-    active, free = [], None
+    active, free, pending = [], None, []
     with pool_lock(prefix, stop or threading.Event()), ExitStack() as probe_stack:
         for i in range(SLOT_MAX):
             path = f"{prefix}.{i}"
@@ -176,10 +176,8 @@ def reserve_slot(prefix, stack, limit, acp=False, ref=None, snapshot=False, stop
                     continue
                 # 0 号沿用旧文件名，升级时不能漏掉未核清的单槽账本。
                 record = pathlib.Path((path if i else prefix) + ".acp-cleanup.json")
-                if acp and free and not snapshot:
-                    for old in (record, record.with_suffix(".checking")):
-                        if old.exists():
-                            raise RuntimeError(f"ACP 清理未核清，请人工核对 {old}")
+                if acp and free and not snapshot and (record.exists() or record.with_suffix(".checking").exists()):
+                    pending.append((path, record))
                 if not free:
                     free = path, record
         ceiling = min([limit] + [a["limit"] for a in active if a.get("transport") == "acp"]) if acp else limit
@@ -195,10 +193,14 @@ def reserve_slot(prefix, stack, limit, acp=False, ref=None, snapshot=False, stop
         fd = os.open(path, os.O_RDWR)
         probe_stack.callback(os.close, fd)
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        if acp:
-            recheck_acp(record)
         if expected is not None and active != expected:
             return None
+        if acp:
+            for other, old in pending:
+                with open(other, "r+") as probe:
+                    fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    recheck_acp(old, active)
+            recheck_acp(record, active)
         if stack is None:  # shell 预检不占用启动中的名额
             return None, record, active, None
         probe_stack.pop_all()
@@ -443,6 +445,8 @@ class ACPFamily:
         for pid in self.members.keys() & rows.keys():
             old, cur = self.members[pid], rows[pid]
             if old["start"] != cur["start"]:
+                if state == "residual":
+                    conflicts.add(pid)  # 复查时不认领复用的 PID，也不据此放行
                 continue  # 新代次只能从当前祖先链重新认领
             if (old["uid"] == cur["uid"] and cur["ppid"] != "1"
                     and cur["comm"] != old["comm"] and cur["pgid"] != old["pgid"]):
@@ -482,27 +486,46 @@ class ACPFamily:
         if self.publish and self.members != before:
             self.source = "publish"
             self.publish()
+        if state == "residual":
+            return live | conflicts | {p for p, row in rows.items() if row["pgid"] == self.root}
         return live or any(row["pgid"] == self.root for row in rows.values())
 
 
-def recheck_acp(record):
+def acp_outsiders(active):
+    roots = [a for a in active if a.get("members")]
+    return live_agy_processes(members={p: r for a in roots for p, r in a["members"].items()}, roots=roots)
+
+
+def recheck_acp(record, active):
     checking = record.with_suffix(".checking")
     if checking.exists():
         raise RuntimeError(f"ACP 清理复查中断，请人工核对 {checking}")
     if record.exists():
         try:
             old = json.loads(record.read_text())
+            if old["state"] == "spawning":
+                if (type(old["bridge_pid"]) is not int or old["bridge_pid"] <= 1 or old.get("members", {}) != {}
+                        or set(old) - {"state", "bridge_pid", "members"}):
+                    raise ValueError
+                record.rename(checking)
+                if acp_outsiders(active):
+                    checking.rename(record)
+                    raise RuntimeError(f"外来 agy，ACP 清理未核清 {record}")
+                checking.unlink()
+                return
             family = ACPFamily(record, old["root"], old["members"])
             family.validate(old["bridge_pid"])
-            if old["state"] != "residual":
+            if old["state"] not in ("tracking", "residual") or old.get("lost") is not None:
                 raise ValueError
             family.path = record.rename(checking)  # 先持久封住旧快照，写入失败或桥退出都不能自动放行
             live = family.sample(state="residual")
             if live is None or family.unverified:
                 raise ValueError
             if live:
+                if old["state"] == "tracking":
+                    family.save("residual")
                 checking.rename(record)
-                raise ValueError
+                raise RuntimeError(f"ACP 清理未核清，存活 PID {', '.join(sorted(live))}，请人工核对 {record}")
             checking.unlink()
         except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError):
             raise RuntimeError(f"ACP 清理未核清，请人工核对 {checking if checking.exists() else record}")
@@ -521,7 +544,7 @@ def reserve_acp(prefix, stack, limit=1, ref=None, stop=None, deadline=None, req=
             continue
         # 首次发布前让持启动锁的桥判外来。ps 期间持有者变化则重新过槽锁和清理门禁。
         defer = any(not a.get("members") for a in active)
-        others = not defer and live_agy_processes(members={p: r for a in active for p, r in a["members"].items()}, roots=active)
+        others = not defer and acp_outsiders(active)
         result = reserve_slot(prefix, None if others else stack, limit, True, ref, stop=stop, expected=active)
         if result is None:
             continue

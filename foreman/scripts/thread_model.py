@@ -100,7 +100,8 @@ def cancelled_before_start(directory, thread, runs):
                 if (req["transport"] != "acp" or req["thread"] != thread or stem.with_suffix(".thread").read_text().strip() != thread
                         or stem.with_suffix(".rc").read_text().strip() not in ("3", "143")):
                     return False
-                events = stem.with_suffix(".jsonl").read_text().splitlines()
+                with stem.with_suffix(".jsonl").open(encoding="utf-8", newline="\n") as stream:
+                    events = stream.readlines()
                 if not events or any(json.loads(line).get("acp") in ("session", "prompt") for line in events):
                     return False
             except (OSError, ValueError, KeyError, TypeError, AttributeError):
