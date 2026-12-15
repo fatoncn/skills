@@ -2151,7 +2151,7 @@ cmd_answer() {
       --cancel) cancel=1; shift ;;
       --thread)
         [ -z "$thread" ] || die "answer: --thread 只能指定一次"
-        [ "$#" -ge 2 ] && [[ "$2" != --* ]] || die "answer: --thread 缺少参数"
+        case "${2:-}" in ""|--thread|--cancel|--qid|--file) die "answer: --thread 缺少参数" ;; esac
         validate_thread_id "$2"
         thread="$2"; shift 2 ;;
       --qid)

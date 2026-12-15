@@ -733,6 +733,15 @@ class Lifecycle(unittest.TestCase):
         runner.handle_questions(1, {"questions": [{"id": "scope"}]})
         runner.server.respond.assert_called_once_with(1, {"answers": {"scope": {"answers": ["继续"]}}})
 
+    def test_dash_thread(self):
+        self.mailbox("run-1")
+        (self.d / "run-1.thread").write_text("--trial")
+        mail.write_json(self.d / "run-1.questions.json", {"questions": [{"id": "scope"}]})
+        for option in ("--qid", "--cancel", "--file", "--thread"):
+            self.assertIn("缺少参数", self.cli("answer", "--thread", option, "误投", rc=1))
+        self.cli("answer", "--thread", "--trial", "答复")
+        self.assertEqual(mail.load(self.d / "run-1.answer.json"), {"all": "答复"})
+
     def test_question_threads(self):
         self.mailbox("run-1")
         mail.write_json(self.d / "run-1.questions.json", {"questions": [{"id": "scope"}]})
