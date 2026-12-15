@@ -1167,17 +1167,26 @@ class Lifecycle(unittest.TestCase):
     def test_tracking_enospc(self):
         root = dict(ppid=str(os.getpid()), pgid="55887", uid="501", comm="agy", start="Mon Dec 14 13:24:59 2026")
         child = dict(root, ppid="55887", pgid="58172", comm="Python")
-        family = bridge.ACPFamily(self.d/"slot.acp-cleanup.json", "55887", {})
-        with patch.object(bridge, "acp_processes", return_value={"55887":root}) as ps:
-            family.sample()  # T:81
-            with patch.object(bridge, "write_json", side_effect=OSError(errno.ENOSPC, "ledger")):
-                ps.return_value.update({"58172":child, "55917":dict(root, ppid="55887", comm="node"), "56150":dict(root, ppid="55917", comm="node")})
-                self.assertIsNone(family.sample())  # T:82
-                family.sample()  # T:83
-            ps.return_value = {"58172":dict(child, ppid="1")}
-            for _ in range(3):  # T:84–86，写盘恢复
-                with self.assertRaisesRegex(RuntimeError, "checking"):
-                    bridge.reserve_acp(self.req["slot_prefix"], None)
+        for fail in (False, True):
+            with self.subTest(rename_fails=fail), patch.object(bridge, "acp_processes", return_value={"55887":root}) as ps:
+                prefix = str(self.d / f"slot-{fail}")
+                path = Path(prefix + ".acp-cleanup.json")
+                family = bridge.ACPFamily(path, "55887", {})
+                family.sample()  # T:81
+                rename = patch.object(Path, "rename", side_effect=OSError(errno.ENOSPC, "rename")) if fail else contextlib.nullcontext()
+                with rename, patch.object(bridge, "write_json", side_effect=OSError(errno.ENOSPC, "ledger")):
+                    ps.return_value.update({"58172":child, "55917":dict(root, ppid="55887", comm="node"), "56150":dict(root, ppid="55917", comm="node")})
+                    self.assertIsNone(family.sample())  # T:82
+                    family.sample()  # T:83
+                if fail:
+                    self.assertEqual(path.stat().st_mode & 0o777, 0o400)
+                else:
+                    path = path.with_suffix(".checking")
+                ps.return_value = {"58172":dict(child, ppid="1")}
+                for _ in range(3):  # T:84–86，写盘恢复
+                    with self.assertRaisesRegex(RuntimeError, "人工核对" if fail else "已封存.*checking"):
+                        bridge.reserve_acp(prefix, None)
+                    self.assertTrue(path.exists())
 
     def test_recheck(self):
         root = dict(ppid=str(os.getpid()), pgid="55887", uid="501", comm="agy", start="Mon Dec 7 16:00:00 2026")
