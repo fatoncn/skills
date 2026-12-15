@@ -43,6 +43,26 @@ def options(result):
     return by_id
 
 
+def verify_model(req, result):
+    rows = options(result)
+    bases = {identifier(o["value"]) for o in rows["model"]["options"]}
+    tiers = {identifier(o["value"]) for o in rows["thought_level"]["options"]}
+
+    def split(slug):
+        if slug in bases:
+            return slug, None
+        matches = [(b, t) for b in bases for t in tiers if slug == f"{b}-{t}"]
+        full = result.get("models", {}).get("availableModels", [])
+        require(len(matches) == 1 and any(o["modelId"] == slug for o in full),
+                "unsupported_model_slug")
+        return matches[0]
+
+    base, tier = split(req["model_slug"])
+    bound, default = split(req["bound_slug"])
+    require(base == bound == req["model"], "bound_model_mismatch")
+    require(req["effort"] == identifier(req["effort_override"] or tier or default), "effort_mismatch")
+
+
 class ACPClient:
     """传入 asyncio 子进程的 stdout、stdin 和逐行写 JSONL 的回调。"""
 
@@ -342,11 +362,25 @@ class ACPClient:
         elif kind not in ("usage_update", "session_info_update", "available_commands_update", "user_message_chunk"):
             self.unknown[kind] += 1
 
+    async def check_session(self, req, ref, publish=False):
+        if "meta_path" not in req:
+            return
+        async with self.mail_lock():
+            path = self.stem.parent / "meta.json"
+            meta = load(path)
+            thread = meta["threads"][req["thread"]]
+            require(thread["engine"] == "antigravity" and thread["runs"][-1] == self.stem.name
+                    and thread.get("ref") == ref, "thread_conflict")
+            require(ref is not None or len(thread["runs"]) == 1, "missing_session_ref")
+            if publish and ref is None:
+                thread["ref"] = self.sid
+                write_json(path, meta)
+
     async def start(self, req, ref):
         reason = req.get("full_access_reason")
         require(req.get("user_explicitly_approved_full_access") is True and isinstance(reason, str)
                 and reason.strip().lower() not in ("", "true", "false"), "missing_consent")
-        self.target = dict(mode="auto", model=identifier(req["model"]), thought_level=identifier(req["effort"]))
+        await self.check_session(req, ref)
         init = await self.rpc("initialize", protocolVersion=1, clientInfo=dict(name="foreman", version="1"),
                               clientCapabilities=dict(fs=dict(readTextFile=False, writeTextFile=False),
                                                       terminal=False, elicitation=dict(form={})))
@@ -364,6 +398,10 @@ class ACPClient:
             result = await self.rpc("session/new", **params)
             self.sid = identifier(result["sessionId"])
         self.emit("session")
+        await self.check_session(req, ref, publish=True)
+        if "model_slug" in req:
+            verify_model(req, result)
+        self.target = dict(mode="auto", model=identifier(req["model"]), thought_level=identifier(req["effort"]))
         expected = {}
         for key, value in self.target.items():
             require(value in [o["value"] for o in options(result)[key]["options"]], "unsupported_option")
@@ -393,7 +431,9 @@ class ACPClient:
 
     def begin(self, req, ref):
         marker = {k: req.get(k) for k in ("role", "model", "effort", "full_access_reason", "work_dir", "report_marker")}
-        self.log(_foreman=dict(engine="antigravity", transport="acp", conversation_id=ref, **marker))
+        self.log(_foreman=dict(engine="antigravity", transport="acp", conversation_id=ref, **marker,
+                               full_access_source=req.get("full_access_source"), concurrency=req.get("concurrency"),
+                               effective_concurrency=1))
 
     @asynccontextmanager
     async def mail_lock(self):

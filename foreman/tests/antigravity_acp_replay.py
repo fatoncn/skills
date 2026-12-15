@@ -74,6 +74,11 @@ def server(case, load):
                                    for k, v in current.items()])
     current = dict(mode="default", model="gemini-4-neon", thought_level="high")
     choices = dict(mode=["default", "auto"], model=[current["model"], MODEL], thought_level=["high", "low", "xhigh"])
+    if case == "dispatch":
+        models = [dict(modelId=MODEL + "-" + tier) for tier in ("low", "high")]
+        send_models = dict(models=dict(availableModels=models))
+    else:
+        send_models = {}
     if case == "A":  # 载入后即使值相同也须逐项重设
         current.update(mode="auto", model=MODEL, thought_level="low")
     if "ACP_CASE" in os.environ:
@@ -104,10 +109,11 @@ def server(case, load):
         update("tool_call", toolCallId="x", name="ask_question", status="completed")
         update("usage_update", used=999)
     send(id=str(m["id"]) if case == "wrong_id" else m["id"],
-         result=dict(sessionId="other" if case == "wrong_session" else "s", **config()))
+         result=dict(sessionId="other" if case == "wrong_session" else "s", **send_models, **config()))
     if case in ("wrong_id", "wrong_session"):
         return
-    for key, value in (("mode", "auto"), ("model", MODEL), ("thought_level", "low")):
+    effort = os.environ["ACP_EFFORT"] if case == "dispatch" else "low"
+    for key, value in (("mode", "auto"), ("model", MODEL), ("thought_level", effort)):
         m = read("session/set_config_option")
         assert m["params"] == dict(sessionId="s", configId=key, value=value)
         update("config_option_update", **config())  # 迟到的旧通知
@@ -142,6 +148,11 @@ def server(case, load):
     if case in ("early_text", "early_before"):
         return send(method="barrier")
     m = read("session/prompt")
+    if case == "dispatch":
+        prompt = m["params"]["prompt"][0]["text"]
+        assert "ACP auto" in prompt and "--dangerously-skip-permissions" not in prompt
+        text(5, "## 总体印象" if "REVIEW_DIFF.patch" in prompt else "## STATUS")
+        return reply(m["id"], A)
     expected = "role\n\n---\n\ntask" if "ACP_CASE" in os.environ else "task"
     if case in ("run-1", "run-2", "run-3", "review-1"):
         # B:22–23,25,33–34,36,44–45,47,55,58–60,57，只替换会话 ID。
@@ -779,6 +790,28 @@ class Lifecycle(unittest.TestCase):
         (self.d / "run-2.rc").touch()
         (self.d / "run-2.thread").write_text("implement")
         self.cli("answer", "同线程不确定", rc=1)
+
+    def test_model_options(self):
+        from antigravity_acp import verify_model, ProtocolError
+        base = "model-2-high"
+        result = dict(configOptions=[dict(id=k, options=[dict(value=v) for v in values]) for k, values in
+                                     [("model", ["model-2", base]), ("thought_level", ["low", "high"])]],
+                      models=dict(availableModels=[dict(modelId=base), dict(modelId=base+"-low")]))
+        req = dict(model_slug=base, bound_slug=base+"-low", model=base, effort="low", effort_override="")
+        verify_model(req, result)  # 完整基础 ID 优先，不能把 high 当档位
+        for name in ("model-2-low", "model-2-high-bad", "model-2"):
+            with self.assertRaises(ProtocolError):
+                verify_model(dict(req, model_slug=name), result)
+
+    def test_pre_prompt_guards(self):
+        self.check("no_consent", 3, full_access_reason="true")
+        self.assertFalse((self.d / "starts").exists())
+        path = self.d / "meta.json"
+        mail.write_json(path, dict(threads=dict(task=dict(engine="antigravity", ref="changed", runs=["conflict"]))))
+        self.check("conflict", 3, meta_path=str(path), thread="task")
+        self.assertEqual(self.summary["reason"], "thread_conflict")
+        self.assertFalse(self.summary["prompt_ready"])
+        self.assertEqual(mail.load(path)["threads"]["task"]["ref"], "changed")
 
     def test_codes(self):
         for case, rc in (("startup", 3), ("auth", 4), ("quota", 4), ("business", 1), ("last", 6), ("ok", 0)):

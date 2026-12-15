@@ -43,10 +43,15 @@ for encoding in ("ascii", "ascii:replace"):
         assert data == expected.encode("utf-8"), (encoding, action, data)
 
 
+commands = 0
+
+
 def command(*args, rc=0):
+    global commands
     result = subprocess.run([script, *args], env=env, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, text=True, timeout=60)
     assert result.returncode == rc, (args, result.returncode, result.stdout[-800:])
+    commands += 1
     return result.stdout
 
 
@@ -249,3 +254,60 @@ try:
         run("alternate", expected="alternate-model")
 finally:
     project.write_text(original_project)
+
+
+# 从真实 run / review 入口到 ACP 假服务端，使用 print 线程作隔离对照。
+fake = temp / "bin/acp"
+fake.write_text(f'#!/bin/sh\nexec "{sys.executable}" -B "{tests}/antigravity_acp_replay.py" "$@" dispatch "$ACP_LOAD"\n')
+fake.chmod(0o700)
+slug = "claude-sonnet-5-5-high"
+opts = ("--engine", "antigravity", "--model", slug, "--model-consent", "测试")
+try:
+    with patch.dict(env, FOREMAN_AGY_TRANSPORT="acp", FOREMAN_AGY_BIN=str(fake), ACP_EFFORT="high", ACP_LOAD="0"):
+        preflight_error("必须有用户同意原话", *opts)
+        run("opus", error="不能切换 transport")
+        (directory / "run-88.cancelled").touch()
+        (directory / "run-88.thread").write_text("old-agy")
+        (directory / "run-88.request.json").write_text('{"transport":"acp"}')
+        run("old-agy", "--role", "implement", "--engine", "antigravity", error="未绑定模型")
+        project.write_text(original_project.replace("commands = []", 'commands = ["echo acp-check"]') +
+                           '\n[engines.antigravity]\nconcurrency = 3\nfull_access_consent = "同意"\n')
+        start = ("run", "role-model", "--pr", "here", "--thread", "acp", "--prompt", temp / "brief.md", "--timeout", "30")
+        command(*start, "--role", "implement", *opts, "--question-timeout", "5", "--full-access", "本轮授权")
+        bound = snapshot("acp")
+        data = read_binding(directory, "acp")
+        n = data["run"]
+        req = json.loads((directory / f"run-{n}.request.json").read_text())
+        assert (req["transport"], req["model"], req["effort"], req["question_timeout"]) == ("acp", slug[:-5], "high", 5)
+        assert req["full_access_source"] == "--full-access"
+        assert req["full_access_reason"] == "本轮授权" and (directory / f"run-{n}.check.rc").read_text() == "0"
+        assert data["model"] == slug and "acp-check" in (directory / f"run-{n}.check.log").read_text()
+        assert "配置 3，ACP 有效 1" in command("status", "role-model")
+        with patch.dict(env, FOREMAN_AGY_TRANSPORT="print"):
+            run("acp", error="不能切换 transport")
+        reject("acp", slug, "gemini")
+        for i, (tier, args) in enumerate([("low", ("--model", slug, "--effort", "low")),
+                                         ("low", ("--model", "claude-sonnet-5-5-low")), ("high", ())], 1):
+            with patch.dict(env, ACP_LOAD="1", ACP_EFFORT=tier):
+                command(*start, *args)
+            assert snapshot("acp") == bound
+            req = json.loads((directory / f"run-{n+i}.request.json").read_text())
+            assert (req["transport"], req["model"], req["effort"], req["conversation_id"]) == ("acp", slug[:-5], tier, "s")
+        out = temp / "acp-review.md"
+        out.write_text("旧报告")
+        inode = out.stat().st_ino
+        command("review", "role-model", "--pr", "here", *opts, "--out", out, "--timeout", "30")
+        review = json.loads((directory / "review-1.request.json").read_text())
+        assert review["full_access_source"] == "full_access_consent"
+        assert review["conversation_id"] is None and review["question_timeout"] == 0
+        assert out.read_text() == "## 总体印象" and out.stat().st_ino != inode
+        assert out.stat().st_mtime_ns <= (directory / "review-1.rc").stat().st_mtime_ns
+        assert "独立 review 不接 steer" in command("steer", "role-model", "--thread", "review-1", "test", rc=1)
+        with patch.dict(env, ACP_LOAD="1"):
+            command(*start, "--model", "claude-sonnet-5-5-medium", rc=3)
+        log = list(map(json.loads, (directory / f"run-{n+4}.jsonl").read_text().splitlines()))
+        assert not any(e.get("acp") == "prompt" for e in log)
+        assert log[-1]["_foreman"]["reason"] == "unsupported_model_slug"
+finally:
+    project.write_text(original_project)
+print(f"线程绑定自测通过，{commands} 次 CLI 调用符合预期")

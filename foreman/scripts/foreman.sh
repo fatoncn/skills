@@ -436,6 +436,10 @@ antigravity_concurrency_limit() {  # [engines.antigravity] concurrency：1-3，�
   [[ "$l" =~ ^[1-3]$ ]] || die "[engines.antigravity] concurrency 只能是 1-3（收到 '${l}'）：实测只覆盖到 3 个并发 agy -p"
   printf '%s' "$l"
 }
+antigravity_limit_display() {
+  local limit; limit="$(antigravity_concurrency_limit)" || return 1
+  if [ "$AGY_TRANSPORT" = acp ]; then printf '配置 %s，ACP 有效 1' "$limit"; else printf '%s' "$limit"; fi
+}
 active_antigravity_runs() {  # 本机所有项目里仍在跑的 antigravity 轮次
   local d f seen=""
   for d in "$FOREMAN_ROOT"/projects/*/issues/*/*; do
@@ -467,9 +471,10 @@ require_claude_slot() {
 }
 
 require_antigravity_slot() {  # 友好预检；真正的保证是桥里的槽位锁
-  local running limit; limit="${2:-$(antigravity_concurrency_limit)}"; running="$(active_antigravity_runs)"
-  if [ "${1:-print}" = acp ] || { [ "${FOREMAN_SELFTEST:-}" = 1 ] && [ "${FOREMAN_SELFTEST_ACP:-}" = 1 ]; }; then
+  local running limit; limit="${1:-$(antigravity_concurrency_limit)}"; running="$(active_antigravity_runs)"
+  if [ "$AGY_TRANSPORT" = acp ]; then
     [ "$running" -eq 0 ] || die "整机同一时间最多 1 个 antigravity 轮次（ACP）"
+    echo "    antigravity ACP 并发：配置 ${limit}，有效 1"
     python3 "$PY_ANTIGRAVITY" acp-preflight "$FOREMAN_ROOT/antigravity.slot"
     return
   fi
@@ -1155,7 +1160,12 @@ position_block() {
   echo "# 本轮位置（foreman 生成，以此为准；规矩见角色文件）"; echo
   if [ "$POSITION_ENGINE" = "antigravity" ]; then
     echo "- cwd：\`${PR_WT}\`（工作目录；不改写 git 历史：不用 \`reset --hard\`、\`push -f\`、\`rebase -i\`，要撤销已提交的改动用 \`git revert\`）"
-    echo "- **反重力权限**：本轮带 \`--dangerously-skip-permissions\`，所有需要确认的动作自动放行；实测命令能联网、能读沙箱外的配置（例如 \`~/.codex\`）。改文件不受目录限制，边界完全靠本轮说明；不要读取或输出任何凭证或密钥的值。"
+    if [ "$AGY_TRANSPORT" = acp ]; then
+      echo "- **反重力权限**：ACP auto 模式，客户端自动允许单次请求，写入不限目录。请严格遵守角色边界，不读取或输出凭证。"
+      echo "- 命令前台运行并限时，交付前停止所有服务。阻塞问题用 ask_question 单题提问，超时或取消后只继续可确定部分，关键取舍写进需要澄清。"
+    else
+      echo "- **反重力权限**：本轮带 \`--dangerously-skip-permissions\`，所有需要确认的动作自动放行；实测命令能联网、能读沙箱外的配置（例如 \`~/.codex\`）。改文件不受目录限制，边界完全靠本轮说明；不要读取或输出任何凭证或密钥的值。"
+    fi
     case "${POSITION_ROLE:-}" in
       review)
         echo "- **角色边界（review · 仅靠本说明约束）**：只读，不修改、不创建、不删除任何文件，不 commit；结论写在最后一条消息里。改文件工具不受目录限制，只读完全靠你自觉遵守。" ;;
@@ -1347,6 +1357,9 @@ specified_role_model() {
   case "$2" in claude) claude_role_cfg "$1" model ;; antigravity) role_cfg "$1" antigravity.model ;; *) role_cfg "$1" model ;; esac
 }
 AGY_MODEL=""; AGY_EFFORT=""
+AGY_TRANSPORT=print
+if [ "${FOREMAN_AGY_TRANSPORT:-}" = acp ]; then AGY_TRANSPORT=acp; fi
+agy_acp() { [ "$1" = antigravity ] && [ "$AGY_TRANSPORT" = acp ]; }
 # 本账号 agy models 实测：1.5.20，2026-12-03 在 1.5.22 复核。未知族交给 agy 判断。
 antigravity_efforts() {
   case "$1" in
@@ -1355,7 +1368,7 @@ antigravity_efforts() {
   esac
 }
 antigravity_family() {
-  case "$1" in ?*-low|?*-medium|?*-high|?*-xhigh) printf '%s\n' "${1%-*}" ;; *) printf '%s\n' "$1" ;; esac
+  if [[ "$1" =~ ^(.+)-(low|medium|high|xhigh)$ ]]; then printf '%s\n' "${BASH_REMATCH[1]}"; else printf '%s\n' "$1"; fi
 }
 validate_antigravity_model() {
   local cmd="$1" model="$2" allowed tier
@@ -1388,17 +1401,35 @@ resolve_antigravity_model_effort() {  # <cmd> <role> <explicit model> <specified
     fi
     model="${alias_family}-${tier}"
   fi
+  AGY_SOURCE="$model"
+  if [ -n "$alias_family" ] && [ -n "$effort" ]; then AGY_SOURCE="$alias_family"; fi
+  if [ "$AGY_TRANSPORT" = acp ] && [ "${7:-}" = bound ] && [ "$model" = "$(antigravity_family "$specified")" ]; then
+    model="$specified"  # 显式基础名没有当轮档位
+  fi
   [ "${7:-}" = bound ] || [ -n "$effort" ] || [ -n "$explicit" ] || effort="$(role_cfg "$role" antigravity.effort)"
   if [ -n "$effort" ]; then
     case "$effort" in low|medium|high|xhigh) ;; *) die "${cmd}: antigravity --effort 只接受 low / medium / high / xhigh（收到 '$effort'）" ;; esac
-    [[ "$model" =~ -(low|medium|high|xhigh)$ ]] || die "${cmd}: antigravity 模型 '${model}' 不带档位后缀（-low / -medium / -high / -xhigh），无法套用 --effort ${effort}；把 [roles.${role}.antigravity] model 配成带后缀的 slug"
-    model="${model%-*}-${effort}"
+    if [ "$AGY_TRANSPORT" = acp ]; then
+      model="$(antigravity_family "$model")-$effort"
+    else
+      [[ "$model" =~ -(low|medium|high|xhigh)$ ]] || die "${cmd}: antigravity 模型 '${model}' 不带档位后缀（-low / -medium / -high / -xhigh），无法套用 --effort ${effort}；把 [roles.${role}.antigravity] model 配成带后缀的 slug"
+      model="${model%-*}-${effort}"
+    fi
   fi
-  validate_antigravity_model "$cmd" "$model"
+  [ "$AGY_TRANSPORT" = acp ] || validate_antigravity_model "$cmd" "$model"
   if [ "${7:-}" != bound ] && [ -n "$explicit" ]; then
     require_model_consent "$(antigravity_family "$model")" "$(antigravity_family "$specified")" "$consent" 模型族
   fi
   AGY_MODEL="$model"; AGY_EFFORT="$effort"
+}
+agy_request_options() { # 保留完整名，new/load 返回后按当轮选项表核定基础 ID 和档位。
+  AGY_OPTIONS=()
+  [ "$AGY_TRANSPORT" = acp ] || return 0
+  local base source=full_access_consent
+  base="$(antigravity_family "$model")"
+  if [ "${full_access_flag:-0}" = 1 ]; then source=--full-access; fi
+  AGY_OPTIONS=(transport=acp "full_access_source=$source" "question_timeout=@json:$1" "model_slug=$AGY_SOURCE" "bound_slug=${2:-$model}" "effort_override=$effort")
+  if [ "$base" != "$model" ]; then effort="${model#"$base"-}"; model="$base"; fi
 }
 require_model_consent() { # <覆盖值> <指定值> <用户原话> [模型|模型族]
   [ -z "$1" ] || [ "$1" = "$2" ] || [[ "$3" = *[![:space:]]* ]] ||
@@ -1539,12 +1570,20 @@ cmd_run() {
   # antigravity（beta）只在显式 --engine antigravity 或续已有 antigravity 线程时用；其余路径一律明确拒绝，不留半通的路
   if [ "$engine" = "antigravity" ]; then
     [ -n "$engine_arg" ] || [ "$rec_engine" = "antigravity" ] || die "run: antigravity 是 beta 引擎，必须显式 --engine antigravity（不会从角色配置或默认引擎里选中）"
-    [ -z "$thinking$max_turns$max_budget_usd$qtimeout" ] || die "run: antigravity 不接 --thinking / --max-turns / --max-budget-usd / --question-timeout（推理档用 --effort low|medium|high|xhigh，换模型名后缀）"
+    if agy_acp "$engine"; then
+      [[ "${qtimeout:-1800}" =~ ^(0|[1-9][0-9]*)$ ]] || die "run: --question-timeout 必须是非负整数"
+      [ -z "$thinking$max_turns$max_budget_usd" ] || die "run: ACP 不接 --thinking / --max-turns / --max-budget-usd"
+      python3 -c 'import sys; sys.exit(sys.argv[1].strip().lower() in ("true", "false"))' "$full_access_reason" || die "run: --full-access 必须带用户同意原话"
+    else
+      [ -z "$thinking$max_turns$max_budget_usd$qtimeout" ] || die "run: antigravity 不接 --thinking / --max-turns / --max-budget-usd / --question-timeout（推理档用 --effort low|medium|high|xhigh，换模型名后缀）"
+    fi
     [ "$closeout" -eq 0 ] || die "run: antigravity（beta）线程不做收尾（改文件不限目录、确认自动放行，不做 push 和开 PR）：用 --closeout --engine codex --thread <新线程名> 收尾，或由编排者手动收尾"
     [ -n "$wt" ] || die "run: antigravity 必须在 PR 工作树里跑（本轮没有工作目录；先 bootstrap / here）"
   fi
   local binding specified_model bound_run="" requested_model="$model" requested_effort="$effort"
-  binding="$(python3 "$PY_THREAD_MODEL" read "$dir" "$tname")"
+  local transport=()
+  if [ "$engine" = antigravity ]; then transport=("$AGY_TRANSPORT" "$rec_role"); fi
+  binding="$(python3 "$PY_THREAD_MODEL" read "$dir" "$tname" ${transport[@]+"${transport[@]}"})"
   if [ "$binding" = new ] || [ "$binding" = legacy ]; then
     specified_model="$(specified_role_model "$role" "$engine")"
     if [ "$engine" = antigravity ]; then
@@ -1635,7 +1674,7 @@ cmd_run() {
       ;;
     antigravity)
       agy_limit="$(antigravity_concurrency_limit)"
-      require_antigravity_slot print "$agy_limit"
+      require_antigravity_slot "$agy_limit"
       agy_bin="$(antigravity_cfg bin)"
       executable="${FOREMAN_AGY_BIN:-${agy_bin:-$(command -v agy || true)}}"
       [ -f "$executable" ] && [ -x "$executable" ] || die "找不到 agy 可执行文件"
@@ -1649,7 +1688,6 @@ cmd_run() {
   fi
   if [ "$binding" = new ]; then
     [[ "$model_consent" = *[![:space:]]* ]] || model_consent=""
-    [ "$engine" != antigravity ] || validate_antigravity_model run "$model"
     # 发布后紧接 begin_dispatch。若在两者之间中断，绑定仍有效，展示用的来源轮号可能被复用。
     winner="$(python3 "$PY_THREAD_MODEL" create "$dir" "$tname" "$engine" "$model" "$model_consent" "$((previous + 1))")"
     if [ -n "$winner" ]; then apply_thread_model "$winner"; fi
@@ -1681,7 +1719,7 @@ cmd_run() {
   thread_set "$issue" "$tname" engine "$engine"; thread_set "$issue" "$tname" role "$role"; thread_set "$issue" "$tname" kind run; thread_set "$issue" "$tname" runs "run-$n"
   # 只看不改的角色：起跑前记一份 worktree 的 git status，report 时比对。事件流里的 fileChange 只有 apply_patch 才有，
   # 执行者用 heredoc / 脚本写文件探针看不见，所以这道用 git 事实兜底。
-  case "$role" in review|accept|research) [ -n "$wt" ] && [ "$IN_GIT" -eq 1 ] && git -C "$wt" status --porcelain > "$dir/run-$n.wt-before" 2>/dev/null || true ;; esac
+  case "$role" in review|accept|research) ! agy_acp "$engine" && [ -n "$wt" ] && [ "$IN_GIT" -eq 1 ] && git -C "$wt" status --porcelain > "$dir/run-$n.wt-before" 2>/dev/null || true ;; esac
 
   case "$engine" in
     codex)
@@ -1751,7 +1789,9 @@ EOF
       roots_json="$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1:]))' ${writable[@]+"${writable[@]}"})"
       local how="新开"; [ -z "$thread" ] || how="续 ${thread:0:8}…"
       echo "==> antigravity run #$n  issue=$issue  线程=$tname role=$role$([ "$closeout" -eq 1 ] && echo '(收尾)')  ${how}  model=$model${effort:+ effort=$effort}  !!完全权限（改文件不限目录；需确认的动作自动放行）"
+      agy_request_options "${qtimeout:-1800}" "${bound_run:+$specified_model}"
       write_request "$dir/run-$n.request.json" \
+        ${AGY_OPTIONS[@]+"${AGY_OPTIONS[@]}"} \
         "issue=$issue" "thread=$tname" "role=$role" "model=$model" "effort=$effort" \
         "prompt_path=$prompt_file" "dev_instructions_path=$dir/run-$n.dev.md" \
         "cwd=$PROJECT_ROOT" "work_dir=$wt" "writable_roots=@json:$roots_json" "conversation_id=@json:$thread_json" "timeout=@json:$timeout" \
@@ -1920,7 +1960,7 @@ $unclean"
   printf 'review' > "$dir/review-$n.role"
   if [ "$engine" = antigravity ]; then printf '%s' "$full_access_reason" > "$dir/review-$n.full-access"; else rm -f "$dir/review-$n.full-access"; fi
   if [ -n "$out" ]; then printf '%s' "$out" > "$dir/review-$n.out"; else rm -f "$dir/review-$n.out"; fi
-  [ "$IN_GIT" -eq 1 ] && git -C "$wt" status --porcelain > "$dir/review-$n.wt-before" 2>/dev/null || true
+  ! agy_acp "$engine" && [ "$IN_GIT" -eq 1 ] && git -C "$wt" status --porcelain > "$dir/review-$n.wt-before" 2>/dev/null || true
 
   if [ "$engine" = "codex" ]; then
     ensure_codex_home
@@ -2027,7 +2067,9 @@ EOF
     thread_set "$issue" "review-$n" engine antigravity; thread_set "$issue" "review-$n" role review; thread_set "$issue" "review-$n" kind review; thread_set "$issue" "review-$n" ephemeral "@json:true" >/dev/null 2>&1 || true; thread_set "$issue" "review-$n" runs "review-$n"
     local out_kv=()
     [ -z "$out" ] || out_kv=("out_path=$out")
+    agy_request_options 0
     write_request "$dir/review-$n.request.json" \
+      ${AGY_OPTIONS[@]+"${AGY_OPTIONS[@]}"} \
       "issue=$issue" "thread=review-$n" "role=review" "model=$model" "effort=$effort" \
       "prompt_path=$dir/review-$n.prompt.md" "dev_instructions_path=$dir/review-$n.dev.md" \
       "cwd=$PROJECT_ROOT" "work_dir=$wt" "writable_roots=@json:[]" "conversation_id=@json:null" "timeout=@json:$timeout" \
@@ -2811,7 +2853,7 @@ EOF
   [ "$any" -eq 1 ] || echo "（没有本机制下的会话记录；历史轮次用 list 看）"
   echo "状态: RUNNING 在跑（主用时从本轮派发、即 request 写入账本起算，QUEUED→RUNNING 不归零）| WAITING 执行者在等编排者回答（foreman questions / answer）| CHECKING 自动 check 中 | DONE 结束（看 rc）| QUEUED 在常驻执行体队列里等上一轮 | ENGINE_DOWN 执行器不可用（404 / 5xx / 额度 / 登录）→ 告知用户 | THREAD_BUSY 线程被桌面端占着 → 关掉再续，急就 release 后 run --role <角色> --thread <新名> 另起 | DEAD 进程消失且无完成标记=按失败处理"
   local hd hid; for hd in "$ISSUES_DIR"/*/hold-*; do [ -e "$hd/bridge.pid" ] && hold_alive "$hd" || continue; hid="$(basename "$(dirname "$hd")")"; echo "HOLD   $hid  线程「$(basename "$hd" | sed 's/^hold-//')」由常驻执行体占着（pid $(cat "$hd/bridge.pid" 2>/dev/null || echo '?')；桌面端此时打不开它；foreman release $hid 释放）"; done
-  echo "本机 codex 线程在跑: $(active_codex_runs) / 上限 $(concurrency_limit) | claude: $(active_claude_runs) / 上限 $(claude_concurrency_limit) | antigravity: $(active_antigravity_runs) / 上限 $(antigravity_concurrency_limit 2>&1 | tail -1)"
+  echo "本机 codex 线程在跑: $(active_codex_runs) / 上限 $(concurrency_limit) | claude: $(active_claude_runs) / 上限 $(claude_concurrency_limit) | antigravity: $(active_antigravity_runs) / 上限 $(antigravity_limit_display 2>&1 | tail -1)"
 }
 
 wait_rc_reason() {
@@ -3470,7 +3512,7 @@ doctor_antigravity() {  # 随 doctor_claude 一起打印；agy 不会被执行�
     [ -n "$(role_cfg "$role" antigravity.model)" ] && configured="${configured:+$configured,}$role"
   done
   [ -n "$configured" ] && echo "  [OK]  已配 [roles.<名>.antigravity] model: $configured" || echo "  [!!]  未配置 [roles.<名>.antigravity] model"
-  local lim; if lim="$(antigravity_concurrency_limit 2>&1)"; then echo "  并发池: $(active_antigravity_runs) / 上限 ${lim}（[engines.antigravity] concurrency，1-3）"
+  local lim; if lim="$(antigravity_limit_display 2>&1)"; then echo "  并发池: $(active_antigravity_runs) / 上限 ${lim}（[engines.antigravity] concurrency，1-3）"
   else echo "  [!!]  ${lim#foreman: }"; fi
 }
 

@@ -362,7 +362,7 @@ PY2
   else bad "并发预检被拒后票上留下了轮次"; fi
   kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; rm -f "$steer_dir"/run-97.*
 
-  local acp_probe=(env FOREMAN_SELFTEST_ACP=1 "${run_agy[@]}" --thread agy-gate --full-access "测试同意")
+  local acp_probe=(env FOREMAN_AGY_TRANSPORT=acp "${run_agy[@]}" --thread agy-gate --full-access "测试同意")
   { python3 -c 'import fcntl; fcntl.flock(8, fcntl.LOCK_EX)' 8>&8
     agy_expect_reject "ACP 预检命中实际槽锁" "ACP 并发已满" "${acp_probe[@]}"
   } 8>"$FOREMAN_HOME/antigravity.slot.0"
@@ -374,13 +374,14 @@ PY2
 import pathlib, sys
 p = pathlib.Path(sys.argv[1]); p.write_text(p.read_text().replace("[engines.antigravity]\n", "[engines.antigravity]\nconcurrency = 3\n", 1))
 PY2
+  expect_grep "ACP doctor 标出配置和有效并发" "配置 3，ACP 有效 1" env FOREMAN_AGY_TRANSPORT=acp FOREMAN_DOCTOR_FAKE=1 FOREMAN_DOCTOR_ARGV_LOG="$T/doctor.argv" "$F" doctor
   local sleepers=() i
   sleep 60 & sleepers+=($!); printf '%s' "$!" > "$steer_dir/run-95.pid"; printf 'antigravity' > "$steer_dir/run-95.engine"
   touch "$steer_dir/run-95.jsonl" "$steer_dir/run-95.reaping"; printf '{"transport":"acp"}' > "$steer_dir/run-95.request.json"
   expect_grep "ACP 回收期间保持 RUNNING" "run#95 .*RUNNING .*正在回收" "$F" status 1
   rm -f "$steer_dir/run-95.jsonl" "$steer_dir/run-95.reaping" "$steer_dir/run-95.request.json"
   files_before="$(ls "$steer_dir" | grep -E '^run-[0-9]+\.' | sort)"
-  agy_expect_reject "ACP 配置 3 仍只允许 1 个" "最多 1 个 antigravity" env FOREMAN_SELFTEST_ACP=1 "${run_agy[@]}" --thread agy-acp --full-access "测试同意"
+  agy_expect_reject "ACP 配置 3 仍只允许 1 个" "最多 1 个 antigravity" env FOREMAN_AGY_TRANSPORT=acp "${run_agy[@]}" --thread agy-acp --full-access "测试同意"
   [ "$files_before" = "$(ls "$steer_dir" | grep -E '^run-[0-9]+\.' | sort)" ] && ok "ACP 拒派不分配轮号" || bad "ACP 拒派新增轮次"
   sleep 60 & sleepers+=($!); printf '%s' "$!" > "$steer_dir/review-96.pid"; printf 'antigravity' > "$steer_dir/review-96.engine"
   expect_grep "status 末行显示 antigravity 上限 3（含 review 轮次）" "antigravity: 2 / 上限 3" "$F" status 1

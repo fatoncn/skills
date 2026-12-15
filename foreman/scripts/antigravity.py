@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Antigravity CLI（agy）非交互桥（beta）。
 
-transport=acp 仅供内部测试，单槽且不重试。以下说明适用于默认 print 路径。
+transport=acp 单槽且不重试。以下说明适用于默认 print 路径。
 每轮一个 ``agy -p`` 进程；stdout 的 NDJSON 原样写入 jsonl，首尾补 foreman 账本事件。
 agy 的退出码不透传：成功只看 result 事件，再按 claude 桥的 rc 语义映射
 （0 成功 / 1 agy 跑了但失败 / 3 未开跑 / 4 引擎不可用 / 6 缺报告标记 / 143 被 foreman 终止）。

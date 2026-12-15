@@ -71,17 +71,36 @@ def create_binding(directory, thread, engine, model, consent, run):
         os.unlink(tmp)
 
 
-def has_runs(directory, thread):
-    marker = re.compile(r"run-(\d+)\.(?:argv|jsonl|rc|cancelled|started)")
+def thread_runs(directory, thread, *, requests=False):
+    suffix = r"request\.json" if requests else "argv|jsonl|rc|cancelled|started"
+    marker = re.compile(rf"run-(\d+)\.(?:{suffix})")
     numbers = {m[1] for p in directory.iterdir() if (m := marker.fullmatch(p.name)) and p.is_file()}
-    for n in numbers:
+    for n in sorted(numbers, key=int, reverse=True):
         try:
             name = (directory / f"run-{n}.thread").read_text().strip()
         except FileNotFoundError:
             name = "implement"
         if name == thread:
-            return True
-    return False
+            yield directory / f"run-{n}"
+
+
+def has_runs(directory, thread):
+    return any(thread_runs(directory, thread))
+
+
+def check_transport(directory, thread, binding, transport, recorded_role):
+    # 分号后可能在写请求前中断，只认最近一份实际请求。
+    stem = next(thread_runs(directory, thread, requests=True), None)
+    if transport == "acp" and not binding and (recorded_role or stem or has_runs(directory, thread)):
+        raise ValueError(f"线程 '{thread}' 未绑定模型，使用 ACP 请另起一条线程")
+    if recorded_role and not stem and (binding or transport == "acp"):
+        raise ValueError(f"线程 '{thread}' 缺少请求记录，无法确认 transport，请另起一条线程")
+    if stem:
+        request = json.loads(stem.with_suffix(".request.json").read_text(encoding="utf-8"))
+        if not isinstance(request, dict) or request.get("thread", thread) != thread:
+            raise ValueError(f"{stem.name} 请求与线程不符")
+        if request.get("transport", "print") != transport:
+            raise ValueError(f"线程 '{thread}' 不能切换 transport，请 --thread <别的名字> 另起一条")
 
 
 def emit(text):
@@ -94,6 +113,8 @@ def main():
     if action == "create" and create_binding(directory, thread, *args):
         return
     data = read_binding(directory, thread)
+    if action == "read" and args[:1] in (["print"], ["acp"]):
+        check_transport(directory, thread, data, *args)
     if action == "report":
         if data and data["consent"] and str(data["run"]) != args[0]:
             emit(f"线程绑定，经同意：{data['consent']}（run-{data['run']}）")
