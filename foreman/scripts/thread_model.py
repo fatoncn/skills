@@ -88,17 +88,43 @@ def has_runs(directory, thread):
     return any(thread_runs(directory, thread))
 
 
-def check_transport(directory, thread, binding, transport, recorded_role):
+def cancelled_before_start(directory, thread, runs):
+    """仅接受登记后、写请求前中断的历史轮次。"""
+    for name in runs:
+        if not re.fullmatch(r"run-\d+", name):
+            return False
+        stem = directory / name
+        if not stem.with_suffix(".cancelled").is_file():
+            return False
+        if any(stem.with_suffix(ext).exists() for ext in (".started", ".pid", ".argv", ".jsonl", ".request.json")):
+            return False
+        if stem.with_suffix(".thread").read_text().strip() != thread:
+            return False
+    return bool(runs)
+
+
+def check_transport(directory, thread, binding, transport, recorded_role, ref, runs):
     # 分号后可能在写请求前中断，只认最近一份实际请求。
     stem = next(thread_runs(directory, thread, requests=True), None)
     if transport == "acp" and not binding and (recorded_role or stem or has_runs(directory, thread)):
         raise ValueError(f"线程 '{thread}' 未绑定模型，使用 ACP 请另起一条线程")
     if recorded_role and not stem and (binding or transport == "acp"):
+        # 登记角色后、追加 runs 前也可能中断，两边出现的轮次都必须能确认未开跑。
+        previous = {p.name for p in thread_runs(directory, thread)}
+        previous.update(runs.split(",") if runs else [])
+        if binding and not ref and cancelled_before_start(directory, thread, previous):
+            return
         raise ValueError(f"线程 '{thread}' 缺少请求记录，无法确认 transport，请另起一条线程")
     if stem:
-        request = json.loads(stem.with_suffix(".request.json").read_text(encoding="utf-8"))
-        if not isinstance(request, dict) or request.get("thread", thread) != thread:
-            raise ValueError(f"{stem.name} 请求与线程不符")
+        path = stem.with_suffix(".request.json")
+        try:
+            request = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(request, dict):
+                raise ValueError
+        except (OSError, ValueError, RecursionError):
+            raise ValueError(f"线程 '{thread}' 请求文件损坏或无法读取：{path}") from None
+        if request.get("thread", thread) != thread:
+            raise ValueError(f"线程 '{thread}' 请求与线程不符：{path}")
         if request.get("transport", "print") != transport:
             raise ValueError(f"线程 '{thread}' 不能切换 transport，请 --thread <别的名字> 另起一条")
 

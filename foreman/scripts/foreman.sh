@@ -1548,6 +1548,11 @@ cmd_run() {
   validate_thread_id "$tname"
   require_pr_idle "$issue" "$PR_NAME" "$tname"
   local rec_role rec_engine; rec_role="$(thread_get "$issue" "$tname" role)"; rec_engine="$(thread_get "$issue" "$tname" engine)"
+  if [ "$rec_engine" = antigravity ]; then
+    case "$(thread_get "$issue" "$tname" kind):$(thread_get "$issue" "$tname" ephemeral)" in
+      review:*|*:True|*:true|*:@json:true|*:1) die "线程 '${tname}' 是独立复审线程，不能用 run 续跑；每次复审请用 foreman review 新开" ;;
+    esac
+  fi
   if [ -n "$rec_role" ]; then
     # 已有线程：角色与引擎以线程记录为准；显式给的不一致就拒绝（角色不中途换，跨引擎绝不共用一条线程）
     if [ -n "$role" ] && [ "$role" != "$rec_role" ]; then die "线程 '${tname}' 的角色是 ${rec_role}，线程建立时就绑定了：换角色请 --thread <别的名字> 另起一条"; fi
@@ -1581,8 +1586,11 @@ cmd_run() {
     [ -n "$wt" ] || die "run: antigravity 必须在 PR 工作树里跑（本轮没有工作目录；先 bootstrap / here）"
   fi
   local binding specified_model bound_run="" requested_model="$model" requested_effort="$effort"
-  local transport=()
-  if [ "$engine" = antigravity ]; then transport=("$AGY_TRANSPORT" "$rec_role"); fi
+  local transport=() thread
+  if [ "$engine" = antigravity ]; then
+    thread="$(thread_get "$issue" "$tname" ref)"
+    transport=("$AGY_TRANSPORT" "$rec_role" "$thread" "$(thread_get "$issue" "$tname" runs)")
+  fi
   binding="$(python3 "$PY_THREAD_MODEL" read "$dir" "$tname" ${transport[@]+"${transport[@]}"})"
   if [ "$binding" = new ] || [ "$binding" = legacy ]; then
     specified_model="$(specified_role_model "$role" "$engine")"
@@ -1636,9 +1644,9 @@ cmd_run() {
   if [ "$closeout" -eq 1 ]; then report_marker="$(report_marker_from_file "$ASSETS_DIR/CLOSEOUT.md")"; fi
   [ -n "$report_marker" ] || report_marker="$(report_marker_from_file "$role_file")"
   [ -n "$report_marker" ] || die "角色 ${rf_role} 的输出格式段没有二级标题，无法生成报告标记"
-  local thread run_home overrides idle_minutes idle_seconds codex_limit agy_limit agy_bin executable
+  local run_home overrides idle_minutes idle_seconds codex_limit agy_limit agy_bin executable
   local sb ap ar approvals
-  thread="$(thread_get "$issue" "$tname" ref)"
+  [ "$engine" = antigravity ] || thread="$(thread_get "$issue" "$tname" ref)"
   if [ "$engine" = codex ] || [ "$engine" = claude ]; then
     [ -z "$thinking" ] || die "run: --thinking 是 pi 档的开关；$engine 用 --effort"
     [ -n "$qtimeout" ] || qtimeout="$(cfg "$engine.question_timeout" 1800)"
@@ -1688,6 +1696,7 @@ cmd_run() {
   fi
   if [ "$binding" = new ]; then
     [[ "$model_consent" = *[![:space:]]* ]] || model_consent=""
+    if agy_acp "$engine"; then validate_antigravity_model run "$model"; fi
     # 发布后紧接 begin_dispatch。若在两者之间中断，绑定仍有效，展示用的来源轮号可能被复用。
     winner="$(python3 "$PY_THREAD_MODEL" create "$dir" "$tname" "$engine" "$model" "$model_consent" "$((previous + 1))")"
     if [ -n "$winner" ]; then apply_thread_model "$winner"; fi

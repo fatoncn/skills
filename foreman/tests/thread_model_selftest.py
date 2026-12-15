@@ -303,11 +303,59 @@ try:
         assert out.read_text() == "## 总体印象" and out.stat().st_ino != inode
         assert out.stat().st_mtime_ns <= (directory / "review-1.rc").stat().st_mtime_ns
         assert "独立 review 不接 steer" in command("steer", "role-model", "--thread", "review-1", "test", rc=1)
+        with patch.dict(env, FOREMAN_AGY_TRANSPORT=""):
+            run("review-1", *opts, error="每次复审请用 foreman review 新开")
         with patch.dict(env, ACP_LOAD="1"):
             command(*start, "--model", "claude-sonnet-5-5-medium", rc=3)
         log = list(map(json.loads, (directory / f"run-{n+4}.jsonl").read_text().splitlines()))
         assert not any(e.get("acp") == "prompt" for e in log)
         assert log[-1]["_foreman"]["reason"] == "unsupported_model_slug"
+
+        run("ordinary-review", "--role", "review", *opts, expected=slug[:-5], rc=0)
+        with patch.dict(env, ACP_LOAD="1"):
+            run("ordinary-review", expected=slug[:-5], rc=0)
+        broken = directory / f"run-{n+6}.request.json"
+        original = broken.read_bytes()
+        broken.write_text("{")
+        run("ordinary-review", error=f"线程 'ordinary-review' 请求文件损坏或无法读取：{broken}")
+        broken.write_bytes(original)
+
+        project.write_text(project.read_text() + '\n[roles.implement.antigravity]\nmodel = "gemini-4-neon-xhigh"\n')
+        alias = ("--role", "implement", "--engine", "antigravity", "--model", "sonnet", "--model-consent", "同意")
+        run("retry-tier", *alias, error="模型族 'claude-sonnet-5-5' 不支持档位 'xhigh'")
+        assert snapshot("retry-tier") is None
+        run("retry-tier", *alias, "--effort", "high", expected=slug[:-5], rc=0)
+        assert read_binding(directory, "retry-tier")["model"] == slug
+
+        # 已登记线程和绑定，尚未写 request 就中断。分别用 print、ACP 重派。
+        meta_path = directory / "meta.json"
+        for mode in ("print", "acp"):
+            name = "retry-" + mode
+            number = 1 + max(int(p.stem[4:]) for p in directory.glob("run-*.thread"))
+            stem = directory / f"run-{number}"
+            assert create_binding(directory, name, "antigravity", slug, "同意", number)
+            for ext, value in (("thread", name), ("role", "implement"), ("pr", "here"), ("rc", "3"), ("cancelled", "派发中断")):
+                stem.with_suffix("." + ext).write_text(value)
+            meta = json.loads(meta_path.read_text())
+            rec = meta["threads"][name] = dict(engine="antigravity", role="implement", kind="run", runs=[stem.name])
+            rec["ephemeral"] = True
+            meta_path.write_text(json.dumps(meta))
+            run(name, error="每次复审请用 foreman review 新开")
+            del rec["ephemeral"]
+            rec["ref"] = "existing"
+            meta_path.write_text(json.dumps(meta))
+            run(name, error="缺少请求记录")
+            del rec["ref"]
+            meta_path.write_text(json.dumps(meta))
+            stem.with_suffix(".started").touch()
+            run(name, error="缺少请求记录")
+            stem.with_suffix(".started").unlink()
+            if mode == "print":
+                with patch.dict(env, FOREMAN_AGY_TRANSPORT="", FOREMAN_AGY_BIN=str(tests / "antigravity_replay.py")):
+                    agy(name, slug)
+            else:
+                run(name, expected=slug[:-5], rc=0)
+                assert json.loads(meta_path.read_text())["threads"][name]["ref"] == "s"
 finally:
     project.write_text(original_project)
 print(f"线程绑定自测通过，{commands} 次 CLI 调用符合预期")

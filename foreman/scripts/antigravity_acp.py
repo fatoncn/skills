@@ -10,6 +10,7 @@ from contextlib import asynccontextmanager
 
 from antigravity_events import USAGE, acp_target, acp_tool
 from summarize import probe_forbidden, scan
+from thread_model import cancelled_before_start
 from turn_mail import content, load, question, write_json
 
 FRAME_LIMIT = 16 * 1024 * 1024
@@ -371,7 +372,8 @@ class ACPClient:
             thread = meta["threads"][req["thread"]]
             require(thread["engine"] == "antigravity" and thread["runs"][-1] == self.stem.name
                     and thread.get("ref") == ref, "thread_conflict")
-            require(ref is not None or len(thread["runs"]) == 1, "missing_session_ref")
+            if ref is None and len(thread["runs"]) > 1:
+                require(cancelled_before_start(path.parent, req["thread"], thread["runs"][:-1]), "missing_session_ref")
             if publish and ref is None:
                 thread["ref"] = self.sid
                 write_json(path, meta)
