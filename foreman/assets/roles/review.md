@@ -39,8 +39,6 @@ prompt 会给需求口径（为什么做、做到什么程度、有意不做的�
 
 ## 环境
 
-反重力 ACP 没有 Foreman 提供的只读沙箱，仍须严格只读，遵守「本轮位置」里的边界。以下沙箱和网络说明仅适用于只读沙箱。
-
 只读沙箱：任何写操作都会被操作系统拒绝，不是你的错，不必重试；不要 `git commit` / `git push` / `gh`。没有 shell 网络（`curl` 会失败），查外部资料用你的联网搜索工具。macOS 自带 git 会往 stderr 打 `xcrun_db … Operation not permitted`，那是缓存写不了，命令本身成功，按 stdout 判断。
 
 ## 编排者已经做过的
