@@ -383,6 +383,15 @@ def acp_processes():
 
 
 class ACPFamily:
+    lost, emit, slow, phase = None, None, 0, "initial"
+
+    def lose(self, path, **detail):
+        self.unverified = True
+        if self.lost is None:
+            self.lost = dict(at=now_iso(), phase=self.phase, path=path, ps_ms=round(self.elapsed * 1000, 2), **detail)
+            if self.emit:
+                with suppress(OSError): self.emit("tracking_lost", **self.lost)
+
     def __init__(self, path, root, members, publish=None):
         self.publish = publish
         self.path, self.root, self.members = path, root, members
@@ -405,18 +414,25 @@ class ACPFamily:
                 raise ValueError
 
     def save(self, state):
-        write_json(self.path, dict(state="unverified" if self.unverified else state, bridge_pid=self.bridge_pid, root=self.root, members=self.members))
+        write_json(self.path, dict(state="unverified" if self.unverified else state, bridge_pid=self.bridge_pid, root=self.root, members=self.members, lost=self.lost))
 
     def sample(self, sig=None, state="tracking"):
         try:
             return self._sample(sig, state)
-        except Exception:
-            self.unverified = True  # 丢失的祖先链无法用下一张空快照补证
+        except Exception as exc:
+            message = str(exc) if not isinstance(exc, subprocess.SubprocessError) else "ps failed"
+            if isinstance(exc, subprocess.TimeoutExpired): message = f"ps timeout after {exc.timeout}s"
+            self.lose(self.source, error=type(exc).__name__, message=message)
             with suppress(OSError):
                 self.save("unverified")  # 本次返回 None，回收循环重查后再发信号
 
     def _sample(self, sig, state):
-        rows = acp_processes()
+        self.source, started = "exception", time.monotonic()
+        try:
+            rows = acp_processes()
+        finally:
+            self.elapsed = time.monotonic() - started
+            self.slow += self.elapsed > .5
         before = self.members.copy()
         if not before:
             root = rows[self.root]
@@ -435,7 +451,7 @@ class ACPFamily:
             if (old["uid"] != cur["uid"] or cur["ppid"] not in (old["ppid"], "1")
                     or cur["pgid"] not in (old["pgid"], pid)
                     or (cur["comm"] != old["comm"] and (cur["ppid"] == "1" or cur["pgid"] != old["pgid"]))):
-                self.unverified = True
+                self.lose("conflict", pid=pid, old=old, new=cur)
                 conflicts.add(pid)
                 continue
             live.add(pid)
@@ -445,7 +461,12 @@ class ACPFamily:
             live.update(confirmed)
             detached.difference_update(confirmed)
         if detached:
-            self.unverified = True
+            chain = {}
+            for pid in detached:
+                while pid in rows and pid not in chain:
+                    chain[pid] = rows[pid]
+                    pid = rows[pid]["ppid"]
+            self.lose("detached", detached=sorted(detached), ancestors=chain)
             conflicts.update(detached)
         while new := {p for p, row in rows.items() if row["ppid"] in live} - live - conflicts:
             self.members.update({p: rows[p] for p in new})
@@ -459,6 +480,7 @@ class ACPFamily:
                 except (ProcessLookupError, PermissionError):
                     pass  # 继续复查，仍存活则升级或记残留
         if self.publish and self.members != before:
+            self.source = "publish"
             self.publish()
         return live or any(row["pgid"] == self.root for row in rows.values())
 
@@ -577,7 +599,9 @@ async def run_acp(req, stem, jsonl, stderr_path, stack, stop):
             publish()
             lock.close()
         if event.get("acp") == "tool" and event.get("status") in ("pending", "in_progress"):
+            previous, family.phase = family.phase, "tool"
             family.sample()
+            family.phase = previous
 
     def check_startup():
         nonlocal down
@@ -619,7 +643,9 @@ async def run_acp(req, stem, jsonl, stderr_path, stack, stop):
         reader = asyncio.create_task(client.read())
         info["agy_pid"] = proc.pid
         family = ACPFamily(record, str(proc.pid), {}, publish)
+        family.emit = client.emit
         family.sample()
+        family.phase = "loop"
         require(not family.unverified, "tracking_interrupted")
         asyncio.get_running_loop().call_later(LAUNCH_WAIT, lock.close)
         job = asyncio.create_task(client.exchange(req, prompt, ref))
@@ -640,6 +666,7 @@ async def run_acp(req, stem, jsonl, stderr_path, stack, stop):
         client.emit("protocol_error", phase=client.phase, reason=failure)
     finally:
         if family:
+            family.phase = "reap"
             reaping = pathlib.Path(str(stem) + ".reaping")
             lock.close()
             if job:
@@ -708,6 +735,8 @@ async def run_acp(req, stem, jsonl, stderr_path, stack, stop):
         rc, reason, stage = 143, "interrupted", "delivery"
     if stage == "delivery":
         deliver(rewrite=True)
+    if family and family.slow:
+        with suppress(OSError): client.emit("slow_ps", count=family.slow)
     client.log(_foreman=dict(type="turn_summary", rc=rc, reason=reason, phase=client.phase, prompt_ready=ready,
                              failure_phase=stage if rc else None, rewrite_failed_targets=rewrite_failed,
                              pending=list(client.pending), unknown=dict(client.unknown), raw_rc=proc.returncode if proc else None,

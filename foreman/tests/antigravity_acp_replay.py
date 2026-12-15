@@ -1096,6 +1096,24 @@ class Lifecycle(unittest.TestCase):
         self.assertIn("rc=143", (self.d / "rewrite.last.md").read_text())
         self.assertNotIn("rc=143", out.read_text())
 
+    def test_tracking_lost(self):
+        sample = bridge.ACPFamily._sample
+        def inject(f, sig, state):
+            if f.phase != "tool": return sample(f, sig, state)
+            rows = bridge.acp_processes()
+            rows[f.root].update(change)
+            with patch.object(bridge, "acp_processes", side_effect=error, return_value=rows), patch.object(f, "publish", side_effect=OSError("publish")):
+                return sample(f, sig, state)
+        for path, error, change in (("exception", subprocess.TimeoutExpired("ps", 1), {}), ("exception", ValueError("missing lstart"), {}),
+                                    ("conflict", None, dict(uid="other")), ("detached", None, dict(pgid="42", comm="new")), ("publish", None, dict(comm="new"))):
+            with patch.dict(os.environ, self.env, ACP_CASE="hold"), patch.object(bridge, "SELFTEST", True), patch.object(bridge.ACPFamily, "_sample", inject):
+                self.assertEqual(bridge.run_bridge(self.request("hold")), 1)
+            events = list(map(json.loads, (self.d/"hold.log").read_text().splitlines()))
+            book = mail.load((self.d/"slot.acp-cleanup.json").rename(self.d/"lost"))
+            self.assertEqual([{k: e[k] for k in book["lost"]} for e in events if e.get("acp") == "tracking_lost"], [book["lost"]])
+            self.assertEqual((book["state"], book["lost"]["path"], book["lost"]["phase"]), ("unverified", path, "tool"))
+            self.assertIn("cancelled", [e.get("stopReason") for e in events])
+
     def test_tracking_gap(self):
         table = bridge.acp_processes
         def snapshot():
