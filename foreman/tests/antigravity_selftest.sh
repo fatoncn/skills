@@ -1,6 +1,7 @@
 # 由 selftest.sh 调用（接在 claude 段之后，复用票 1 / 项目 proj）。全程只用假 agy（tests/antigravity_replay.py），
 # 一律带 FOREMAN_SELFTEST=1 + 一个匹配不到任何进程的 FOREMAN_AGY_PROCESS_PATTERN，结果不取决于用户此刻是否开着真 agy。
 antigravity_selftest() {
+  local FOREMAN_AGY_ACP_SLOTS=""
   local saved_pwd="$PWD" cfg="$FOREMAN_HOME/config.toml" agy_env out rc conv_run conv_resume pid
   cd "$T/proj/app" || return
   cp "$cfg" "$T/config.before-antigravity.toml"
@@ -379,10 +380,14 @@ PY2
   sleep 60 & sleepers+=($!); printf '%s' "$!" > "$steer_dir/run-95.pid"; printf 'antigravity' > "$steer_dir/run-95.engine"
   touch "$steer_dir/run-95.jsonl" "$steer_dir/run-95.reaping"; printf '{"transport":"acp"}' > "$steer_dir/run-95.request.json"
   expect_grep "ACP 回收期间保持 RUNNING" "run#95 .*RUNNING .*正在回收" "$F" status 1
-  rm -f "$steer_dir/run-95.jsonl" "$steer_dir/run-95.reaping" "$steer_dir/run-95.request.json"
+  expect_grep "ACP status 实验上限" "配置 3，ACP 有效 2" env FOREMAN_AGY_TRANSPORT=acp FOREMAN_AGY_ACP_SLOTS=2 "$F" status 1
+  agy_expect_reject "ACP 在跑拒派 print" "不能混跑" "${run_agy[@]}" --thread no-print --full-access "测试同意"
+  rm -f "$steer_dir/run-95.jsonl" "$steer_dir/run-95.reaping"
   files_before="$(ls "$steer_dir" | grep -E '^run-[0-9]+\.' | sort)"
   agy_expect_reject "ACP 配置 3 仍只允许 1 个" "最多 1 个 antigravity" env FOREMAN_AGY_TRANSPORT=acp "${run_agy[@]}" --thread agy-acp --full-access "测试同意"
   [ "$files_before" = "$(ls "$steer_dir" | grep -E '^run-[0-9]+\.' | sort)" ] && ok "ACP 拒派不分配轮号" || bad "ACP 拒派新增轮次"
+  rm -f "$steer_dir/run-95.request.json"
+  agy_expect_reject "print 在跑拒派 ACP" "不能混跑" env FOREMAN_AGY_ACP_SLOTS=3 "${acp_probe[@]}"
   sleep 60 & sleepers+=($!); printf '%s' "$!" > "$steer_dir/review-96.pid"; printf 'antigravity' > "$steer_dir/review-96.engine"
   expect_grep "status 末行显示 antigravity 上限 3（含 review 轮次）" "antigravity: 2 / 上限 3" "$F" status 1
   "${agy_env[@]}" "$F" run 1 --role implement --engine antigravity --thread agy-n3a --prompt "$T/brief.md" --full-access "测试同意" --title n3a --no-check --timeout 60 > "$T/agy-n3a.out" 2>&1
@@ -390,6 +395,9 @@ PY2
   sleep 60 & sleepers+=($!); printf '%s' "$!" > "$steer_dir/run-97.pid"; printf 'antigravity' > "$steer_dir/run-97.engine"
   files_before="$(ls "$steer_dir" | grep -E '^run-[0-9]+\.' | sort | tr '\n' ' ')"
   expect_grep "N=3：三个在跑时第 4 个被拒" "最多 3 个 antigravity" "${run_agy[@]}" --thread agy-n3b --full-access "测试同意" --title n3b
+  for i in run-95 review-96 run-97; do printf '{"transport":"acp"}' > "$steer_dir/$i.request.json"; done
+  agy_expect_reject "ACP 第 4 路预检拒绝" "最多 3 个 antigravity" env FOREMAN_AGY_ACP_SLOTS=3 "${acp_probe[@]}"
+  for i in run-95 review-96 run-97; do rm -f "$steer_dir/$i.request.json"; done
   [ "$files_before" = "$(ls "$steer_dir" | grep -E '^run-[0-9]+\.' | sort | tr '\n' ' ')" ] && ok "N=3 被拒同样不分配轮号" || bad "N=3 被拒后票上留下了轮次"
   kill "${sleepers[@]}" 2>/dev/null; wait "${sleepers[@]}" 2>/dev/null; rm -f "$steer_dir"/run-9[567].* "$steer_dir"/review-96.*
   python3 - "$cfg" <<'PY2'

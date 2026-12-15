@@ -108,15 +108,16 @@ def server(case, load):
         text(5, "HISTORY")
         update("tool_call", toolCallId="x", name="ask_question", status="completed")
         update("usage_update", used=999)
+    sid = case if case in ("run-4", "run-5") else "s"
     send(id=str(m["id"]) if case == "wrong_id" else m["id"],
-         result=dict(sessionId="other" if case == "wrong_session" else "s", **send_models, **config()))
+         result=dict(sessionId="other" if case == "wrong_session" else sid, **send_models, **config()))
     if case in ("wrong_id", "wrong_session"):
         return
     effort = os.environ["ACP_EFFORT"] if case == "dispatch" else "low"
     for key, value in (("mode", "auto"), ("model", MODEL), ("thought_level", effort)):
         m = read("session/set_config_option")
-        assert m["params"] == dict(sessionId="s", configId=key, value=value)
-        update("config_option_update", **config())  # 迟到的旧通知
+        assert m["params"] == dict(sessionId=sid, configId=key, value=value)
+        update("config_option_update", sid=sid, **config())  # 迟到的旧通知
         if key != case:
             current[key] = value
         if key == "model":
@@ -154,6 +155,17 @@ def server(case, load):
         text(5, "## 总体印象" if "REVIEW_DIFF.patch" in prompt else "## STATUS")
         return reply(m["id"], A)
     expected = "role\n\n---\n\ntask" if "ACP_CASE" in os.environ else "task"
+    if sid != "s":
+        ask, _, done = frames_from("acp-b.jsonl")[:3]
+        ask["params"]["sessionId"] = done["params"]["sessionId"] = sid
+        send(**ask)
+        assert read()["result"]["content"] == {"q1_other": "answer-" + case}
+        send(**done)
+        new = read("session/prompt")
+        assert "steer-" + case in new["params"]["prompt"][0]["text"]
+        reply(m["id"], G[0])
+        update("agent_message_chunk", sid=sid, messageId="step-7", content=dict(type="text", text="## STATUS"))
+        return reply(new["id"], G[1])
     if case in ("run-1", "run-2", "run-3", "review-1"):
         # B:22–23,25,33–34,36,44–45,47,55,58–60,57，只替换会话 ID。
         frames = frames_from("acp-b.jsonl")
@@ -195,6 +207,14 @@ def server(case, load):
     if case in ("quota", "business"):
         return send(id=rid, error=dict(code=429, message="RESOURCE_EXHAUSTED" if case == "quota" else "429"))
     if case == "hold":
+        if "ACP_SLEEP" in os.environ:
+            subprocess.run([sys.executable, "-c", """
+import os, pathlib, subprocess, time
+child = subprocess.Popen([os.environ["ACP_SLEEP"], "18"], start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+pathlib.Path("child").write_text(str(child.pid))
+while not pathlib.Path("release-parent").exists() and child.poll() is None:
+    time.sleep(.04)
+"""], check=True)
         command("sleep")
         Path("ready").touch()
         assert read("session/cancel") == dict(jsonrpc="2.0", method="session/cancel", params=dict(sessionId="s"))
@@ -559,6 +579,7 @@ class Lifecycle(unittest.TestCase):
         (d / "task").write_text("task")
         self.env = dict(os.environ, FOREMAN_SELFTEST="1", FOREMAN_TEST_ACP_SCALE=".12",
                         FOREMAN_AGY_PROCESS_PATTERN="NO-SUCH-AGY", FOREMAN_AGY_BIN=str(d / "agy"), PYTHONDONTWRITEBYTECODE="1")
+        self.env.pop("FOREMAN_AGY_ACP_SLOTS", None)
         self.req = dict(transport="acp", model=MODEL, effort="low", work_dir=str(d), timeout=10, concurrency=3,
                         dev_instructions_path=str(d / "dev"), prompt_path=str(d / "task"), slot_prefix=str(d / "slot"),
                         launch_lock_path=str(d / "launch"), report_marker="## STATUS", full_access_reason="test",
@@ -583,11 +604,11 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(self.summary["rc"], rc)
         return events
 
-    def mailbox(self, case):
+    def mailbox(self, case, issue="1"):
         self.cwd = self.d
         self.env["FOREMAN_HOME"] = str(self.cwd)
         project = self.cwd / "projects" / self.cwd.name
-        self.d = project / "issues/_nogit/1"
+        self.d = project / "issues/_nogit" / issue
         self.d.mkdir(parents=True)
         (project/"foreman.toml").touch()
         mail.write_json(self.d/"meta.json", dict(threads=dict(implement=dict(engine="antigravity", runs=[case]))))
@@ -596,7 +617,7 @@ class Lifecycle(unittest.TestCase):
         self.request(case)
 
     def cli(self, cmd, *args, rc=0):
-        res = subprocess.run([Path(bridge.__file__).with_name("foreman.sh"), cmd, "1", *args], cwd=self.cwd,
+        res = subprocess.run([Path(bridge.__file__).with_name("foreman.sh"), cmd, self.d.name, *args], cwd=self.cwd,
                              env=self.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=10)
         self.assertEqual(res.returncode, rc, res.stdout)
         return res.stdout
@@ -607,6 +628,78 @@ class Lifecycle(unittest.TestCase):
                 return
             time.sleep(.03)
         self.fail("未到达预期状态 " + "".join(f.read_text() for f in self.d.glob("*.stderr")))
+
+    def test_parallel(self):
+        root, tickets = self.d, []
+        self.env["FOREMAN_AGY_ACP_SLOTS"] = "3"
+        for case in ("run-4", "run-5"):
+            self.d = root
+            self.mailbox(case, case[-1])
+            proc = self.launch(case, timeout=40, thread="implement")
+            self.addCleanup(proc.__exit__, None, None, None)
+            tickets.append((self.d, case, proc))
+            self.until((self.d / f"{case}.questions.json").exists)
+        for directory, case, _ in tickets:
+            self.d = directory
+            self.assertIn("WAITING", self.cli("wait", "--no-report", rc=3))
+            self.cli("steer", "steer-" + case)
+        self.check("collision", 3, conversation_id="run-5", thread="other")
+        self.assertIn("sessionId", self.summary["reason"])
+        self.assertEqual(len((root/"starts").read_text().splitlines()), 2)
+        self.check("print", 3, transport="print")
+        self.assertIn("不能混跑", self.summary["terminal_reason"])
+        hold = self.launch("hold")
+        self.until((root/"ready").exists)
+        self.check("fourth", 3)
+        self.assertIn("并发已满", self.summary["reason"])
+        self.assertEqual(bridge.verify_and_term(str(self.d/"hold.request.json"), hold.pid, True), 0)
+        self.check("hold", 143, hold)
+        events = self.check("orphan", 1)
+        self.assertEqual([e["signal"] for e in events if "signal" in e], ["SIGTERM", "SIGKILL"])
+        for self.d, case, proc in reversed(tickets):
+            self.cli("answer", "answer-" + case)
+            self.check(case, 0, proc)
+
+    def test_adopted(self):
+        sleeper = self.d / f"marked-sleep-{os.getpid()}"
+        self.env.update(FOREMAN_AGY_ACP_SLOTS="3", FOREMAN_AGY_PROCESS_PATTERN=sleeper.name, ACP_SLEEP=str(sleeper))
+        sleeper.symlink_to("/bin/sleep")
+        proc = self.launch("hold", timeout=15)
+        try:
+            self.until(lambda: (self.d/"child").stat().st_size if (self.d/"child").exists() else False)
+            pid = (self.d/"child").read_text()
+            self.until(lambda: pid in mail.load(self.d/"slot.acp-cleanup.json")["members"])
+            (self.d/"release-parent").touch()
+            self.until((self.d/"ready").exists)
+            row = bridge.acp_processes()[pid]
+            self.assertEqual((row["ppid"], row["pgid"]), ("1", pid))
+            self.assertIn(sleeper.name, row["comm"])
+            self.check("startup", 3)
+            self.assertEqual(len((self.d/"starts").read_text().splitlines()), 2)
+            with subprocess.Popen([sleeper, "5"]) as foreign:
+                try:
+                    self.check("foreign", 3)
+                    self.assertIn("外来", self.summary["reason"])
+                finally:
+                    foreign.terminate()
+        finally:
+            proc.terminate()
+            self.check("hold", 143, proc)
+        self.assertNotIn(pid, bridge.acp_processes())
+
+    def test_other_slots(self):
+        self.env["FOREMAN_AGY_ACP_SLOTS"] = "3"
+        for suffix in ("json", "checking"):
+            record = self.d / ("slot.2.acp-cleanup." + suffix)
+            record.write_text('{"state":"unverified"}')
+            self.check("blocked", 3)
+            self.assertIn(str(record), self.summary["reason"])
+            self.assertEqual(record.read_text(), '{"state":"unverified"}')
+            record.unlink()
+        with contextlib.ExitStack() as stack:
+            bridge.reserve_slot(self.req["slot_prefix"], stack, 3)
+            self.check("blocked", 3)
+            self.assertIn("不能混跑", self.summary["reason"])
 
     def test_dialogue(self):
         self.mailbox("run-1")

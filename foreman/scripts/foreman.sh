@@ -436,9 +436,14 @@ antigravity_concurrency_limit() {  # [engines.antigravity] concurrency：1-3，�
   [[ "$l" =~ ^[1-3]$ ]] || die "[engines.antigravity] concurrency 只能是 1-3（收到 '${l}'）：实测只覆盖到 3 个并发 agy -p"
   printf '%s' "$l"
 }
+acp_limit() {
+  local cap="${FOREMAN_AGY_ACP_SLOTS:-}"
+  [[ "$cap" =~ ^[23]$ ]] || cap=1
+  printf '%s' "$((cap < $1 ? cap : $1))"
+}
 antigravity_limit_display() {
   local limit; limit="$(antigravity_concurrency_limit)" || return 1
-  if [ "$AGY_TRANSPORT" = acp ]; then printf '配置 %s，ACP 有效 1' "$limit"; else printf '%s' "$limit"; fi
+  if [ "$AGY_TRANSPORT" = acp ]; then printf '配置 %s，ACP 有效 %s' "$limit" "$(acp_limit "$limit")"; else printf '%s' "$limit"; fi
 }
 active_antigravity_runs() {  # 本机所有项目里仍在跑的 antigravity 轮次
   local d f seen=""
@@ -449,7 +454,15 @@ active_antigravity_runs() {  # 本机所有项目里仍在跑的 antigravity 轮
       [[ "${f##*/}" =~ ^(run|review)-[0-9]+\.pid$ ]] || continue
       [ "$(cat "${f%.pid}.engine" 2>/dev/null || true)" = "antigravity" ] || continue
       [ -f "${f%.pid}.rc" ] && continue
-      kill -0 "$(cat "$f")" 2>/dev/null && seen="$seen $(cat "$f")"
+      kill -0 "$(cat "$f")" 2>/dev/null || continue
+      if [ -n "${1:-}" ]; then
+        local mode=print
+        if [ -s "${f%.pid}.request.json" ]; then
+          mode="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("transport","print"))' "${f%.pid}.request.json")" || return 1
+        fi
+        [ "$mode" = "$1" ] || die "antigravity print 与 ACP 不能混跑"
+      fi
+      seen="$seen $(cat "$f")"
     done
   done
   printf '%s' "$(printf '%s\n' $seen | sort -u | grep -c .)"
@@ -471,14 +484,13 @@ require_claude_slot() {
 }
 
 require_antigravity_slot() {  # 友好预检；真正的保证是桥里的槽位锁
-  local running limit; limit="${1:-$(antigravity_concurrency_limit)}"; running="$(active_antigravity_runs)"
+  local running limit; limit="${1:-$(antigravity_concurrency_limit)}"; running="$(active_antigravity_runs "$AGY_TRANSPORT")"
   if [ "$AGY_TRANSPORT" = acp ]; then
-    [ "$running" -eq 0 ] || die "整机同一时间最多 1 个 antigravity 轮次（ACP）"
-    echo "    antigravity ACP 并发：配置 ${limit}，有效 1"
-    python3 "$PY_ANTIGRAVITY" acp-preflight "$FOREMAN_ROOT/antigravity.slot"
-    return
+    echo "    antigravity ACP 并发：配置 ${limit}，有效 $(acp_limit "$limit")"
+    limit="$(acp_limit "$limit")"
   fi
   [ "$running" -lt "$limit" ] || die "整机同一时间最多 ${limit} 个 antigravity 轮次：已有 $running 个在跑（所有项目合计）。先 foreman wait 等一个结束，或改 [engines.antigravity] concurrency（上限 3；agy 已知 bug #1884：并发启动会接管别的会话）"
+  python3 "$PY_ANTIGRAVITY" "$AGY_TRANSPORT-preflight" "$FOREMAN_ROOT/antigravity.slot" "$limit"
 }
 
 issue_dir() { printf '%s/%s' "$ISSUES_DIR" "$1"; }
@@ -845,7 +857,7 @@ exec_call() {
   local dir="$1" kind="$2" n="$3"
   local f="$dir/$kind-$n"
   lock_runs "$dir"
-  [ "$(cat "$f.pid" 2>/dev/null)" = "$$" ] || exit 1
+  [ "$(cat "$f.pid" 2>/dev/null)" = "$$" ] || die "$kind-$n worker PID 核对失败（当前 $$），未启动 driver"
   unlock_runs
   [ -f "$f.argv" ] || die "没有 $kind-$n 的调用记录: $f.argv"
   local cwd timeout rmwt engine
@@ -1130,7 +1142,7 @@ launch_call() {
   if [ "$detach" -eq 1 ]; then
     python3 -c 'import os, sys
 os.setsid()
-os.execvp(sys.argv[1], sys.argv[1:])' bash "$SCRIPT_PATH" __exec "$MAIN_REPO" "$dir" "$kind" "$n" </dev/null >/dev/null 2>&1 9>&- &
+os.execvp(sys.argv[1], sys.argv[1:])' bash "$SCRIPT_PATH" __exec "$MAIN_REPO" "$dir" "$kind" "$n" </dev/null >/dev/null 2>>"$dir/$kind-$n.worker.log" 9>&- &
   else
     bash "$SCRIPT_PATH" __exec "$MAIN_REPO" "$dir" "$kind" "$n" 9>&- &
   fi

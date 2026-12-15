@@ -1,5 +1,10 @@
 # foreman 版本记录
 
+## 1.5.57 — 2026-12-15
+
+- ACP 多槽，实验开关后启用，默认仍 1 路。仅 `FOREMAN_AGY_ACP_SLOTS=2` 或 `3` 生效，上限取该值与配置并发的较小值。print 与 ACP 不能混跑。
+- `--detach` 的 worker 标准错误写入轮次的 `.worker.log`，启动前 PID 核对失败会记录原因。
+
 ## 1.5.56 — 2026-12-15
 
 - ACP 真实派发接线，临时开关后启用，默认仍为 print。设置 `FOREMAN_AGY_TRANSPORT=acp` 后，antigravity 的 `run` 和独立 `review` 使用 ACP，同一线程不能切换传输方式。

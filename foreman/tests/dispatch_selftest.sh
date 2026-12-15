@@ -110,6 +110,7 @@ PY
   local pidstem="${dir%/*}/pid-test/run-1"
   cat > "$T/dispatch-bin/mv" <<'SH'
 #!/bin/sh
+if [ "$3" = "${PID_MISMATCH_STEM:-}.pid" ]; then echo 99999999 > "$2"; fi
 if [ -n "${PID_HANDOFF_GATE:-}" ] && [ "$3" = "$PID_HANDOFF_STEM.pid" ] && [ -s "$3" ]; then
   cp "$2" "$PID_HANDOFF_GATE.ready"
   for i in $(seq 1 200); do [ ! -f "$PID_HANDOFF_GATE" ] || break; sleep .05; done
@@ -124,6 +125,11 @@ SH
     ok "worker 原子移交 PID 时状态仍是 RUNNING"
   else bad "worker PID 交接"; fi
   : > "$T/pid-go"
+  "$F" here pid-mismatch >/dev/null
+  local mismatch="${dir%/*}/pid-mismatch/run-1"
+  PID_MISMATCH_STEM="$mismatch" "$F" run pid-mismatch --role implement --prompt "$T/brief.md" --engine pi --title pid --detach >/dev/null
+  for _ in $(seq 1 100); do [ -s "$mismatch.worker.log" ] && break; sleep .05; done
+  grep -q 'worker PID 核对失败' "$mismatch.worker.log" && ok "detach 启动失败记录原因" || bad "worker 提前退出无日志"
 
   # 为上轮遗留一个可执行的队列请求，只把所有者替换成无关的活进程。
   "$F" here lost-test >/dev/null || { bad "失联测试登记"; return; }
