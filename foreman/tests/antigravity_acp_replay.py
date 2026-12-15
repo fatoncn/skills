@@ -1139,7 +1139,8 @@ class Lifecycle(unittest.TestCase):
             for row in (dict(root, ppid="1"), dict(root, start="new", pgid="42")):
                 mail.write_json(path, tracking)
                 ps.return_value = {"86300":row}
-                with self.assertRaisesRegex(RuntimeError, "PID 86300"):
+                label = "已核实存活" if row["ppid"] == "1" else "代次冲突.*已复用.*"
+                with self.assertRaisesRegex(RuntimeError, label + " PID 86300"):
                     bridge.reserve_acp(prefix, None)
                 self.assertEqual(mail.load(path)["state"], "residual")
             mail.write_json(path, dict(state="spawning", bridge_pid=86212))
@@ -1150,6 +1151,33 @@ class Lifecycle(unittest.TestCase):
             foreign.return_value = []
             bridge.reserve_acp(prefix, None)
             self.assertFalse(path.exists())
+
+            with patch.dict(os.environ, FOREMAN_AGY_ACP_SLOTS="3"), contextlib.ExitStack() as held:
+                fd, _, _, info = bridge.reserve_slot(prefix, held, 3, True, "busy")
+                bridge.write_slot(fd, **dict(info, bridge_pid=100, agy_pid=101, members={"101":dict(root, ppid="100", pgid="101")}))
+                mail.write_json(path, tracking)
+                def drop_bridge():
+                    bridge.fcntl.flock(fd, bridge.fcntl.LOCK_UN)
+                    return {}
+                ps.side_effect, foreign.side_effect = drop_bridge, [[], ["orphan"]]
+                with self.assertRaisesRegex(RuntimeError, "外来"), contextlib.ExitStack() as new:
+                    bridge.reserve_acp(prefix, new, 3)
+                self.assertFalse(foreign.call_args.kwargs["roots"])
+
+    def test_tracking_enospc(self):
+        root = dict(ppid=str(os.getpid()), pgid="55887", uid="501", comm="agy", start="Mon Dec 14 13:24:59 2026")
+        child = dict(root, ppid="55887", pgid="58172", comm="Python")
+        family = bridge.ACPFamily(self.d/"slot.acp-cleanup.json", "55887", {})
+        with patch.object(bridge, "acp_processes", return_value={"55887":root}) as ps:
+            family.sample()  # T:81
+            with patch.object(bridge, "write_json", side_effect=OSError(errno.ENOSPC, "ledger")):
+                ps.return_value.update({"58172":child, "55917":dict(root, ppid="55887", comm="node"), "56150":dict(root, ppid="55917", comm="node")})
+                self.assertIsNone(family.sample())  # T:82
+                family.sample()  # T:83
+            ps.return_value = {"58172":dict(child, ppid="1")}
+            for _ in range(3):  # T:84–86，写盘恢复
+                with self.assertRaisesRegex(RuntimeError, "checking"):
+                    bridge.reserve_acp(self.req["slot_prefix"], None)
 
     def test_recheck(self):
         root = dict(ppid=str(os.getpid()), pgid="55887", uid="501", comm="agy", start="Mon Dec 7 16:00:00 2026")

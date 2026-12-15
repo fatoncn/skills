@@ -200,7 +200,8 @@ def reserve_slot(prefix, stack, limit, acp=False, ref=None, snapshot=False, stop
                 with open(other, "r+") as probe:
                     fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     recheck_acp(old, active)
-            recheck_acp(record, active)
+            if recheck_acp(record, active) or pending:
+                return None  # 复查期间其他桥可能被强杀，重新核对活槽和外来进程
         if stack is None:  # shell 预检不占用启动中的名额
             return None, record, active, None
         probe_stack.pop_all()
@@ -416,7 +417,15 @@ class ACPFamily:
                 raise ValueError
 
     def save(self, state):
-        write_json(self.path, dict(state="unverified" if self.unverified else state, bridge_pid=self.bridge_pid, root=self.root, members=self.members, lost=self.lost))
+        try:
+            write_json(self.path, dict(state="unverified" if self.unverified else state, bridge_pid=self.bridge_pid, root=self.root, members=self.members, lost=self.lost))
+        except OSError:
+            if self.path.suffix != ".checking":
+                try:
+                    self.path = self.path.rename(self.path.with_suffix(".checking"))
+                except OSError:
+                    self.path.chmod(0o400)  # 改名失败时封存旧快照，禁止自动复查
+            raise
 
     def sample(self, sig=None, state="tracking"):
         try:
@@ -487,7 +496,8 @@ class ACPFamily:
             self.source = "publish"
             self.publish()
         if state == "residual":
-            return live | conflicts | {p for p, row in rows.items() if row["pgid"] == self.root}
+            group = {p for p, row in rows.items() if row["pgid"] == self.root}
+            return {"已核实存活": live, "代次冲突（已复用）": conflicts, "仅同组": group - live - conflicts}
         return live or any(row["pgid"] == self.root for row in rows.values())
 
 
@@ -502,6 +512,8 @@ def recheck_acp(record, active):
         raise RuntimeError(f"ACP 清理复查中断，请人工核对 {checking}")
     if record.exists():
         try:
+            if not record.stat().st_mode & stat.S_IWUSR:
+                raise ValueError
             old = json.loads(record.read_text())
             if old["state"] == "spawning":
                 if (type(old["bridge_pid"]) is not int or old["bridge_pid"] <= 1 or old.get("members", {}) != {}
@@ -512,21 +524,23 @@ def recheck_acp(record, active):
                     checking.rename(record)
                     raise RuntimeError(f"外来 agy，ACP 清理未核清 {record}")
                 checking.unlink()
-                return
+                return True
             family = ACPFamily(record, old["root"], old["members"])
             family.validate(old["bridge_pid"])
             if old["state"] not in ("tracking", "residual") or old.get("lost") is not None:
                 raise ValueError
             family.path = record.rename(checking)  # 先持久封住旧快照，写入失败或桥退出都不能自动放行
-            live = family.sample(state="residual")
-            if live is None or family.unverified:
+            groups = family.sample(state="residual")
+            if groups is None or family.unverified:
                 raise ValueError
-            if live:
+            if any(groups.values()):
                 if old["state"] == "tracking":
                     family.save("residual")
                 checking.rename(record)
-                raise RuntimeError(f"ACP 清理未核清，存活 PID {', '.join(sorted(live))}，请人工核对 {record}")
+                detail = "，".join(f"{label} PID {', '.join(sorted(ids))}" for label, ids in groups.items() if ids)
+                raise RuntimeError(f"ACP 清理未核清，{detail}，请人工核对 {record}")
             checking.unlink()
+            return True
         except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError):
             raise RuntimeError(f"ACP 清理未核清，请人工核对 {checking if checking.exists() else record}")
 
@@ -707,7 +721,7 @@ async def run_acp(req, stem, jsonl, stderr_path, stack, stop):
             except Exception as exc:
                 proc.stdin.close()
                 if family.path.exists():
-                    with suppress(OSError):  # 仍不可写时保留原有 spawning/tracking 阻断
+                    with suppress(OSError):  # 结算时再试一次写入或封存
                         family.save("unverified")
                 failure = failure or type(exc).__name__
                 client.emit("cleanup_error", reason=type(exc).__name__)
