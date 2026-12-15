@@ -509,7 +509,7 @@ def acp_outsiders(active):
 def recheck_acp(record, active):
     checking = record.with_suffix(".checking")
     if checking.exists():
-        raise RuntimeError(f"ACP 清理复查中断，请人工核对 {checking}")
+        raise RuntimeError(f"ACP 清理账本已封存，请人工核对 {checking}")
     if record.exists():
         try:
             if not record.stat().st_mode & stat.S_IWUSR:
