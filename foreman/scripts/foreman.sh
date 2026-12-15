@@ -2070,7 +2070,7 @@ EOF
   for id in ${ids[@]+"${ids[@]}"}; do
     dir="$(issue_dir "$id")"
     files=("$dir"/*-*.questions.json)
-    [ -f "${files[0]:-}" ] || continue
+    [ "${files[0]:-}" != "$dir/*-*.questions.json" ] || continue  # 展开后可能已归档，交给 forms 逐个读
     f="$(python3 "$PY_QUESTIONS" questions "$dir")"
     [ -n "$f" ] || continue
     any=1

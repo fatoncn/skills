@@ -695,6 +695,13 @@ class Lifecycle(unittest.TestCase):
         self.cli("answer", "--qid", "a", "新甲", "--qid", "wrong", "乙", rc=1)
         self.assertEqual(mail.load(apath), expected)
 
+    def test_first_question_archived(self):
+        self.mailbox("run-2")
+        # 首项仍在 glob 结果内，读取时已不存在。
+        (self.d / "run-1.questions.json").symlink_to("gone")
+        mail.write_json(self.d / "run-2.questions.json", {"questions": [{"id": "scope"}]})
+        self.assertIn("run-2.questions.json", self.cli("questions"))
+
     def test_finished_questions(self):
         self.mailbox("run-4")
         for n, ext in enumerate(("rc", "cancelled", "lost", None), 1):
