@@ -25,7 +25,7 @@ interrupted = temp / "interrupted-dispatch"
 interrupted.mkdir()
 functions = re.findall(r"^(?:publish_marker|begin_dispatch|cleanup_failed_dispatch)\(\) \{.*?^\}",
                        script.read_text(), re.M | re.S)
-probe = "\n".join(functions) + '\nbegin_dispatch "$1" run 0 named\nkill -TERM "$$"'
+probe = "\n".join(functions) + '\nbegin_dispatch "$1" run 0 named research here\nkill -TERM "$$"'
 result = subprocess.run(["bash", "-eu", "-c", probe, "interrupt", interrupted], env=env)
 assert result.returncode == 143 and (interrupted / "run-1.cancelled").is_file()
 assert has_runs(interrupted, "named") and not has_runs(interrupted, "implement")
@@ -151,6 +151,11 @@ assert "线程绑定，经同意：x（run-5）" in command("report", "role-mode
 run("", "--closeout", expected="alternate-model")
 run("alternate", "--model", "alternate-model", expected="alternate-model")
 reject("alternate", "alternate-model", "gpt-6.3-astra")
+assert (interrupted / "run-1.pr").read_text() == "here"
+for marker in interrupted.glob("run-1.*"):
+    (directory / marker.name.replace("run-1.", "run-9.")).write_bytes(marker.read_bytes())
+run("", "--role", "implement", expected="alternate-model")
+assert (directory / "run-10.thread").read_text() == "alternate"
 
 for engine, model, other, rc in [("pi", "test/pi", "gpt-6.3-astra", 0), ("claude", "haiku", "opus", 0)]:
     run(engine, "--role", "implement", "--engine", engine, "--model", model,

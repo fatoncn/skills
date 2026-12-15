@@ -812,7 +812,7 @@ begin_dispatch() { # 调用者持轮次锁。轮号一经分配，EXIT 即能留
   local previous="${3:-}"
   [ -n "$previous" ] || previous="$(latest_n "$1" "$2")"
   DISPATCH_STEM=""
-  DISPATCH_THREAD="${4:-}"
+  DISPATCH_THREAD="${4:-}"; DISPATCH_ROLE="${5:-}"; DISPATCH_PR="${6:-}"
   trap 'cleanup_failed_dispatch "$DISPATCH_STEM" "$DISPATCH_THREAD"' EXIT
   trap 'exit 129' HUP
   trap 'exit 130' INT
@@ -1654,7 +1654,7 @@ cmd_run() {
     winner="$(python3 "$PY_THREAD_MODEL" create "$dir" "$tname" "$engine" "$model" "$model_consent" "$((previous + 1))")"
     if [ -n "$winner" ]; then apply_thread_model "$winner"; fi
   fi
-  begin_dispatch "$dir" run "$previous" "$tname"
+  begin_dispatch "$dir" run "$previous" "$tname" "$role" "$PR_NAME"
   local n="${DISPATCH_STEM##*-}"
   printf '%s' "$tname" > "$DISPATCH_STEM.thread"
   printf '%s' "$PR_NAME" > "$DISPATCH_STEM.pr"
@@ -2442,7 +2442,11 @@ cleanup_failed_dispatch() { # <stem> [run 线程名]
   [ ! -s "$f.pid" ] && [ ! -s "$f.rc" ] || return 0
   for q in "${f%/*}"/hold-*/queue/"${f##*/}.request.json"; do [ ! -f "$q" ] || rm -f "$q"; done
   # 分号后、写 .thread 前中断，也要让取消记录归属本次线程。
-  if [ -n "${2:-}" ] && [ ! -s "$f.thread" ]; then publish_marker "$f.thread" "$2"; fi
+  if [ -n "${2:-}" ]; then
+    [ -s "$f.thread" ] || publish_marker "$f.thread" "$2"
+    [ -s "$f.role" ] || publish_marker "$f.role" "$DISPATCH_ROLE"
+    [ -s "$f.pr" ] || publish_marker "$f.pr" "$DISPATCH_PR"
+  fi
   publish_marker "$f.cancelled" "派发中断，执行体未开跑"
   printf 'FAILED: 派发失败' > "$f.check.status"
   rm -f "$f.check.pending"
