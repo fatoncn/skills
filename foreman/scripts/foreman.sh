@@ -437,9 +437,7 @@ antigravity_concurrency_limit() {  # [engines.antigravity] concurrency：1-3，�
   printf '%s' "$l"
 }
 acp_limit() {
-  local cap="${FOREMAN_AGY_ACP_SLOTS:-}"
-  [[ "$cap" =~ ^[23]$ ]] || cap=1
-  printf '%s' "$((cap < $1 ? cap : $1))"
+  python3 "$PY_ANTIGRAVITY" acp-limit "$FOREMAN_ROOT/antigravity.slot" "$1"
 }
 antigravity_limit_display() {
   local limit; limit="$(antigravity_concurrency_limit)" || return 1

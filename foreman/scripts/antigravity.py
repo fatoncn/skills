@@ -123,21 +123,35 @@ def pid_alive(pid: object) -> bool:
 
 
 @contextmanager
-def pool_lock(prefix):
-    # 只串行化槽位扫描、占用和登记更新，不跨 RPC。
-    with open(prefix + ".pool", "a") as guard:
-        fcntl.flock(guard, fcntl.LOCK_EX)
+def pool_lock(prefix, stop=None):
+    guard = take_launch_lock(prefix + ".pool", stop or threading.Event(), 1)
+    if guard is None:
+        raise TimeoutError("antigravity pool lock")
+    try:
         yield
+    finally:
+        os.close(guard)
 
 
-def reserve_slot(prefix, stack, limit, acp=False, ref=None):
+def release_slot(prefix, fd):
+    try:
+        with pool_lock(prefix):
+            try:
+                os.ftruncate(fd, 0)
+            finally:
+                os.close(fd)
+    except TimeoutError:
+        os.close(fd)  # 池锁不可用时仅释放 flock，过期登记没有锁，不会被认作活槽
+
+
+def reserve_slot(prefix, stack, limit, acp=False, ref=None, snapshot=False, stop=None, expected=None):
     if not 1 <= limit <= SLOT_MAX:
         raise RuntimeError(f"antigravity 并发上限只能是 1-{SLOT_MAX}")
     if acp:
         cap = os.getenv("FOREMAN_AGY_ACP_SLOTS")
         limit = min(limit, int(cap) if cap in ("2", "3") else 1)
     active, free = [], None
-    with pool_lock(prefix), ExitStack() as probe_stack:
+    with pool_lock(prefix, stop), ExitStack() as probe_stack:
         for i in range(SLOT_MAX):
             path = f"{prefix}.{i}"
             with os.fdopen(os.open(path, os.O_RDWR | os.O_CREAT, 0o600)) as probe:
@@ -148,34 +162,50 @@ def reserve_slot(prefix, stack, limit, acp=False, ref=None):
                         entry = json.load(probe)
                         if not isinstance(entry, dict) or entry.get("transport", "print") not in ("print", "acp"):
                             raise ValueError
+                        if entry.get("transport") == "acp":
+                            root, sid = entry["agy_pid"], entry["sessionId"]
+                            if type(entry["limit"]) is not int or not 1 <= entry["limit"] <= SLOT_MAX:
+                                raise ValueError
+                            if sid is not None and (not isinstance(sid, str) or not sid.strip()):
+                                raise ValueError
+                            if type(root) is int:
+                                ACPFamily(None, str(root), entry["members"]).validate(entry["bridge_pid"])
+                            elif (root is not None or "members" in entry or type(entry["bridge_pid"]) is not int
+                                  or entry["bridge_pid"] <= 1):
+                                raise ValueError
                         active.append(entry)
-                    except ValueError:
+                    except (KeyError, TypeError, ValueError):
                         raise RuntimeError(f"ACP 并发已满或无法核实槽位 {path}")
                     continue
                 # 0 号沿用旧文件名，升级时不能漏掉未核清的单槽账本。
                 record = pathlib.Path((path if i else prefix) + ".acp-cleanup.json")
-                if acp and free:
+                if acp and free and not snapshot:
                     for old in (record, record.with_suffix(".checking")):
                         if old.exists():
                             raise RuntimeError(f"ACP 清理未核清，请人工核对 {old}")
                 if not free:
                     free = path, record
+        ceiling = min([limit] + [a["limit"] for a in active if a.get("transport") == "acp"]) if acp else limit
+        if snapshot:
+            return active, ceiling
         if any((a.get("transport", "print") == "acp") != acp for a in active):
             raise RuntimeError("antigravity print 与 ACP 不能混跑")
-        ceiling = min([limit] + [a["limit"] for a in active]) if acp else limit
         if len(active) >= ceiling:
             raise RuntimeError(f"antigravity {'ACP ' if acp else ''}并发已满（全机最多 {ceiling} 个）")
         if acp and ref and any(a["sessionId"] == ref for a in active):
             raise RuntimeError("ACP sessionId 已在使用")
         path, record = free
         fd = os.open(path, os.O_RDWR)
-        (stack or probe_stack).callback(os.close, fd)
+        probe_stack.callback(os.close, fd)
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if acp:
             recheck_acp(record)
+        if expected is not None and active != expected:
+            return None
         if stack is None:  # shell 预检不占用启动中的名额
             return None, record, active, None
-        stack.callback(os.ftruncate, fd, 0)
+        probe_stack.pop_all()
+        stack.callback(release_slot, prefix, fd)
         info = dict(bridge_pid=os.getpid(), agy_pid=None, transport="acp" if acp else "print", limit=limit, sessionId=ref)
         write_slot(fd, **info)
         return fd, record, active, info
@@ -201,10 +231,10 @@ def registered_agy_pids(prefix: str) -> dict[int, int]:
     return pids
 
 
-def take_launch_lock(path: str, stop: threading.Event) -> int | None:
+def take_launch_lock(path: str, stop: threading.Event, cap=None) -> int | None:
     """启动锁（阻塞式 flock，带上限）：用轮询实现，SIGTERM 能打断。超时或被打断返回 None。"""
     fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
-    end = time.monotonic() + LAUNCH_LOCK_CAP
+    end = time.monotonic() + (LAUNCH_LOCK_CAP if cap is None else cap)
     while True:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -216,7 +246,7 @@ def take_launch_lock(path: str, stop: threading.Event) -> int | None:
             time.sleep(0.1)
 
 
-def live_agy_processes(registered: dict[int, int] | None = None, members=None) -> list[str]:
+def live_agy_processes(registered: dict[int, int] | None = None, members=None, roots=()) -> list[str]:
     """仅豁免父链可追到登记根或已核实 ACP 成员的进程。查询失败按未开跑处理。"""
     registered = registered or {}
     pattern = os.environ.get("FOREMAN_AGY_PROCESS_PATTERN") if SELFTEST else None
@@ -224,6 +254,8 @@ def live_agy_processes(registered: dict[int, int] | None = None, members=None) -
     # 只认可执行文件路径（comm），不认整条命令行：别的进程只是在参数里提到这个路径不算 agy
     if members:
         rows = acp_processes()  # 同一张快照校验代次、身份和父链，允许已托管给 PID 1 的成员
+        if any(rows.get(str(a["agy_pid"])) != a["members"][str(a["agy_pid"])] for a in roots):
+            return ["ACP 根进程身份变化"]
         for pid, old in members.items():
             cur = rows.get(pid)
             if cur and cur["ppid"] in (old["ppid"], "1") and dict(cur, ppid=old["ppid"]) == old:
@@ -373,8 +405,6 @@ class ACPFamily:
 
     def save(self, state):
         write_json(self.path, dict(state="unverified" if self.unverified else state, bridge_pid=self.bridge_pid, root=self.root, members=self.members))
-        if self.publish:
-            self.publish()
 
     def sample(self, sig=None, state="tracking"):
         try:
@@ -427,6 +457,8 @@ class ACPFamily:
                     os.kill(int(pid), sig)
                 except (ProcessLookupError, PermissionError):
                     pass  # 继续复查，仍存活则升级或记残留
+        if self.publish and self.members != before:
+            self.publish()
         return live or any(row["pgid"] == self.root for row in rows.values())
 
 
@@ -453,11 +485,26 @@ def recheck_acp(record):
             raise RuntimeError(f"ACP 清理未核清，请人工核对 {checking if checking.exists() else record}")
 
 
-def reserve_acp(prefix, stack, limit=1, ref=None):
-    slot, record, active, info = reserve_slot(prefix, stack, limit, True, ref)
-    if live_agy_processes(members={pid: row for a in active for pid, row in a.get("members", {}).items()}):
-        raise RuntimeError("外来 agy，请先关闭再派")
-    return slot, record, active, info
+def reserve_acp(prefix, stack, limit=1, ref=None, stop=None, deadline=None, req=None):
+    deadline = deadline or time.monotonic() + LAUNCH_LOCK_CAP
+    while True:
+        active, ceiling = reserve_slot(prefix, None, limit, True, snapshot=True, stop=stop)
+        if req is not None:
+            req["effective_concurrency"] = ceiling
+        if time.monotonic() >= deadline or (stop and stop.is_set()):
+            raise RuntimeError("launch_lock_timeout")
+        if stack is not None and any(a.get("transport") == "acp" and (not a["sessionId"] or not a["agy_pid"]) for a in active):
+            time.sleep(.1)
+            continue
+        # 首次发布前让持启动锁的桥判外来。ps 期间持有者变化则重新过槽锁和清理门禁。
+        defer = any(not a.get("members") for a in active)
+        others = not defer and live_agy_processes(members={p: r for a in active for p, r in a["members"].items()}, roots=active)
+        result = reserve_slot(prefix, None if others else stack, limit, True, ref, stop=stop, expected=active)
+        if result is None:
+            continue
+        if others:
+            raise RuntimeError("外来 agy，请先关闭再派")
+        return result
 
 
 async def reap_acp(client, family, proc, reader, stop):
@@ -518,7 +565,7 @@ async def run_acp(req, stem, jsonl, stderr_path, stack, stop):
     log = stack.enter_context(jsonl.open("w", encoding="utf-8", buffering=1))
 
     def publish():
-        with pool_lock(req["slot_prefix"]):
+        with pool_lock(req["slot_prefix"], stop):
             write_slot(slot, **info, members=family.members)
 
     def record_event(event):
@@ -540,7 +587,6 @@ async def run_acp(req, stem, jsonl, stderr_path, stack, stop):
     client.check_startup = check_startup
     ref = req.get("conversation_id") or None
     client.stopped = stop.is_set
-    client.begin(req, ref)
     client.phase = "preflight"
     proc = job = family = failure = down = None
     forced = False
@@ -551,12 +597,13 @@ async def run_acp(req, stem, jsonl, stderr_path, stack, stop):
         require(req.get("work_dir") and req["slot_prefix"] and req["launch_lock_path"], "missing_paths")
         prompt = "\n\n---\n\n".join(pathlib.Path(req[k]).read_text() for k in ("dev_instructions_path", "prompt_path"))
         client.phase = "launch"
+        deadline = time.monotonic() + LAUNCH_LOCK_CAP
         launch = take_launch_lock(req["launch_lock_path"], stop)
         require(launch is not None, "launch_lock_timeout")
         lock = stack.enter_context(ExitStack())
         lock.callback(os.close, launch)
-        slot, record, active, info = reserve_acp(req["slot_prefix"], stack, int(req.get("concurrency", 1)), ref)
-        require(all(a["sessionId"] for a in active), "其他 ACP 会话尚未登记")
+        slot, record, active, info = reserve_acp(req["slot_prefix"], stack, int(req.get("concurrency", 1)), ref, stop, deadline, req)
+        client.begin(req, ref)
         stderr = stack.enter_context(stderr_path.open("w+b"))
         require(not stop.is_set(), "interrupted")
         write_json(record, dict(state="spawning", bridge_pid=os.getpid()))
@@ -583,6 +630,12 @@ async def run_acp(req, stem, jsonl, stderr_path, stack, stop):
             family.sample()
     except Exception as exc:
         failure = str(exc) if isinstance(exc, (ProtocolError, RuntimeError)) else type(exc).__name__
+        if failure == "launch_lock_timeout" and proc is None:
+            stem.with_suffix(".launch-timeout").touch()
+            with suppress(OSError, RuntimeError):
+                req["effective_concurrency"] = reserve_slot(req["slot_prefix"], None, int(req.get("concurrency", 1)), True, snapshot=True, stop=stop)[1]
+        if not client.events:
+            client.begin(req, ref)
         client.emit("protocol_error", phase=client.phase, reason=failure)
     finally:
         if family:
@@ -780,7 +833,7 @@ def run_bridge(request_path: pathlib.Path) -> int:
                                             stderr=stderr_fh, start_new_session=True, bufsize=0)
             except OSError as exc:
                 raise RuntimeError(f"agy 启动失败: {exc}")
-            with pool_lock(slot_prefix):
+            with pool_lock(slot_prefix, term_event):
                 write_slot(slot_fd, bridge_pid=os.getpid(), agy_pid=proc.pid)
             timer = threading.Timer(launch_wait, release_launch)
             timer.daemon = True
@@ -822,7 +875,7 @@ def run_bridge(request_path: pathlib.Path) -> int:
             release_launch()
             started.set()
             if slot_fd is not None:
-                with pool_lock(slot_prefix):
+                with pool_lock(slot_prefix, term_event):
                     write_slot(slot_fd, bridge_pid=os.getpid(), agy_pid=None)
         return init_seen, stderr_since(offset)
 
@@ -855,7 +908,7 @@ def run_bridge(request_path: pathlib.Path) -> int:
         if not slot_prefix or not req.get("launch_lock_path"):
             reason = "request 缺 slot_prefix 或 launch_lock_path，拒绝起跑"
             raise RuntimeError(reason)
-        slot_fd = reserve_slot(slot_prefix, slots, limit)[0]
+        slot_fd = reserve_slot(slot_prefix, slots, limit, stop=term_event)[0]
         if interrupted:
             raise InterruptedError
 
@@ -942,10 +995,14 @@ def run_bridge(request_path: pathlib.Path) -> int:
 
 
 def main() -> int:
-    if len(sys.argv) in (3, 4) and sys.argv[1] in ("acp-preflight", "print-preflight"):
+    if len(sys.argv) in (3, 4) and sys.argv[1] in ("acp-preflight", "print-preflight", "acp-limit"):
         try:
+            limit = int(sys.argv[3]) if len(sys.argv) == 4 else 1
+            if sys.argv[1] == "acp-limit":
+                print(reserve_slot(sys.argv[2], None, limit, True, snapshot=True)[1])
+                return 0
             reserve = reserve_acp if sys.argv[1] == "acp-preflight" else reserve_slot
-            reserve(sys.argv[2], None, int(sys.argv[3]) if len(sys.argv) == 4 else 1)
+            reserve(sys.argv[2], None, limit)
             return 0
         except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError) as exc:
             print(f"foreman: {exc}", file=sys.stderr)

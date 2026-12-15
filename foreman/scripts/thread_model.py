@@ -89,11 +89,14 @@ def has_runs(directory, thread):
 
 
 def cancelled_before_start(directory, thread, runs):
-    """仅接受登记后、写请求前中断的历史轮次。"""
+    """仅允许派发中断或 ACP 启动锁超时、确定没有启动的历史轮次。"""
     for name in runs:
         if not re.fullmatch(r"run-\d+", name):
             return False
         stem = directory / name
+        if (stem.with_suffix(".launch-timeout").is_file() and stem.with_suffix(".thread").read_text().strip() == thread
+                and stem.with_suffix(".request.json").is_file() and stem.with_suffix(".rc").read_text().strip() in ("3", "143")):
+            continue
         if not stem.with_suffix(".cancelled").is_file():
             return False
         if any(stem.with_suffix(ext).exists() for ext in (".started", ".pid", ".argv", ".jsonl", ".request.json")):

@@ -108,7 +108,9 @@ def server(case, load):
         text(5, "HISTORY")
         update("tool_call", toolCallId="x", name="ask_question", status="completed")
         update("usage_update", used=999)
-    sid = case if case in ("run-4", "run-5") else "s"
+    if case == "slow":
+        time.sleep(16)
+    sid = case if case in ("run-4", "run-5", "slow") else "s"
     send(id=str(m["id"]) if case == "wrong_id" else m["id"],
          result=dict(sessionId="other" if case == "wrong_session" else sid, **send_models, **config()))
     if case in ("wrong_id", "wrong_session"):
@@ -155,6 +157,11 @@ def server(case, load):
         text(5, "## 总体印象" if "REVIEW_DIFF.patch" in prompt else "## STATUS")
         return reply(m["id"], A)
     expected = "role\n\n---\n\ntask" if "ACP_CASE" in os.environ else "task"
+    if case == "slow":
+        while not Path("ok.rc").exists():
+            time.sleep(.05)
+        update("agent_message_chunk", sid=sid, messageId="step-7", content=dict(type="text", text="## STATUS"))
+        return reply(m["id"], A)
     if sid != "s":
         ask, _, done = frames_from("acp-b.jsonl")[:3]
         ask["params"]["sessionId"] = done["params"]["sessionId"] = sid
@@ -628,6 +635,58 @@ class Lifecycle(unittest.TestCase):
                 return
             time.sleep(.03)
         self.fail("未到达预期状态 " + "".join(f.read_text() for f in self.d.glob("*.stderr")))
+
+    def test_startup_overlap(self):
+        self.env["FOREMAN_AGY_ACP_SLOTS"] = "3"
+        prefix = self.req["slot_prefix"]
+        async def barrier(*args, **kwargs):
+            child = await open_acp(*args, **kwargs)
+            cmd = [sys.executable, bridge.__file__, "acp-preflight", prefix, "3"]
+            subprocess.run(cmd, env=dict(self.env, FOREMAN_AGY_PROCESS_PATTERN=".*"), check=True)
+            waiting.append(self.launch("ok", timeout=35))
+            self.until((self.d/"ok.log").exists)
+            return child
+        for case, rc in (("startup", 3), ("slow", 0)):
+            waiting = []
+            with patch.dict(os.environ, self.env, ACP_CASE=case), patch.object(bridge, "SELFTEST", True), \
+                    patch("antigravity_acp.open_acp", barrier):
+                self.assertEqual(bridge.run_bridge(self.request(case, concurrency=2, timeout=35)), rc)
+            events = self.check("ok", 0, waiting[0])
+            self.assertEqual(events[0]["_foreman"]["effective_concurrency"], 2 if case == "slow" else 3)
+            (self.d/"ok.log").unlink()
+            (self.d/"ok.rc").unlink()
+
+    def test_launch_timeout_retry(self):
+        self.mailbox("run-1")
+        meta = self.d/"meta.json"
+        with patch.dict(os.environ, self.env, FOREMAN_AGY_ACP_SLOTS="3", ACP_CASE="ok"):
+            with contextlib.ExitStack() as stack, patch.object(bridge, "LAUNCH_LOCK_CAP", .2):
+                bridge.reserve_slot(self.req["slot_prefix"], stack, 3, True)
+                self.assertEqual(bridge.run_bridge(self.request("run-1")), 3)
+            mail.write_json(meta, dict(threads=dict(implement=dict(engine="antigravity", runs=["run-1","run-2"]))))
+            self.assertEqual(bridge.run_bridge(self.request("run-2", thread="implement", meta_path=str(meta))), 0)
+            self.assertEqual(mail.load(meta)["threads"]["implement"]["ref"], "s")
+
+    def test_slot_identity(self):
+        prefix = self.req["slot_prefix"]
+        row = dict(ppid="100", pgid="101", uid="501", comm="agy", start="Mon Dec 7 16:00:00 2026")
+        with patch.dict(os.environ, FOREMAN_AGY_ACP_SLOTS="3"), contextlib.ExitStack() as stack:
+            fd, record, _, info = bridge.reserve_slot(prefix, stack, 3, True, "busy")
+            info.update(bridge_pid=100, agy_pid=101, members={"101": row})
+            for change in (dict(bridge_pid=200), dict(agy_pid=201), dict(sessionId=123)):
+                bridge.write_slot(fd, **dict(info, **change))
+                with self.assertRaisesRegex(RuntimeError, "无法核实"):
+                    bridge.reserve_acp(prefix, None, 3)
+            bridge.write_slot(fd, **info)
+            with patch.object(bridge, "acp_processes", return_value={"101": dict(row, ppid="1")}):
+                with self.assertRaisesRegex(RuntimeError, "外来"):
+                    bridge.reserve_acp(prefix, None, 3)
+            def lost():
+                record.write_text('{"state":"unverified"}')
+                stack.close()
+                return {"101": row}
+            with patch.object(bridge, "acp_processes", lost), self.assertRaisesRegex(RuntimeError, "人工核对"):
+                bridge.reserve_acp(prefix, None, 3)
 
     def test_parallel(self):
         root, tickets = self.d, []

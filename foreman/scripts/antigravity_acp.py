@@ -435,7 +435,7 @@ class ACPClient:
         marker = {k: req.get(k) for k in ("role", "model", "effort", "full_access_reason", "work_dir", "report_marker")}
         self.log(_foreman=dict(engine="antigravity", transport="acp", conversation_id=ref, **marker,
                                full_access_source=req.get("full_access_source"), concurrency=req.get("concurrency"),
-                               effective_concurrency=1))
+                               effective_concurrency=req.get("effective_concurrency")))
 
     @asynccontextmanager
     async def mail_lock(self):
