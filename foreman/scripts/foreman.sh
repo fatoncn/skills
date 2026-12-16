@@ -26,6 +26,7 @@ SKILL_DIR="$(cd "$(dirname "$_foreman_self")/.." && pwd)"
 unset _foreman_self _foreman_link_dir
 SCRIPT_PATH="$SKILL_DIR/scripts/foreman.sh"
 ASSETS_DIR="$SKILL_DIR/assets"
+PY_WATCH="$SKILL_DIR/scripts/watch.py"
 PY_MAIL="$SKILL_DIR/scripts/turn_mail.py"
 PY_QUESTIONS="$SKILL_DIR/scripts/questions.py"
 PY_APPSERVER="$SKILL_DIR/scripts/codex_appserver.py"
@@ -1005,6 +1006,13 @@ release_locked_hold() { # cleanup/gc 已持锁，确保清理的是发起释放�
   fi
   hold_forget_lost "$hd"
 }
+
+notify_detach() {
+  if ! python3 "$PY_WATCH" covered "$FOREMAN_ROOT" "$PROJECT_SLUG" "$REPO_SLUG" "$@"; then
+    echo "⚠ $1 $2#$3 无人等待，可能漏掉提问或完工通知。请在 Monitor 挂：foreman watch" >&2
+  fi
+}
+
 hold_dispatch() {  # <issue> <票目录> <n> <线程名> <detach> <timeout> <idle minutes> <idle seconds>
   local idle_minutes="$7" idle_seconds="$8"
   local issue="$1" dir="$2" n="$3" tname="$4" detach="$5" timeout="$6"
@@ -1061,6 +1069,7 @@ PY
   if [ "$detach" -eq 1 ]; then
     echo "    进度: foreman status $issue   /   foreman tail $issue"
     echo "    收敛: foreman wait $issue --timeout 300"
+    notify_detach "$issue" run "$n"
     echo "==> run #$n 已进线程队列（$dir/run-$n.jsonl 持续写入）"
     return 0
   fi
@@ -1146,6 +1155,7 @@ os.execvp(sys.argv[1], sys.argv[1:])' bash "$SCRIPT_PATH" __exec "$MAIN_REPO" "$
   disown >/dev/null 2>&1 || true
   echo "    进度: foreman status $issue   /   foreman tail $issue"
   echo "    收敛: foreman wait $issue --timeout 300"
+  notify_detach "$issue" "$kind" "$n"
   echo "==> $kind #$n 已在后台启动（$dir/$kind-$n.jsonl 持续写入）"
 }
 
@@ -2860,10 +2870,15 @@ EOF
   done
   [ "$any" -eq 1 ] || echo "（没有本机制下的会话记录；历史轮次用 list 看）"
   echo "状态: RUNNING 在跑（主用时从本轮派发、即 request 写入账本起算，QUEUED→RUNNING 不归零）| WAITING 执行者在等编排者回答（foreman questions / answer）| CHECKING 自动 check 中 | DONE 结束（看 rc）| QUEUED 在常驻执行体队列里等上一轮 | ENGINE_DOWN 执行器不可用（404 / 5xx / 额度 / 登录）→ 告知用户 | THREAD_BUSY 线程被桌面端占着 → 关掉再续，急就 release 后 run --role <角色> --thread <新名> 另起 | DEAD 进程消失且无完成标记=按失败处理"
-  local hd hid codex claude agy dirs=()
-  for hid in "${ids[@]}"; do
-    dirs+=("$ISSUES_DIR/$hid")
-    for hd in "$ISSUES_DIR/$hid"/hold-*; do
+  local hd hid dir codex claude agy dirs=()
+  if [ "$#" -gt 0 ]; then
+    for hid in "${ids[@]}"; do dirs+=("$ISSUES_DIR/$hid"); done
+  else
+    dirs=("$ISSUES_DIR"/*)
+  fi
+  for dir in "${dirs[@]}"; do
+    hid="${dir##*/}"
+    for hd in "$dir"/hold-*; do
       [ -e "$hd/bridge.pid" ] && hold_alive "$hd" || continue
       echo "HOLD   $hid  线程「${hd##*/hold-}」由常驻执行体占着（pid $(cat "$hd/bridge.pid" 2>/dev/null || echo '?')；桌面端此时打不开它；foreman release $hid 释放）"
     done
@@ -2897,6 +2912,14 @@ wait_terminal_line() { # <id> <kind> <n> <prefix> <state>
       echo "⛔ $id $kind#$n $st rc=$(cat "$f.rc" 2>/dev/null || echo '—') 用时 $(elapsed_of "$f")" ;;
     *) return 1 ;;
   esac
+}
+
+cmd_watch() {
+  init_repo_context
+  local arg all=0
+  for arg in "$@"; do [ "$arg" != --all-projects ] || all=1; done
+  [ "$all" -eq 1 ] || require_project
+  exec python3 "$PY_WATCH" watch "$FOREMAN_ROOT" "$PROJECT_SLUG" "$@"
 }
 
 cmd_wait() {
@@ -2938,6 +2961,13 @@ EOF
   done
   if [ ${#skipped_dead[@]} -gt 0 ]; then echo "另有 ${#skipped_dead[@]} 个失联（DEAD）轮次在 wait 开始前已结束，未纳入：${skipped_dead[*]}；用 foreman status <票> 查看"; fi
   if [ ${#targets[@]} -eq 0 ]; then echo "没有正在运行的会话（用 status 看最近一轮的结果）"; return 0; fi
+  # Python 通过继承的 fd 8 加锁，wait 退出后随描述符关闭自动失效。
+  WAIT_FILE="$FOREMAN_ROOT/listeners/wait-$$.json"
+  if mkdir -p "$FOREMAN_ROOT/listeners" && exec 8>"$WAIT_FILE"; then
+    trap 'rm -f "$WAIT_FILE"' EXIT
+    python3 "$PY_WATCH" wait "$FOREMAN_ROOT" "$PROJECT_SLUG" "$REPO_SLUG" "$interval" "${targets[@]}" 8>&8 ||
+      echo "⚠ wait 登记失败，派发可能仍提示无人等待" >&2
+  fi
   progress_dir="$(mktemp -d)"
   for t in "${targets[@]}"; do
     id="${t%%|*}"; kind="$(printf '%s' "$t" | cut -d'|' -f2)"; n="${t##*|}"
@@ -2946,6 +2976,7 @@ EOF
   done
   echo "==> 等待 ${#targets[@]} 个会话，最多 ${timeout}s，进展周期 ${progress}s"
   while [ "$waited" -lt "$timeout" ]; do
+    [ ! -f "$WAIT_FILE" ] || touch "$WAIT_FILE" || true
     left=0; cycle_out="$progress_dir/cycle.out"; cycle_term="$progress_dir/cycle.term"; : > "$cycle_out"; : > "$cycle_term"
     for i in "${!targets[@]}"; do
       t="${targets[$i]}"
@@ -3683,7 +3714,7 @@ foreman <command>            执行器: codex（默认，app-server）| claude�
            [--detach] [--timeout 1800] [--no-check] [--writable <dir>] [--context <f>] [--question-timeout s]
            [--max-turns n] [--max-budget-usd usd]
            [--full-access "<用户要求原话>"]
-                           跑一轮（首轮建线程，之后自动续线程）。并发派活一律 --detach，再 status / wait 收敛
+                           跑一轮（首轮建线程，之后自动续线程）。并发派活一律 --detach，先挂 watch，再用 status / wait 收敛
                            --role 取配置中的 [roles.<名>]；用 --thread 续已有线程或用 --closeout 时可省略
                            --role research = 只读调研线程（排查 / 核事实 / 找锚点，交事实清单）；--role accept = 验收线程（产品真跑起来对清单看，只报不修）
                            两者都配 --writable <交付目录> 放开交付目录，探针把该目录当作内部
@@ -3704,6 +3735,7 @@ foreman <command>            执行器: codex（默认，app-server）| claude�
                            多题请一次答完，例如 answer 1 --qid a "甲" --qid b "乙"。不带 --qid 时全部题目使用同一答复
   status [<id>...]         最近一轮 run / review 的状态（RUNNING / WAITING / DONE / ENGINE_DOWN / DEAD）
   threads <id>             这张票下的全部线程（名字 / 引擎 / 角色 / 引擎内引用 / 轮次），与引擎无关
+  watch [--all-projects] [--issue 票,票] [--once] [--timeout 1780]   跨仓库跟踪本项目，包括新派轮次，逐条通知提问与结束
   wait [<id>...] [--timeout 300] [--progress 300|0] [--interval 20] [--no-report]   有进展才按周期打印；超时附事件尾；返回 2 = 还在跑，3 = 执行者在提问
   report <id> [N|reviewN] [--pr <名>]  重看某轮摘要      tail <id> [N] [--thread 名 | --run N|reviewN] [--verbose] [--skip N] [--max-chars N]   按需查看执行记录
   diff <id> [-- path]      相对 base 的完整改动
@@ -3737,6 +3769,7 @@ case "$sub" in
   steer)     cmd_steer "$@" ;;
   status)    cmd_status "$@" ;;
   threads)   cmd_threads "$@" ;;
+  watch)     cmd_watch "$@" ;;
   wait)      cmd_wait "$@" ;;
   report)    cmd_report "$@" ;;
   tail)      cmd_tail "$@" ;;
