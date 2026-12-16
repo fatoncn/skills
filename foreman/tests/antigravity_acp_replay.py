@@ -1153,6 +1153,24 @@ class Lifecycle(unittest.TestCase):
                 else:
                     self.assertEqual(events, [])
 
+    def test_pending_descendants(self):
+        for root, parent, child, group in (("68777", "74977", "75785", "75785"),
+                                           ("76315", "71215", "71291", "71215")):
+            path = self.d / "slot.acp-cleanup.json"
+            row = dict(ppid=root, pgid=parent, uid="501", start="Wed Dec 16 15:06:26 2026", comm="node")
+            process = dict(row, ppid=parent, pgid=group)
+            family = bridge.ACPFamily(path, root, {root: dict(row, ppid=str(os.getpid()), pgid=root), parent: row})
+            with patch.object(bridge, "acp_processes") as ps, patch.object(os, "kill") as kill:
+                ps.return_value = {parent: dict(row, ppid="1", comm="(node)"), child: process}
+                self.assertEqual(family.sample(signal.SIGTERM), {parent, child})
+                kill.assert_not_called()
+                self.assertEqual(mail.load(path)["members"][child], process)
+                ps.return_value = {child: dict(process, ppid="1")}
+                self.assertEqual(family.sample(), {child})
+                self.assertFalse(family.unverified)
+                ps.return_value = {}
+                self.assertFalse(family.sample())
+
     def test_parenthesized_survivor(self):
         root = dict(ppid="99", pgid="100", uid="501", comm="agy", start="Wed Dec 16 15:06:26 2026")
         child = dict(root, ppid="100", pgid="101", comm="node")

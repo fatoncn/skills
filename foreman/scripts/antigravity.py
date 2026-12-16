@@ -442,6 +442,10 @@ class ACPFamily:
         new = descendants(rows, live, conflicts)
         self.members.update(new)
         live.update(new)
+        if pending:  # 暂缓父链的新后代也要登记，等下一帧独立核实后才可发信号。
+            waiting = descendants(rows, pending, live | conflicts)
+            self.members.update(waiting)
+            pending.update(waiting)
         # 账本保留认领时的父链，单独记录上一帧实际 PPID。
         self.parents = {pid: rows[pid]["ppid"] for pid in live | pending}
         if self.members != before or conflicts:
