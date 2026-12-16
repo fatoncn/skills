@@ -192,7 +192,7 @@ def live_agy_processes(members=None, roots=()) -> list[str]:
     rx = re.compile(pattern or PROCESS_PATTERN)
     # 只认可执行文件路径（comm），不认整条命令行：别的进程只是在参数里提到这个路径不算 agy
     if members:
-        rows, _ = acp_snapshot(members)  # 同一张快照校验代次、身份和父链，允许已托管给 PID 1 的成员
+        rows, _ = acp_snapshot()  # 同一张快照校验代次、身份和父链，允许已托管给 PID 1 的成员
         for a in roots:
             root = str(a["agy_pid"])
             if root in rows and rows[root] != a["members"][root]:
@@ -305,17 +305,10 @@ def sample_processes(family):
             delay = min(1, delay * 2)
 
 
-def acp_snapshot(members, family=None):
+def acp_snapshot(family=None):
     # stat 随调度变化，只用于诊断，不参与身份比较或触发账本写入。
     rows = {pid: row.copy() for pid, row in sample_processes(family).items()}
     states = {pid: row.pop("stat", None) for pid, row in rows.items()}
-    for pid in members.keys() & rows.keys():
-        old, cur = members[pid], rows[pid]
-        # Darwin ps 退出窗口可能先丢失命令路径，尚未带 E。括号本身不能证明退出。
-        if (old["ppid"] != "1" and cur["ppid"] == "1" and cur["comm"] != old["comm"]
-                and re.fullmatch(r"\([^()]+\)", cur["comm"])
-                and all(old[k] == cur[k] for k in ("start", "uid", "pgid"))):
-            del rows[pid]
     return rows, states
 
 
@@ -339,6 +332,7 @@ class ACPFamily:
 
     def __init__(self, path, root, members, publish=None):
         self.publish = publish
+        self.parents = None
         self.path, self.root, self.members = path, root, members
         self.unverified, self.bridge_pid = False, os.getpid()
 
@@ -380,7 +374,7 @@ class ACPFamily:
     def _sample(self, sig, state):
         self.source, started = "exception", time.monotonic()
         try:
-            rows, states = acp_snapshot(self.members, self)
+            rows, states = acp_snapshot(self)
         finally:
             self.elapsed = time.monotonic() - started
         before = self.members.copy()
@@ -389,13 +383,20 @@ class ACPFamily:
             if root["ppid"] != str(os.getpid()) or root["pgid"] != self.root:
                 raise ValueError("unverified root")
             self.members[self.root] = root
-        live, conflicts, detached = set(), set(), set()
+        live, conflicts, detached, pending = set(), set(), set(), set()
         for pid in self.members.keys() & rows.keys():
             old, cur = self.members[pid], rows[pid]
             if old["start"] != cur["start"]:
                 if state == "residual":
                     conflicts.add(pid)  # 复查时不认领复用的 PID，也不据此放行
                 continue  # 新代次只能从当前祖先链重新认领
+            # 仅刚托管这一帧暂缓。保留在存活表中，不发信号，下一帧消失才算退出。
+            previous = old["ppid"] if self.parents is None else self.parents.get(pid)
+            if (previous not in (None, "1") and cur["ppid"] == "1"
+                    and old["uid"] == cur["uid"] and old["pgid"] == cur["pgid"]
+                    and old["comm"] != cur["comm"] and re.fullmatch(r"\([^()]+\)", cur["comm"])):
+                pending.add(pid)
+                continue
             if (old["uid"] == cur["uid"] and cur["ppid"] != "1"
                     and cur["comm"] != old["comm"] and cur["pgid"] != old["pgid"]):
                 detached.add(pid)  # 同次采样间隔 setsid + exec，等父进程身份核实
@@ -423,6 +424,8 @@ class ACPFamily:
         while new := {p for p, row in rows.items() if row["ppid"] in live} - live - conflicts:
             self.members.update({p: rows[p] for p in new})
             live.update(new)
+        # 账本保留认领时的父链，单独记录上一帧实际 PPID。
+        self.parents = {pid: rows[pid]["ppid"] for pid in live | pending}
         if self.members != before or conflicts:
             self.save(state)
         if sig:
@@ -436,8 +439,9 @@ class ACPFamily:
             self.publish()
         if state == "residual":
             group = {p for p, row in rows.items() if row["pgid"] == self.root}
-            return {"已核实存活": live, "代次冲突（已复用）": conflicts, "仅同组": group - live - conflicts}
-        return live or any(row["pgid"] == self.root for row in rows.values())
+            return {"已核实存活": live, "代次冲突（已复用）": conflicts, "等待确认退出": pending,
+                    "仅同组": group - live - conflicts - pending}
+        return live or pending or any(row["pgid"] == self.root for row in rows.values())
 
 
 def acp_outsiders(active):
@@ -462,7 +466,7 @@ def recheck_unverified(record, checking, members, lost):
         for pid, row in recorded[len(members):]:
             validate_generation(pid, row)
 
-    rows, _ = acp_snapshot(members)
+    rows, _ = acp_snapshot()
     live = {pid for pid, row in recorded if pid in rows and rows[pid]["start"] == row["start"]}
     groups = {row["pgid"] for _, row in recorded} & {row["pgid"] for row in rows.values()}
     if live or groups:
