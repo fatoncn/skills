@@ -2860,8 +2860,20 @@ EOF
   done
   [ "$any" -eq 1 ] || echo "（没有本机制下的会话记录；历史轮次用 list 看）"
   echo "状态: RUNNING 在跑（主用时从本轮派发、即 request 写入账本起算，QUEUED→RUNNING 不归零）| WAITING 执行者在等编排者回答（foreman questions / answer）| CHECKING 自动 check 中 | DONE 结束（看 rc）| QUEUED 在常驻执行体队列里等上一轮 | ENGINE_DOWN 执行器不可用（404 / 5xx / 额度 / 登录）→ 告知用户 | THREAD_BUSY 线程被桌面端占着 → 关掉再续，急就 release 后 run --role <角色> --thread <新名> 另起 | DEAD 进程消失且无完成标记=按失败处理"
-  local hd hid; for hd in "$ISSUES_DIR"/*/hold-*; do [ -e "$hd/bridge.pid" ] && hold_alive "$hd" || continue; hid="$(basename "$(dirname "$hd")")"; echo "HOLD   $hid  线程「$(basename "$hd" | sed 's/^hold-//')」由常驻执行体占着（pid $(cat "$hd/bridge.pid" 2>/dev/null || echo '?')；桌面端此时打不开它；foreman release $hid 释放）"; done
-  echo "本机 codex 线程在跑: $(active_codex_runs) / 上限 $(concurrency_limit) | claude: $(active_claude_runs) / 上限 $(claude_concurrency_limit) | antigravity: $(active_antigravity_runs) / 上限 $(antigravity_limit_display 2>&1 | tail -1)"
+  local hd hid codex claude agy dirs=()
+  for hid in "${ids[@]}"; do
+    dirs+=("$ISSUES_DIR/$hid")
+    for hd in "$ISSUES_DIR/$hid"/hold-*; do
+      [ -e "$hd/bridge.pid" ] && hold_alive "$hd" || continue
+      echo "HOLD   $hid  线程「${hd##*/hold-}」由常驻执行体占着（pid $(cat "$hd/bridge.pid" 2>/dev/null || echo '?')；桌面端此时打不开它；foreman release $hid 释放）"
+    done
+  done
+  if [ "$#" -gt 0 ]; then
+    read -r codex claude agy <<< "$(python3 "$SKILL_DIR/scripts/active_counts.py" "$FOREMAN_ROOT/projects" "${dirs[@]}")"
+  else
+    codex="$(active_codex_runs)"; claude="$(active_claude_runs)"; agy="$(active_antigravity_runs)"
+  fi
+  echo "本机 codex 线程在跑: $codex / 上限 $(concurrency_limit) | claude: $claude / 上限 $(claude_concurrency_limit) | antigravity: $agy / 上限 $(antigravity_limit_display 2>&1 | tail -1)"
 }
 
 wait_rc_reason() {

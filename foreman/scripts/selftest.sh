@@ -337,6 +337,13 @@ if [ -n "$req" ]; then
   printf '%s' "$release_pid" > "$rd/hold-release-test/bridge.pid"
   cp "$req" "$rd/hold-release-test/queue/run-88.request.json"; printf '%s' "$release_pid" > "$rd/run-88.pid"
   printf 'release-test' > "$rd/run-88.thread"; : > "$rd/run-88.argv"
+  start_fixture_hold "$rd/../other/hold-other"; other_pid=$fixture_pid
+  single_status="$("$F" status 1)"
+  if grep -q '^HOLD   1 .*release-test' <<< "$single_status" && ! grep -q '^HOLD   other ' <<< "$single_status"; then
+    ok "单票 status 只列本票 HOLD"
+  else bad "单票 status 的 HOLD 范围"; fi
+  kill "$other_pid"; wait "$other_pid" 2>/dev/null || true
+  rm -rf "$rd/../other"
   expect_grep "release 丢弃排队轮次" "已丢弃 run #88" "$F" release 1 --thread release-test
   [ "$(cat "$rd/run-88.rc" 2>/dev/null)" = 130 ] && ! kill -0 "$release_pid" 2>/dev/null && ok "release TERM 超时后 KILL 且轮次可读为 CANCELLED" || bad "release 强杀 / CANCELLED 状态"
   expect_grep "status 展示统一 CANCELLED 状态" "run#88.*CANCELLED.*release" "$F" status 1
