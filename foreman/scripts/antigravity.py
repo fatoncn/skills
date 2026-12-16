@@ -150,11 +150,13 @@ def reserve_slot(prefix, stack, limit, ref=None, snapshot=False, stop=None, expe
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if expected is not None and active != expected:
             return None
+        # 所有旧账本共享一次池锁内的采样预算，避免阻塞活桥发布和释放。
+        check_until = time.monotonic() + 1
         for other, old in pending:
             with open(other, "r+") as probe:
                 fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                recheck_acp(old, active)
-        if recheck_acp(record, active) or pending:
+                recheck_acp(old, active, stop, check_until)
+        if recheck_acp(record, active, stop, check_until) or pending:
             return None  # 复查期间其他桥可能被强杀，重新核对活槽和外来进程
         if stack is None:  # shell 预检不占用启动中的名额
             return None, record, active, None
@@ -187,14 +189,14 @@ def take_launch_lock(path: str, stop: threading.Event, cap=None) -> int | None:
             time.sleep(0.1)
 
 
-def live_agy_processes(members=None, roots=()) -> list[str]:
+def live_agy_processes(members=None, roots=(), stop=None, deadline=None) -> list[str]:
     """仅豁免父链可追到登记根或已核实 ACP 成员的进程。查询失败按未开跑处理。"""
     registered = {}
     pattern = os.environ.get("FOREMAN_AGY_PROCESS_PATTERN") if SELFTEST else None
     rx = re.compile(pattern or PROCESS_PATTERN)
     # 只认可执行文件路径（comm），不认整条命令行：别的进程只是在参数里提到这个路径不算 agy
     if members:
-        rows, _ = acp_snapshot()  # 同一张快照校验代次、身份和父链，允许已托管给 PID 1 的成员
+        rows, _ = acp_snapshot(stop=stop, deadline=deadline)  # 同一张快照校验代次、身份和父链，允许已托管给 PID 1 的成员
         for a in roots:
             root = str(a["agy_pid"])
             if root in rows and rows[root] != a["members"][root]:
@@ -207,7 +209,10 @@ def live_agy_processes(members=None, roots=()) -> list[str]:
                 registered[int(pid)] = int(cur["ppid"])
         entries = ((pid, r["ppid"], r["comm"]) for pid, r in rows.items())
     else:
-        out = subprocess.run(["ps", "-axo", "pid=,ppid=,comm="], capture_output=True, text=True, timeout=10, check=True).stdout
+        timeout = min(10, deadline - time.monotonic()) if deadline is not None else 10
+        if timeout <= 0 or (stop and stop.is_set()):
+            raise TimeoutError("ps budget")
+        out = subprocess.run(["ps", "-axo", "pid=,ppid=,comm="], capture_output=True, text=True, timeout=timeout, check=True).stdout
         entries = (line.split(None, 2) for line in out.splitlines())
     parent, found = {}, []
     for fields in entries:
@@ -286,30 +291,42 @@ def acp_processes(timeout=PS_TIMEOUT):
     return rows
 
 
-def sample_processes(family):
-    # 只有读取进程表可重试。身份冲突、账本写入和发布失败仍立即失核。
-    deadline, delay = time.monotonic() + PS_WINDOW, .1
+def sample_processes(family, stop=None, deadline=None):
+    # 只有读取进程表可重试。停止后回收仍需一次新快照核实身份，但不再退避重试。
+    end = time.monotonic() + PS_WINDOW
+    if deadline is not None:
+        end = min(end, deadline)
+    delay, retries = .1, 0
     while True:
         started = time.monotonic()
+        remaining = end - started
+        if remaining <= 0:
+            raise TimeoutError("ps budget")
         try:
             try:
-                return acp_processes(timeout=min(PS_TIMEOUT, max(.001, deadline - started)))
+                return acp_processes(timeout=min(PS_TIMEOUT, remaining))
             finally:
-                if family is not None and time.monotonic() - started > .5:
-                    family.slow += 1
+                elapsed = time.monotonic() - started
+                if family is not None:
+                    family.slow += elapsed > .5
+                    family.trace("ps", ms=round(elapsed * 1000, 2), retries=retries)
         except (subprocess.TimeoutExpired, subprocess.CalledProcessError, ValueError):
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
+            pause = min(delay, end - time.monotonic())
+            if pause <= 0 or (stop is not None and stop.is_set()):
                 raise
-            time.sleep(min(delay, remaining))
-            if time.monotonic() >= deadline:
+            if stop is None:
+                time.sleep(pause)
+            elif stop.wait(pause):
+                raise
+            if time.monotonic() >= end:
                 raise
             delay = min(1, delay * 2)
+            retries += 1
 
 
-def acp_snapshot(family=None):
+def acp_snapshot(family=None, stop=None, deadline=None):
     # stat 随调度变化，只用于诊断，不参与身份比较或触发账本写入。
-    rows = {pid: row.copy() for pid, row in sample_processes(family).items()}
+    rows = {pid: row.copy() for pid, row in sample_processes(family, stop, deadline).items()}
     states = {pid: row.pop("stat", None) for pid, row in rows.items()}
     return rows, states
 
@@ -332,6 +349,10 @@ def descendants(rows, parents, excluded=()):
 class ACPFamily:
     lost, emit, slow, phase = None, None, 0, "initial"
 
+    def trace(self, event, **detail):
+        if SELFTEST and self.emit and os.getenv("FOREMAN_TEST_ACP_TRACE"):
+            self.emit("test_timing", event=event, at=time.monotonic(), **detail)
+
     def lose(self, path, **detail):
         self.unverified = True
         if self.lost is None:
@@ -343,6 +364,7 @@ class ACPFamily:
         self.publish = publish
         self.parents = None
         self.readonly = False
+        self.stop = self.deadline = None
         self.path, self.root, self.members = path, root, members
         self.unverified, self.bridge_pid = False, os.getpid()
 
@@ -386,7 +408,7 @@ class ACPFamily:
     def _sample(self, sig, state):
         self.source, started = "exception", time.monotonic()
         try:
-            rows, states = acp_snapshot(self)
+            rows, states = acp_snapshot(self, self.stop, self.deadline)
         finally:
             self.elapsed = time.monotonic() - started
         before = self.members.copy()
@@ -456,12 +478,12 @@ class ACPFamily:
         return live or pending or any(row["pgid"] == self.root for row in rows.values())
 
 
-def acp_outsiders(active):
+def acp_outsiders(active, stop=None, deadline=None):
     roots = [a for a in active if a.get("members")]
-    return live_agy_processes(members={p: r for a in roots for p, r in a["members"].items()}, roots=roots)
+    return live_agy_processes(members={p: r for a in roots for p, r in a["members"].items()}, roots=roots, stop=stop, deadline=deadline)
 
 
-def recheck_unverified(record, checking, book):
+def recheck_unverified(record, checking, book, stop, deadline):
     members, lost = book["members"], book.get("lost")
     # 同一 PID 可能记录过不同代次或进程组，不能用新快照覆盖旧身份。
     recorded = list(members.items())  # validate 已确认包含 root
@@ -479,7 +501,7 @@ def recheck_unverified(record, checking, book):
         for pid, row in recorded[len(members):]:
             validate_generation(pid, row)
 
-    rows, _ = acp_snapshot()
+    rows, _ = acp_snapshot(stop=stop, deadline=deadline)
     live = {pid for pid, row in recorded if pid in rows and rows[pid]["start"] == row["start"]}
     # 只从账本成员沿父链拓展，不能从失核诊断里的系统祖先进程认领后代。
     new = descendants(rows, live & members.keys())
@@ -509,7 +531,7 @@ def recheck_unverified(record, checking, book):
     return True
 
 
-def recheck_acp(record, active):
+def recheck_acp(record, active, stop=None, deadline=None):
     checking = record.with_suffix(".checking")
     if checking.exists():
         raise RuntimeError(f"ACP 清理账本已封存，请人工核对 {checking}")
@@ -523,7 +545,7 @@ def recheck_acp(record, active):
                         or set(old) - {"state", "bridge_pid", "members"}):
                     raise ValueError
                 record.rename(checking)
-                if acp_outsiders(active):
+                if acp_outsiders(active, stop, deadline):
                     checking.rename(record)
                     raise RuntimeError(f"外来 agy，ACP 清理未核清 {record}")
                 checking.unlink()
@@ -532,10 +554,11 @@ def recheck_acp(record, active):
             family.validate(old["bridge_pid"])
             if old["state"] == "unverified":
                 record.rename(checking)
-                return recheck_unverified(record, checking, old)
+                return recheck_unverified(record, checking, old, stop, deadline)
             if old["state"] not in ("tracking", "residual") or old.get("lost") is not None:
                 raise ValueError
             family.path = record.rename(checking)  # 先持久封住旧快照，写入失败或桥退出都不能自动放行
+            family.stop, family.deadline = stop, deadline
             groups = family.sample(state="residual")
             if groups is None or family.unverified:
                 raise ValueError
@@ -564,7 +587,7 @@ def reserve_acp(prefix, stack, limit=1, ref=None, stop=None, deadline=None, req=
             continue
         # 首次发布前让持启动锁的桥判外来。ps 期间持有者变化则重新过槽锁和清理门禁。
         defer = any(not a.get("members") for a in active)
-        others = not defer and acp_outsiders(active)
+        others = not defer and acp_outsiders(active, stop, deadline)
         result = reserve_slot(prefix, None if others else stack, limit, ref, stop=stop, expected=active)
         if result is None:
             continue
@@ -576,39 +599,60 @@ def reserve_acp(prefix, stack, limit=1, ref=None, stop=None, deadline=None, req=
 async def reap_acp(client, family, proc, reader, stop):
     from antigravity_acp import ProtocolError
     scale = float(os.getenv("FOREMAN_TEST_ACP_SCALE", "1")) if SELFTEST else 1
-    start = stop.when or time.monotonic()
+    start = stop.when if stop.when is not None else time.monotonic()
+    family.stop = stop
+    family.trace("reap_start")
+
+    async def pause(interval):
+        # 阶段尾部若已不够再读一帧，等下一阶段用新预算核实，避免人为制造超时。
+        remaining = max(0, family.deadline - time.monotonic())
+        if remaining < interval + max(.12, 2 * family.elapsed):
+            interval = remaining
+        await asyncio.sleep(interval)
+
     forced = False
     if client.abort_answer or any(method == "session/prompt" for method, _ in client.pending.values()):
         client.cancelling = True
         try:
-            async with asyncio.timeout_at(start + 4 * scale):
+            family.deadline = start + 4 * scale
+            family.trace("cancel")
+            async with asyncio.timeout_at(family.deadline):
                 await client.write(method="session/cancel", params=dict(sessionId=client.sid))
                 if client.abort_answer:
                     await client.send_answer(*client.abort_answer)
                 while client.pending:
                     await client.drain_received()
                     if client.pending:
+                        if time.monotonic() >= family.deadline:
+                            raise TimeoutError
                         family.sample()
-                        await asyncio.sleep(.05)
+                        await pause(.05)
                 client.terminal = True
         except (OSError, ProtocolError) as exc:
             client.emit("cancel_error", reason=type(exc).__name__)
         until = min(start + 7 * scale, time.monotonic() + 3 * scale)
+        family.deadline = until
+        family.trace("drain")
         while not reader.done() and time.monotonic() < until:
             try:
                 async with asyncio.timeout_at(until):
                     await client.drain_received()
             except (OSError, ProtocolError) as exc:
                 client.emit("cancel_error", reason=type(exc).__name__)
-            family.sample()
-            await asyncio.sleep(.05)
+            if time.monotonic() < until:
+                family.sample()
+                await pause(.05)
     proc.stdin.close()
     closed = min(start + 7 * scale, time.monotonic())
+    live = None
     for sig, seconds in ((None, 3), (signal.SIGTERM, 13), (signal.SIGKILL, 15)):
+        family.deadline = closed + seconds * scale
+        family.trace(sig.name if sig else "closed")
         if sig:
             forced = True
             client.emit("reap", signal=sig.name)
-        while True:
+        while time.monotonic() < family.deadline:
+            sent_kill = sig == signal.SIGKILL
             live = family.sample(sig)
             if live is not None:
                 sig = None
@@ -619,9 +663,10 @@ async def reap_acp(client, family, proc, reader, stop):
                     family.path.unlink()
                 await client.drain_received()
                 return forced
-            if time.monotonic() >= closed + seconds * scale:
-                break
-            await asyncio.sleep(.08)
+            if sent_kill:  # KILL 后尽快读回，不能凭发过信号就清账
+                await asyncio.sleep(0)
+            else:
+                await pause(.08)
     family.save("residual" if live else "unverified")
     return True
 
@@ -686,7 +731,9 @@ async def run_acp(req, stem, jsonl, stderr_path, stack, stop):
         reader = asyncio.create_task(client.read())
         info["agy_pid"] = proc.pid
         family = ACPFamily(record, str(proc.pid), {}, publish)
+        family.stop = stop
         family.emit = client.emit
+        family.trace("start")
         family.sample()
         family.phase = "loop"
         require(not family.unverified, "tracking_interrupted")
@@ -724,6 +771,7 @@ async def run_acp(req, stem, jsonl, stderr_path, stack, stop):
             try:
                 reaping.touch()
                 forced = await reap_acp(client, family, proc, reader, stop)
+                family.trace("reap_done")
             except Exception as exc:
                 proc.stdin.close()
                 if family.path.exists():

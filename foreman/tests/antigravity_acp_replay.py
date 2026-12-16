@@ -1,6 +1,7 @@
 """agy 1.5.30 精简帧。直接运行做测试，acp 参数启动 stdio 替身。"""
 import asyncio
 import contextlib
+from functools import wraps
 import errno
 import io
 import json
@@ -11,7 +12,7 @@ import signal
 import subprocess
 import sys
 import time
-from unittest.mock import patch
+from unittest.mock import AsyncMock, Mock, patch
 import tempfile
 import threading
 import unittest
@@ -602,6 +603,24 @@ class Replay(unittest.IsolatedAsyncioTestCase):
         return out.getvalue()
 
 
+def trace_on_failure(test):
+    @wraps(test)
+    def run(self):
+        self.env["FOREMAN_TEST_ACP_TRACE"] = "1"
+        try:
+            test(self)
+        except Exception as exc:
+            for path in self.d.glob("*.log"):
+                for line in path.read_text().splitlines():
+                    with contextlib.suppress(ValueError):
+                        event = json.loads(line)
+                        if event.get("acp") == "test_timing":
+                            exc.add_note(f"{path.name} {event['at']:.3f} {event['event']} "
+                                         f"ms={event.get('ms')} retries={event.get('retries')}")
+            raise
+    return run
+
+
 class Lifecycle(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -685,6 +704,7 @@ class Lifecycle(unittest.TestCase):
         fd = bridge.take_launch_lock(str(prefix) + ".pool", threading.Event())
         threading.Timer(1.3, os.close, (fd,)).start()
 
+    @trace_on_failure
     def test_cancel_pool(self):
         reap = bridge.reap_acp
         async def late_child(client, family, proc, reader, stop):
@@ -1031,6 +1051,7 @@ class Lifecycle(unittest.TestCase):
         self.check("foreign", 3)
         self.assertIn("外来", self.summary["reason"])
 
+    @trace_on_failure
     def test_cancel(self):
         for release in (True, False):
             proc = self.launch("hold", concurrency=1, timeout=10 if release else 1)
@@ -1046,6 +1067,7 @@ class Lifecycle(unittest.TestCase):
             self.assertEqual([e["choice"] for e in events if "choice" in e], ["cancel", "cancelled"])
             self.assertEqual([e["status"] for e in events if e.get("acp") == "late_tool"], ["failed"])
 
+    @trace_on_failure
     def test_orphan(self):
         events = self.check("orphan", 1)
         self.assertEqual(self.summary["failure_phase"], "cleanup")
@@ -1171,6 +1193,71 @@ class Lifecycle(unittest.TestCase):
             self.assertEqual([{k: e[k] for k in book["lost"]} for e in events if e.get("acp") == "tracking_lost"], [book["lost"]])
             self.assertEqual((book["state"], book["lost"]["path"], book["lost"]["phase"]), ("unverified", path, "tool"))
             self.assertIn("cancelled", [e.get("stopReason") for e in events])
+
+    def test_reap_budget(self):
+        async def run(cancel):
+            clock = 0.
+            points = []
+            stop = threading.Event()
+            stop.when = None
+            def advance(seconds):
+                nonlocal clock
+                clock += seconds
+            async def sleep(seconds):
+                advance(seconds)
+            def timeout(timeout):
+                self.assertGreater(timeout, 0)
+                self.assertLessEqual(timeout, 5)
+                advance(timeout)
+                raise subprocess.TimeoutExpired("ps", timeout)
+            def emit(kind, **data):
+                if kind == "reap":
+                    points.append((data["signal"], clock))
+            path = self.d / "slot.acp-cleanup.json"
+            family = bridge.ACPFamily(path, "100", {})
+            client = Mock(abort_answer=None, pending={1: ("session/prompt", None)} if cancel else {},
+                          emit=emit, write=AsyncMock(), drain_received=AsyncMock())
+            proc, reader = Mock(returncode=None), Mock()
+            reader.done.return_value = False
+            with patch.object(time, "monotonic", lambda: clock), patch.object(asyncio, "sleep", sleep), \
+                    patch.object(stop, "wait", side_effect=advance), patch.object(bridge, "SELFTEST", False), \
+                    patch.object(bridge, "acp_processes", side_effect=timeout), patch.object(os, "kill") as kill:
+                self.assertTrue(await bridge.reap_acp(client, family, proc, reader, stop))
+                kill.assert_not_called()
+            offset = 7 if cancel else 0
+            self.assertEqual(points, [("SIGTERM", offset + 3), ("SIGKILL", offset + 13)])
+            self.assertEqual(clock, offset + 15)
+            self.assertLess(clock, 25)
+            self.assertEqual(mail.load(path)["state"], "unverified")
+        for cancel in (False, True):
+            asyncio.run(run(cancel))
+
+    def test_stop_and_pool_budget(self):
+        stop = threading.Event()
+        def interrupted(timeout):
+            stop.set()
+            raise subprocess.TimeoutExpired("ps", timeout)
+        with patch.object(bridge, "acp_processes", side_effect=interrupted) as ps:
+            with self.assertRaises(subprocess.TimeoutExpired):
+                bridge.sample_processes(None, stop, time.monotonic() + 30)
+            self.assertEqual(ps.call_count, 1)
+
+        root = dict(ppid="99", pgid="100", uid="501", start="Wed Dec 16 15:06:26 2026", comm="agy")
+        book = dict(state="unverified", bridge_pid=99, root="100", members={"100": root})
+        for slot in ("slot", "slot.1"):
+            mail.write_json(self.d / (slot + ".acp-cleanup.json"), book)
+        clock = 0.
+        def snapshot(timeout):
+            nonlocal clock
+            if not clock:
+                clock += .75
+                return {}
+            clock += timeout
+            raise subprocess.TimeoutExpired("ps", timeout)
+        with patch.object(time, "monotonic", lambda: clock), patch.object(bridge, "acp_processes", side_effect=snapshot):
+            with self.assertRaisesRegex(RuntimeError, "人工核对.*checking"):
+                bridge.reserve_slot(self.req["slot_prefix"], None, 1)
+            self.assertEqual(clock, 1.)
 
     def test_ps_retries(self):
         root = dict(ppid=str(os.getpid()), pgid="100", start="Wed Dec 16 15:06:26 2026", comm="agy", uid="501")
