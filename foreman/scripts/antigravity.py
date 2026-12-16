@@ -190,7 +190,7 @@ def live_agy_processes(members=None, roots=()) -> list[str]:
     rx = re.compile(pattern or PROCESS_PATTERN)
     # 只认可执行文件路径（comm），不认整条命令行：别的进程只是在参数里提到这个路径不算 agy
     if members:
-        rows = acp_processes()  # 同一张快照校验代次、身份和父链，允许已托管给 PID 1 的成员
+        rows, _ = acp_snapshot(members)  # 同一张快照校验代次、身份和父链，允许已托管给 PID 1 的成员
         for a in roots:
             root = str(a["agy_pid"])
             if root in rows and rows[root] != a["members"][root]:
@@ -274,11 +274,25 @@ def acp_processes():
         pid, parent, group, uid, state, *rest = line.split(None, 10)
         if len(rest) < 5:
             raise ValueError("missing lstart")
-        if not state.startswith("Z"):
-            rows[pid] = dict(ppid=parent, pgid=group, uid=uid, start=" ".join(rest[:5]), comm=rest[5] if len(rest) > 5 else "")
+        if not state.startswith("Z") and "E" not in state:
+            rows[pid] = dict(ppid=parent, pgid=group, uid=uid, stat=state, start=" ".join(rest[:5]), comm=rest[5] if len(rest) > 5 else "")
     if str(os.getpid()) not in rows:
         raise ValueError("incomplete process table")
     return rows
+
+
+def acp_snapshot(members):
+    # stat 随调度变化，只用于诊断，不参与身份比较或触发账本写入。
+    rows = {pid: row.copy() for pid, row in acp_processes().items()}
+    states = {pid: row.pop("stat", None) for pid, row in rows.items()}
+    for pid in members.keys() & rows.keys():
+        old, cur = members[pid], rows[pid]
+        # Darwin ps 退出窗口可能先丢失命令路径，尚未带 E。括号本身不能证明退出。
+        if (old["ppid"] != "1" and cur["ppid"] == "1" and cur["comm"] != old["comm"]
+                and re.fullmatch(r"\([^()]+\)", cur["comm"])
+                and all(old[k] == cur[k] for k in ("start", "uid", "pgid"))):
+            del rows[pid]
+    return rows, states
 
 
 class ACPFamily:
@@ -336,7 +350,7 @@ class ACPFamily:
     def _sample(self, sig, state):
         self.source, started = "exception", time.monotonic()
         try:
-            rows = acp_processes()
+            rows, states = acp_snapshot(self.members)
         finally:
             self.elapsed = time.monotonic() - started
             self.slow += self.elapsed > .5
@@ -360,7 +374,7 @@ class ACPFamily:
             if (old["uid"] != cur["uid"] or cur["ppid"] not in (old["ppid"], "1")
                     or cur["pgid"] not in (old["pgid"], pid)
                     or (cur["comm"] != old["comm"] and (cur["ppid"] == "1" or cur["pgid"] != old["pgid"]))):
-                self.lose("conflict", pid=pid, old=old, new=cur)
+                self.lose("conflict", pid=pid, old=old, new=dict(cur, stat=states[pid]))
                 conflicts.add(pid)
                 continue
             live.add(pid)
@@ -373,7 +387,7 @@ class ACPFamily:
             chain = {}
             for pid in detached:
                 while pid in rows and pid not in chain:
-                    chain[pid] = rows[pid]
+                    chain[pid] = dict(rows[pid], stat=states[pid])
                     pid = rows[pid]["ppid"]
             self.lose("detached", detached=sorted(detached), ancestors=chain)
             conflicts.update(detached)

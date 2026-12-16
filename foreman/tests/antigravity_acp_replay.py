@@ -1099,6 +1099,32 @@ class Lifecycle(unittest.TestCase):
         self.assertIn("rc=143", (self.d / "rewrite.last.md").read_text())
         self.assertNotIn("rc=143", out.read_text())
 
+    def test_exiting(self):
+        # #44 两次 conflict 的身份字段。旧事件没有 stat，用不带 E 的状态回放。
+        for pid, parent, group, second, comm, after in (
+            ("75785", "74977", "75785", "34", "/opt/homebrew/Cellar/node@24/24.16.0/bin/node", "(node)"),
+            ("71291", "71215", "71215", "26", ".venv/bin/python3", "(python3.12)"),
+        ):
+            start = f"Wed Dec 16 15:06:{second} 2026"
+            old = dict(ppid=parent, pgid=group, uid="501", start=start, comm=comm)
+            for stat, name, pgid, conflict in (("S", after, group, False), ("?E", "other", group, False),
+                                               ("Z+", "other", group, False), ("R", "other", group, True),
+                                               ("S", after, "42", True)):
+                family = bridge.ACPFamily(self.d / "ledger.json", group, {pid: old})
+                events = []
+                family.emit = lambda event, **data: events.append((event, data))
+                table = f"{os.getpid()} 1 9 501 S {start} bridge\n{pid} 1 {pgid} 501 {stat} {start} {name}"
+                with patch.object(subprocess, "run") as ps, patch.object(os, "kill") as kill:
+                    ps.return_value.stdout = table
+                    self.assertEqual(family.sample(signal.SIGTERM), conflict and pgid == group)
+                    kill.assert_not_called()
+                self.assertEqual(family.unverified, conflict)
+                if conflict:
+                    self.assertEqual(events, [("tracking_lost", family.lost)])
+                    self.assertEqual((family.lost["path"], family.lost["new"]["stat"]), ("conflict", stat))
+                else:
+                    self.assertEqual(events, [])
+
     def test_tracking_lost(self):
         sample = bridge.ACPFamily._sample
         def inject(f, sig, state):
