@@ -745,7 +745,7 @@ class Lifecycle(unittest.TestCase):
                     bridge.reserve_acp(prefix, None, 3)
             with patch.object(bridge, "acp_processes", return_value={"100": dict(row, ppid="1")}):
                 bridge.reserve_acp(prefix, None, 3)  # live-S2 根先退出，桥仍持锁
-            def lost():
+            def lost(timeout):
                 record.write_text('{"state":"unverified"}')
                 stack.close()
                 return {"101": row}
@@ -1131,7 +1131,8 @@ class Lifecycle(unittest.TestCase):
             if f.phase != "tool": return sample(f, sig, state)
             rows = bridge.acp_processes()
             rows[f.root].update(change)
-            with patch.object(bridge, "acp_processes", side_effect=error, return_value=rows), patch.object(f, "publish", side_effect=OSError("publish")):
+            with patch.object(bridge, "PS_WINDOW", .05), patch.object(bridge, "acp_processes", side_effect=error, return_value=rows), \
+                    patch.object(f, "publish", side_effect=OSError("publish")):
                 return sample(f, sig, state)
         for path, error, change in (("exception", subprocess.TimeoutExpired("ps", 1), {}), ("exception", ValueError("missing lstart"), {}),
                                     ("conflict", None, dict(uid="other")), ("detached", None, dict(pgid="42", comm="new")), ("publish", None, dict(comm="new"))):
@@ -1143,13 +1144,50 @@ class Lifecycle(unittest.TestCase):
             self.assertEqual((book["state"], book["lost"]["path"], book["lost"]["phase"]), ("unverified", path, "tool"))
             self.assertIn("cancelled", [e.get("stopReason") for e in events])
 
+    def test_ps_retries(self):
+        root = dict(ppid=str(os.getpid()), pgid="100", start="Wed Dec 16 15:06:26 2026", comm="agy", uid="501")
+        path = self.d / "slot.acp-cleanup.json"
+        for phase in ("loop", "reap", "persistent"):
+            family = bridge.ACPFamily(path, "100", {"100": root})
+            family.phase = phase
+            clock = 0
+            def advance(seconds):
+                nonlocal clock
+                clock += seconds
+            def attempt(timeout):
+                if phase != "persistent" and ps.call_count == 2:
+                    return {"100": root} if phase == "loop" else {}
+                self.assertFalse(family.unverified)
+                self.assertLessEqual(timeout, 5)
+                advance(timeout)
+                raise subprocess.TimeoutExpired("ps", timeout)
+            with patch.object(time, "monotonic", lambda: clock), patch.object(time, "sleep", advance), \
+                    patch.object(bridge, "acp_processes", side_effect=attempt) as ps:
+                result = family.sample()
+            if phase == "persistent":
+                self.assertIsNone(result)
+                self.assertEqual(clock, 30)
+                self.assertEqual(family.lost["error"], "TimeoutExpired")
+                self.assertEqual(family.slow, ps.call_count)
+                self.assertEqual(mail.load(path)["state"], "unverified")
+            else:
+                self.assertEqual(result, {"100"} if phase == "loop" else False)
+                self.assertEqual((ps.call_count, family.slow, family.unverified), (2, 1, False))
+
+        table = f"{os.getpid()} 1 9 501 S {root['start']} bridge"
+        with patch.object(subprocess, "run", side_effect=[subprocess.CalledProcessError(1, "ps"),
+                subprocess.CompletedProcess([], 0, table + "\n100 1"), subprocess.CompletedProcess([], 0, table)]):
+            self.assertTrue(bridge.recheck_acp(path, []))
+            self.assertFalse(path.exists())
+
     def test_tracking_gap(self):
         table = bridge.acp_processes
-        def snapshot():
-            if ps.call_count == 2:
-                raise subprocess.TimeoutExpired("ps", 1)
-            return table() if ps.call_count == 1 else {"58172": dict(ppid="1", pgid="58172", comm="python")}
-        with patch.dict(os.environ, self.env, ACP_CASE="ok"), patch.object(bridge, "SELFTEST", True), patch.object(bridge, "acp_processes", side_effect=snapshot) as ps:
+        def snapshot(timeout):
+            if ps.call_count in (2, 3):
+                raise subprocess.TimeoutExpired("ps", timeout)
+            return table()
+        with patch.dict(os.environ, self.env, ACP_CASE="ok"), patch.object(bridge, "SELFTEST", True), \
+                patch.object(bridge, "PS_WINDOW", .2), patch.object(bridge, "acp_processes", side_effect=snapshot) as ps:
             self.assertEqual(bridge.run_bridge(self.request("gap")), 1)
         path = self.d / "slot.acp-cleanup.json"
         book = mail.load(path)
@@ -1189,7 +1227,7 @@ class Lifecycle(unittest.TestCase):
                 fd, _, _, info = bridge.reserve_slot(prefix, held, 3, "busy")
                 bridge.write_slot(fd, **dict(info, bridge_pid=100, agy_pid=101, members={"101":dict(root, ppid="100", pgid="101")}))
                 mail.write_json(path, tracking)
-                def drop_bridge():
+                def drop_bridge(timeout):
                     bridge.fcntl.flock(fd, bridge.fcntl.LOCK_UN)
                     return {}
                 ps.side_effect, foreign.side_effect = drop_bridge, [[], ["orphan"]]
@@ -1229,7 +1267,7 @@ class Lifecycle(unittest.TestCase):
         changed = dict(child, pgid="102", start="Wed Dec 16 15:06:27 2026")
         old = dict(state="unverified", root="100", bridge_pid=99, members={"100": root, "101": child},
                    lost=dict(path="conflict", pid="101", old=child, new=changed))
-        def sample():
+        def sample(timeout):
             self.assertTrue(checking.exists())
             self.assertFalse(path.exists())
             return rows

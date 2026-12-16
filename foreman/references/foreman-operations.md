@@ -245,10 +245,14 @@ HEAD 已进入 `origin/<base>` 时一律按「无新提交」判断，跳过 PR 
 - 偶发进程跟踪失核时保守结束（rc 1），在轮次 JSONL 的 `tracking_lost` 事件查诊断。启动后等待池锁没有时限，可能延迟回收。
 - 同一时间仅接一张表、一道题。封口后的 steer 需随下次 `run` 提交。拒绝 `--closeout`，请另开 codex 线程收尾。
 
-**清理账本的人工核对（由用户操作）**
+**清理账本的自动复查与人工核对**
 
-1. 桥被强杀后，下次派发会复查残留。若报清理未核清或已封存，先暂停派发，按报错路径查看 `.acp-cleanup.json`（含 `unverified` 或只读封存）或 `.acp-cleanup.checking`。不要删除或改权限重试。
-2. 用 `LC_ALL=C TZ=UTC ps -axww -o pid,ppid,pgid,uid,stat,lstart,comm` 查 `bridge_pid`、`root` 和 `members` 中的 PID 是否存活。对根进程和成员逐一比对 UTC 启动时间、用户、命令、父进程和进程组，检查是否还有相关后代。`bridge_pid` 只是编号，桥的身份须结合请求文件路径、轮次记录等独立证据核实。PID 可能复用，**不要对身份不符或无法核实的 PID 发信号**。
+下次派发会自动复查残留。对 `unverified` 账本，先改名为 `.checking`，再按 PID 和 UTC 启动时间核对根进程、成员和 `lost` 中记录的进程。PID 已复用算原进程退出，但登记过的进程组内也必须没有存活进程。全部通过后将原账本移到 `$FOREMAN_HOME/acp-cleanup-archive/<UTC年月日-时分-随机串>/`（默认在 `~/.foreman/` 下），输出 `auto_archived` 日志，自动放行。
+
+正在退出的进程和僵尸不再触发失核。跟踪、回收和复查时，`ps` 超时、非零退出或输出不完整会退避重试，单次最多 5 秒，每次采样总窗口 30 秒。轮次结束时 `slow_ps` 汇总超过 0.5 秒的采样尝试，含重试。
+
+1. 仅当提示仍有存活成员或进程组，或账本损坏、已封存等导致无法核实时，由用户人工核对。先暂停派发，按报错路径查看 `.acp-cleanup.json`（含 `unverified` 或只读封存）或 `.acp-cleanup.checking`。不要删除或改权限重试。
+2. 用 `LC_ALL=C TZ=UTC ps -axww -o pid,ppid,pgid,uid,stat,lstart,comm` 查 `bridge_pid`、`root`、`members` 和 `lost` 中的 PID 是否存活。对根进程和成员逐一比对 UTC 启动时间、用户、命令、父进程和进程组，检查是否还有相关后代。`bridge_pid` 只是编号，桥的身份须结合请求文件路径、轮次记录等独立证据核实。PID 可能复用，**不要对身份不符或无法核实的 PID 发信号**。
 3. 若仍有本轮进程或归属不明，保留账本，继续核查。确认该轮桥和相关进程均已退出、无残留后，把报错所指账本移到槽位目录外另存，再尝试派发。不要直接删账本。
 
 ## 边界与成本

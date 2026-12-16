@@ -20,6 +20,8 @@ import time
 from datetime import datetime, timezone
 
 SLOT_MAX = 3
+PS_TIMEOUT = 5
+PS_WINDOW = 30
 LAUNCH_WAIT = 15  # 启动锁持有上限：等 session 事件的最长时间
 LAUNCH_LOCK_CAP = 120  # 排队等启动锁的上限
 AUTH_RX = re.compile(r"Authentication required|authentication (?:timed out|failed)|Please sign in|UNAUTHENTICATED", re.I)
@@ -264,26 +266,48 @@ def verify_and_term(request_path: str, pid: int, send: bool) -> int:
         return 2
 
 
-def acp_processes():
+def acp_processes(timeout=PS_TIMEOUT):
     """只读可执行名，不取 argv。固定区域与时区，让跨轮 lstart 可比较。"""
     out = subprocess.run(["ps", "-axww", "-o", "pid=,ppid=,pgid=,uid=,stat=,lstart=,comm="],
                          env=dict(os.environ, LC_ALL="C", TZ="UTC"), capture_output=True, text=True,
-                         errors="replace", timeout=1, check=True).stdout
+                         errors="replace", timeout=timeout, check=True).stdout
     rows = {}
     for line in out.splitlines():
         pid, parent, group, uid, state, *rest = line.split(None, 10)
-        if len(rest) < 5:
-            raise ValueError("missing lstart")
-        if not state.startswith("Z") and "E" not in state:
-            rows[pid] = dict(ppid=parent, pgid=group, uid=uid, stat=state, start=" ".join(rest[:5]), comm=rest[5] if len(rest) > 5 else "")
+        if state.startswith("Z") or "E" in state:
+            continue
+        if len(rest) != 6 or not all(v.isdecimal() for v in (pid, parent, group, uid)):
+            raise ValueError("incomplete process row")
+        rows[pid] = dict(ppid=parent, pgid=group, uid=uid, stat=state, start=" ".join(rest[:5]), comm=rest[5])
     if str(os.getpid()) not in rows:
         raise ValueError("incomplete process table")
     return rows
 
 
-def acp_snapshot(members):
+def sample_processes(family):
+    # 只有读取进程表可重试。身份冲突、账本写入和发布失败仍立即失核。
+    deadline, delay = time.monotonic() + PS_WINDOW, .1
+    while True:
+        started = time.monotonic()
+        try:
+            try:
+                return acp_processes(timeout=min(PS_TIMEOUT, max(.001, deadline - started)))
+            finally:
+                if family is not None and time.monotonic() - started > .5:
+                    family.slow += 1
+        except (subprocess.TimeoutExpired, subprocess.CalledProcessError, ValueError):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise
+            time.sleep(min(delay, remaining))
+            if time.monotonic() >= deadline:
+                raise
+            delay = min(1, delay * 2)
+
+
+def acp_snapshot(members, family=None):
     # stat 随调度变化，只用于诊断，不参与身份比较或触发账本写入。
-    rows = {pid: row.copy() for pid, row in acp_processes().items()}
+    rows = {pid: row.copy() for pid, row in sample_processes(family).items()}
     states = {pid: row.pop("stat", None) for pid, row in rows.items()}
     for pid in members.keys() & rows.keys():
         old, cur = members[pid], rows[pid]
@@ -356,10 +380,9 @@ class ACPFamily:
     def _sample(self, sig, state):
         self.source, started = "exception", time.monotonic()
         try:
-            rows, states = acp_snapshot(self.members)
+            rows, states = acp_snapshot(self.members, self)
         finally:
             self.elapsed = time.monotonic() - started
-            self.slow += self.elapsed > .5
         before = self.members.copy()
         if not before:
             root = rows[self.root]
