@@ -36,11 +36,13 @@ def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
-def write_json(path: pathlib.Path, value: object) -> None:
+def write_json(path: pathlib.Path, value: object, *, readonly=False) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=path.name + ".", dir=path.parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            if readonly:
+                os.fchmod(fh.fileno(), 0o400)  # 原子替换前封存，避免短暂恢复可写
             json.dump(value, fh, ensure_ascii=False, indent=2)
             fh.write("\n")
         os.replace(tmp, path)
@@ -320,6 +322,13 @@ def validate_generation(pid, row):
         raise ValueError
 
 
+def descendants(rows, parents, excluded=()):
+    live = set(parents)
+    while new := {p for p, row in rows.items() if row["ppid"] in live and p not in excluded} - live:
+        live.update(new)
+    return {pid: rows[pid] for pid in live - parents}
+
+
 class ACPFamily:
     lost, emit, slow, phase = None, None, 0, "initial"
 
@@ -333,6 +342,7 @@ class ACPFamily:
     def __init__(self, path, root, members, publish=None):
         self.publish = publish
         self.parents = None
+        self.readonly = False
         self.path, self.root, self.members = path, root, members
         self.unverified, self.bridge_pid = False, os.getpid()
 
@@ -352,12 +362,14 @@ class ACPFamily:
 
     def save(self, state):
         try:
-            write_json(self.path, dict(state="unverified" if self.unverified else state, bridge_pid=self.bridge_pid, root=self.root, members=self.members, lost=self.lost))
+            write_json(self.path, dict(state="unverified" if self.unverified else state, bridge_pid=self.bridge_pid, root=self.root, members=self.members, lost=self.lost),
+                       readonly=self.readonly)
         except OSError:
             if self.path.suffix != ".checking":
                 try:
                     self.path = self.path.rename(self.path.with_suffix(".checking"))
                 except OSError:
+                    self.readonly = True
                     self.path.chmod(0o400)  # 改名失败时封存旧快照，禁止自动复查
             raise
 
@@ -421,9 +433,9 @@ class ACPFamily:
                     pid = rows[pid]["ppid"]
             self.lose("detached", detached=sorted(detached), ancestors=chain)
             conflicts.update(detached)
-        while new := {p for p, row in rows.items() if row["ppid"] in live} - live - conflicts:
-            self.members.update({p: rows[p] for p in new})
-            live.update(new)
+        new = descendants(rows, live, conflicts)
+        self.members.update(new)
+        live.update(new)
         # 账本保留认领时的父链，单独记录上一帧实际 PPID。
         self.parents = {pid: rows[pid]["ppid"] for pid in live | pending}
         if self.members != before or conflicts:
@@ -449,7 +461,8 @@ def acp_outsiders(active):
     return live_agy_processes(members={p: r for a in roots for p, r in a["members"].items()}, roots=roots)
 
 
-def recheck_unverified(record, checking, members, lost):
+def recheck_unverified(record, checking, book):
+    members, lost = book["members"], book.get("lost")
     # 同一 PID 可能记录过不同代次或进程组，不能用新快照覆盖旧身份。
     recorded = list(members.items())  # validate 已确认包含 root
     if lost is not None:
@@ -468,11 +481,24 @@ def recheck_unverified(record, checking, members, lost):
 
     rows, _ = acp_snapshot()
     live = {pid for pid, row in recorded if pid in rows and rows[pid]["start"] == row["start"]}
-    groups = {row["pgid"] for _, row in recorded} & {row["pgid"] for row in rows.values()}
+    # 只从账本成员沿父链拓展，不能从失核诊断里的系统祖先进程认领后代。
+    new = descendants(rows, live & members.keys())
+    if new:
+        if new.keys() & members.keys():
+            raise ValueError  # 不覆盖已复用 PID 的旧代次和进程组
+        members.update(new)
+        write_json(checking, book)
+        live.update(new)
+        recorded.extend(new.items())
+    pgids = {row["pgid"] for _, row in recorded}
+    grouped = {pid: row["pgid"] for pid, row in rows.items() if row["pgid"] in pgids}
+    groups = set(grouped.values())
+    others = grouped.keys() - live
     if live or groups:
         checking.rename(record)
         raise RuntimeError(f"ACP 清理未核清，存活成员 {len(live)} 个 PID {', '.join(sorted(live)) or '无'}，"
-                           f"存活进程组 {', '.join(sorted(groups)) or '无'}，请人工核对 {record}")
+                           f"存活进程组 {', '.join(sorted(groups)) or '无'}，"
+                           f"仅同组 PID {', '.join(sorted(others)) or '无'}，请人工核对 {record}")
 
     archive = record.parent / "acp-cleanup-archive"
     archive.mkdir(mode=0o700, exist_ok=True)
@@ -506,7 +532,7 @@ def recheck_acp(record, active):
             family.validate(old["bridge_pid"])
             if old["state"] == "unverified":
                 record.rename(checking)
-                return recheck_unverified(record, checking, family.members, old.get("lost"))
+                return recheck_unverified(record, checking, old)
             if old["state"] not in ("tracking", "residual") or old.get("lost") is not None:
                 raise ValueError
             family.path = record.rename(checking)  # 先持久封住旧快照，写入失败或桥退出都不能自动放行

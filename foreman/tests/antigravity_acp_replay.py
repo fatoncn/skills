@@ -1264,6 +1264,7 @@ class Lifecycle(unittest.TestCase):
                 self.assertFalse(foreign.call_args.kwargs["roots"])
 
     def test_tracking_enospc(self):
+        self.enterContext(patch.object(bridge, "live_agy_processes", return_value=[]))
         root = dict(ppid=str(os.getpid()), pgid="55887", uid="501", comm="agy", start="Mon Dec 14 13:24:59 2026")
         child = dict(root, ppid="55887", pgid="58172", comm="Python")
         for fail in (False, True):
@@ -1279,6 +1280,12 @@ class Lifecycle(unittest.TestCase):
                     family.sample()  # T:83
                 if fail:
                     self.assertEqual(path.stat().st_mode & 0o777, 0o400)
+                    family.save("unverified")  # 写盘恢复也不能解除只读封存
+                    self.assertIn("58172", mail.load(path)["members"])
+                    self.assertEqual(path.stat().st_mode & 0o777, 0o400)
+                    ps.return_value = {}
+                    with self.assertRaisesRegex(RuntimeError, "人工核对"):
+                        bridge.recheck_acp(path, [])
                 else:
                     path = path.with_suffix(".checking")
                 ps.return_value = {"58172":dict(child, ppid="1")}
@@ -1303,7 +1310,7 @@ class Lifecycle(unittest.TestCase):
             for rows, detail in (
                 ({"100": root, "101": child}, "2 个 PID 100, 101，存活进程组 100, 101"),
                 ({"101": dict(changed, pgid="900")}, "1 个 PID 101，存活进程组 无"),
-                ({"200": child, "201": changed}, "0 个 PID 无，存活进程组 101, 102"),
+                ({"200": child, "201": changed}, "0 个 PID 无，存活进程组 101, 102，仅同组 PID 200, 201"),
                 ({"101": dict(child, ppid="1", comm="(node)")}, "1 个 PID 101，存活进程组 101"),
                 ({"101": dict(child, pgid="900", start="Wed Dec 16 15:06:28 2026")}, None),
                 ({}, None),
@@ -1344,6 +1351,30 @@ class Lifecycle(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "已封存"):
                 bridge.recheck_acp(path, [])
 
+    def test_unverified_descendants(self):
+        path = self.d / "slot.acp-cleanup.json"
+        root = dict(ppid="99", pgid="66846", uid="501", start="Wed Dec 16 15:06:26 2026", comm="agy")
+        parent = dict(root, ppid="66846", comm="node")
+        child = dict(parent, ppid="74977", pgid="75785")
+        book = dict(state="unverified", root="66846", bridge_pid=99, members={"66846": root, "74977": parent},
+                    lost=dict(path="exception", error="TimeoutExpired"))
+        mail.write_json(path, book)
+        with patch.object(bridge, "acp_processes") as ps:
+            ps.return_value = {"74977": parent, "75785": child}
+            with self.assertRaisesRegex(RuntimeError, "2 个 PID 74977, 75785"):
+                bridge.recheck_acp(path, [])
+            self.assertEqual(mail.load(path)["members"]["75785"], child)
+            ps.return_value = {"75785": dict(child, ppid="1")}
+            with self.assertRaisesRegex(RuntimeError, "1 个 PID 75785，存活进程组 75785"):
+                bridge.recheck_acp(path, [])
+            self.assertEqual(mail.load(path)["lost"], book["lost"])
+            mail.write_json(path, book)
+            ps.return_value = {"74977": parent, "75785": child}
+            with patch.object(bridge, "write_json", side_effect=OSError(errno.ENOSPC, "ledger")):
+                with self.assertRaisesRegex(RuntimeError, "人工核对.*checking"):
+                    bridge.recheck_acp(path, [])
+            self.assertTrue(path.with_suffix(".checking").exists())
+
     def test_recheck(self):
         root = dict(ppid=str(os.getpid()), pgid="55887", uid="501", comm="agy", start="Mon Dec 7 16:00:00 2026")
         child = dict(root, ppid="55887", pgid="58172", comm="python")
@@ -1352,7 +1383,7 @@ class Lifecycle(unittest.TestCase):
         def blocked():
             with self.assertRaisesRegex(RuntimeError, "人工核对"), contextlib.ExitStack() as stack:
                 bridge.reserve_acp(prefix, stack)
-        with patch.object(bridge, "acp_processes") as ps:
+        with patch.object(bridge, "live_agy_processes", return_value=[]), patch.object(bridge, "acp_processes") as ps:
             for fail in (False, True):
                 bridge.ACPFamily(path, "55887", {"55887": root}).save("residual")  # T:81
                 ps.return_value = {"55887": dict(root, ppid="1"), "58172": child}  # T:83
