@@ -1,5 +1,9 @@
 # foreman 版本记录
 
+## 1.5.59 — 2026-12-16
+
+- 反重力试行：implement、mechanical 默认走 agy，复审走 codex，12-23 复盘。
+
 ## 1.5.58 — 2026-12-16
 
 - **升级前先排空在跑的 agy 轮次**。反重力 `run` 和独立 `review` 统一走 ACP，删除 print 派发、启动重试和两个实验开关。并发按 `[engines.antigravity] concurrency`（1–3，默认 1）。

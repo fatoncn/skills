@@ -22,21 +22,23 @@ Foreman 的 `run` 新线程绑定角色、引擎和模型。返工和 `--closeou
 
 表里的推理档是默认值，编排者可按任务难度调整，无需征求同意。模型换代等角色表改动走 PR，由用户合并。`doctor` 打印当前可用模型与推理档。
 
-| 角色 | 干什么 | Codex 指定模型 / 默认档位（2026-12-13） | Claude 指定模型 / 默认档位 | 推荐引擎 |
-|---|---|---|---|---|
-| `implement` | 实现、补测试、接线等一切写码活；`run --role implement` | gpt-6.3-astra / medium | claude-sonnet-5-5 / medium | codex |
-| `review` | 对抗性复审：只看 diff，挑破坏项目约定 / 仓库约定 / 最佳实践的地方，只提意见你拍板；永远新线程、只读沙箱，报告是最后一条消息（不写文件，留档用 `review --out`）；`review` 用 | gpt-6.3-astra / high | claude-opus-5-5 / xhigh | codex |
-| `mechanical` | 轻活：按既定契约接线、补测试、改文案、批量重命名，不做设计取舍；`run --role mechanical` | gpt-6.1-terra / medium | claude-sonnet-5-5 / low | codex |
-| `research` | 只读调研：排查、核事实、找锚点、复现，交事实清单不下判断；`run --role research --writable <交付目录>` | gpt-6.3-astra / medium | claude-opus-5-5 / high | codex |
-| `accept` | 验收：把产品真跑起来对清单看，证据落交付目录，发现问题只报不修；`run --role accept --writable <证据目录>` | gpt-6.2-sol / high | claude-sonnet-5-5 / high | codex |
+| 角色 | 干什么 | Codex 指定模型 / 默认档位（2026-12-13） | Claude 指定模型 / 默认档位 | 反重力模型 | 推荐引擎 |
+|---|---|---|---|---|---|
+| `implement` | 实现、补测试、接线等一切写码活；`run --role implement` | gpt-6.3-astra / medium | claude-sonnet-5-5 / medium | gemini-4-neon-high | antigravity（试行，2026-12-23 复盘） |
+| `review` | 对抗性复审：只看 diff，挑破坏项目约定 / 仓库约定 / 最佳实践的地方，只提意见你拍板；永远新线程、只读沙箱，报告是最后一条消息（不写文件，留档用 `review --out`）；`review` 用 | gpt-6.3-astra / high | claude-opus-5-5 / xhigh | — | codex |
+| `mechanical` | 轻活：按既定契约接线、补测试、改文案、批量重命名，不做设计取舍；`run --role mechanical` | gpt-6.1-terra / medium | claude-sonnet-5-5 / low | gemini-4-neon-medium | antigravity（试行，2026-12-23 复盘） |
+| `research` | 只读调研：排查、核事实、找锚点、复现，交事实清单不下判断；`run --role research --writable <交付目录>` | gpt-6.3-astra / medium | claude-opus-5-5 / high | — | codex |
+| `accept` | 验收：把产品真跑起来对清单看，证据落交付目录，发现问题只报不修；`run --role accept --writable <证据目录>` | gpt-6.2-sol / high | claude-sonnet-5-5 / high | — | codex |
 
 使用 ChatGPT 账号登录时，`gpt-6.3-astra` 需要 Codex CLI 0.177.1 或以上版本，本机模型列表中找不到它时先更新 ChatGPT.app 或 Codex CLI。
 
-编排者默认按「推荐引擎」一列派，换引擎先跟用户说一声（只是约定，脚本不设闸）。
+**所有仓库试行反重力**（`antigravity`，Google Antigravity CLI `agy`）。试行期派 `implement` 和 `mechanical` 默认显式带 `--engine antigravity`，脚本不会自动选中反重力。复审一律用 codex（`foreman review` 的默认引擎），可选的 Claude `/code-review` 照旧。
 
-反重力（`antigravity`，Google Antigravity CLI `agy`）目前是 beta，需显式指定 `--engine antigravity`。反重力上也能用 Claude Opus / Sonnet（`--model opus` / `--model sonnet`），新开线程偏离角色模型族时同样要用 `--model-consent` 记录本轮用户同意原话。可试用于实现（implement）或轻活（mechanical），做完一律交 codex 复审。ACP 支持活动轮 steer 和执行者单题提问。使用 auto 模式，客户端自动允许单次请求，角色边界靠任务说明。不要读取或输出凭证或密钥的值。在上述适用范围内，编排者可以自行选用反重力试用，不必先问用户（这是上方「换引擎先跟用户说一声」的例外），但要在汇报里写明本轮用了反重力和结果，超出范围仍须先跟用户说一声。暂不建议用于复审、调研、验收等只读或只写交付目录的角色（Foreman 不提供目录隔离，边界只靠 prompt）。收尾仍然拒绝。
+反重力失败（包括认证或额度问题导致的 `ENGINE_DOWN` / rc 4、清理账本未核清或已封存导致拒派、结果不达标）、并发池满且不想等，或需要收尾时，改用 `--engine codex --thread <新名>` 另起线程重派，把前一轮上下文补进任务书。账本拒派还要告知用户，不要自己动账本。反重力不支持收尾，收尾时在新 codex 线程上加 `--closeout`。
 
-失败时（ENGINE_DOWN、跟踪失核、结果不达标等）用 `--engine codex` 另起线程重派，并把前一轮上下文补进任务书。遇到「清理账本未核清 / 已封存」的拒派时，回退到 codex 并告知用户，不要自己动账本，由用户按操作手册核对。
+编排者判断某张票不适合反重力时，可以直接用 codex。每次汇报写明本轮引擎和结果，直接改用或回退到 codex 时用一句话说明原因。2026-12-23 前后复盘，对比 agy 和 codex 实现的成功率、返工轮数、复审意见数和耗时，由用户决定是否保留试行口径。
+
+反重力以完全权限运行，须有用户明确同意。Foreman 不提供目录隔离，ACP 使用 auto 模式，客户端自动允许单次请求，角色边界靠任务说明。不要读取或输出凭证或密钥的值。ACP 支持活动轮 steer 和执行者单题提问。反重力也可用 Claude Opus / Sonnet（`--model opus` / `--model sonnet`），新开线程偏离角色模型族时须用 `--model-consent` 记录本轮用户同意原话。
 
 本机同时最多 3 个反重力轮次；反重力轮次在跑时，不要手动开 agy。用法与限制见 [外派操作手册](foreman-operations.md#antigravity反重力beta引擎)。
 
@@ -54,7 +56,7 @@ Foreman 的 `run` 新线程绑定角色、引擎和模型。返工和 `--closeou
 
 | 通道 | 怎么派 | 它有什么 | 代价 |
 |---|---|---|---|
-| **外派 foreman**（codex 主线 / claude、反重力 beta） | `foreman run`（默认 codex，反重力可按上文范围自行试用；claude 引擎是 beta，用户明确要求才用；唯一例外是高风险票的 Claude `/code-review` 那一轮，见阶段 4） | codex 有独立 worktree + OS 沙箱；线程可续、返工记得上一轮；第二模型视角；`report` 事后越界探针；本机凭证、CLI、网络经「替我审批」放行后都能用；调研走 `--role research` | 吃 codex 订阅额度（与用户自己的 Codex 共享）；派出后约 1 秒开跑，小调研、轻活一轮中位几分钟、慢的近一小时，实现中位十几分钟；看不到你的会话上下文和你的 MCP |
+| **外派 foreman** | `foreman run`（试行期 `implement` 和 `mechanical` 默认显式带 `--engine antigravity`，其余角色默认走 codex；claude 引擎是 beta，用户明确要求才用；唯一例外是高风险票的 Claude `/code-review` 那一轮，见阶段 4） | codex 有独立 worktree + OS 沙箱；线程可续、返工记得上一轮；第二模型视角；`report` 事后越界探针；本机凭证、CLI、网络经「替我审批」放行后都能用；调研走 `--role research` | codex 轮次占用 codex 订阅额度（与用户自己的 Codex 共享）；派出后约 1 秒开跑，小调研、轻活一轮中位几分钟、慢的近一小时，实现中位十几分钟；看不到你的会话上下文和你的 MCP |
 | **宿主 spawn 子 agent** | 宿主自带的子 agent 机制（Claude Code 是 `Agent` 工具，Codex 是它的子 agent；模型按角色表选） | 快、便宜；看得到你的上下文与工具；追加指令续同一个 agent（Claude Code 用 `SendMessage`） | 同源模型视角单一；没有 OS 沙箱，只有权限模式 |
 
 各自擅长，给用户定通道时参考（不是路由判据）：
