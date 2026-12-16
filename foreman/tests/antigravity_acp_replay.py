@@ -616,7 +616,7 @@ def trace_on_failure(test):
                         event = json.loads(line)
                         if event.get("acp") == "test_timing":
                             exc.add_note(f"{path.name} {event['at']:.3f} {event['event']} "
-                                         f"ms={event.get('ms')} retries={event.get('retries')}")
+                                         f"ms={event.get('ms')} failed={event.get('failed')}")
             raise
     return run
 
@@ -1181,7 +1181,7 @@ class Lifecycle(unittest.TestCase):
             if f.phase != "tool": return sample(f, sig, state)
             rows = bridge.acp_processes()
             rows[f.root].update(change)
-            with patch.object(bridge, "PS_WINDOW", .05), patch.object(bridge, "acp_processes", side_effect=error, return_value=rows), \
+            with patch.object(bridge, "PS_WINDOW", 0), patch.object(bridge, "acp_processes", side_effect=error, return_value=rows), \
                     patch.object(f, "publish", side_effect=OSError("publish")):
                 return sample(f, sig, state)
         for path, error, change in (("exception", subprocess.TimeoutExpired("ps", 1), {}), ("exception", ValueError("missing lstart"), {}),
@@ -1194,8 +1194,79 @@ class Lifecycle(unittest.TestCase):
             self.assertEqual((book["state"], book["lost"]["path"], book["lost"]["phase"]), ("unverified", path, "tool"))
             self.assertIn("cancelled", [e.get("stopReason") for e in events])
 
+    async def timed_run(self, count=0, cost=.06, exit_at=2.93):
+        # 仅替换启动握手、传输、时钟和 ps，实际消费队列并经过回收、交付、写 rc。
+        clock = 0.
+        stop = threading.Event()
+        stop.when = None
+        stem = self.d / f"timed-{count}-{cost}"
+        proc = Mock(pid=100, returncode=None, stdout=asyncio.StreamReader())
+        root = dict(ppid=str(os.getpid()), pgid="100", uid="501", start="Wed Dec 16 15:06:26 2026", comm="agy")
+        async def start(client, req, ref):
+            client.sid, client.phase = "s", "session/prompt"
+            client.emit("session")
+        async def write(client, method, **msg):
+            if method != "session/prompt":
+                return
+            def update(**data):
+                client.enqueue(dict(jsonrpc="2.0", method="session/update", params=dict(sessionId="s", update=data)))
+            for i in range(count):
+                update(sessionUpdate="tool_call", toolCallId=str(i), status="in_progress", name="run_command")
+            if not count:
+                update(sessionUpdate="agent_message_chunk", messageId="m", content=dict(type="text", text="## STATUS"))
+                client.enqueue(dict(jsonrpc="2.0", id=msg["id"], result=dict(stopReason="end_turn")))
+        async def sleep(seconds):
+            nonlocal clock
+            clock += seconds
+            await tick(0)
+        def sample(timeout):
+            nonlocal clock
+            if count and ps.call_count > 1:
+                if not stop.is_set():
+                    stop.when = clock
+                    stop.set()
+                clock += timeout
+                raise subprocess.TimeoutExpired("ps", timeout)
+            if proc.stdin.close.called:
+                clock += min(cost, timeout)
+                if timeout < cost:
+                    raise subprocess.TimeoutExpired("ps", timeout)
+                if clock >= exit_at:
+                    proc.returncode = 0
+                    return {}
+            return {"100": root}
+        tick = asyncio.sleep
+        if not count:
+            proc.stdin.close.side_effect = proc.stdout.feed_eof
+        req = dict(self.req, slot_prefix=str(stem)+".slot", last_path=str(stem)+".last", out_path=str(self.d/"absent/out"))
+        with contextlib.ExitStack() as stack, patch.object(time, "monotonic", lambda: clock), \
+                patch.object(asyncio, "sleep", sleep), patch.object(ACPClient, "start", start), patch.object(ACPClient, "write", write), \
+                patch("antigravity_acp.open_acp", return_value=proc), patch.object(bridge, "live_agy_processes", return_value=[]), \
+                patch.object(bridge, "acp_processes", side_effect=sample) as ps, patch.object(os, "kill") as kill, \
+                patch.object(bridge, "SELFTEST", True), patch.dict(os.environ, FOREMAN_TEST_ACP_TRACE="1", FOREMAN_TEST_ACP_SCALE="1"):
+            rc = await bridge.run_acp(req, stem, Path(str(stem)+".log"), Path(str(stem)+".stderr"), stack, stop)
+            kill.assert_not_called()
+        self.assertEqual(Path(str(stem)+".rc").read_text(), str(rc))
+        events = list(map(json.loads, Path(str(stem)+".log").read_text().splitlines()))
+        self.assertEqual(sum(e.get("acp") == "tool" for e in events), count)
+        return events[-1]["_foreman"], next(e["at"] for e in events if e.get("event") == "reap_start"), clock
+
+    def test_stop_queue(self):
+        for count in (1, 2, 5):
+            with self.subTest(count=count):
+                summary, entered, finished = asyncio.run(self.timed_run(count))
+                self.assertEqual((summary["rc"], entered, finished), (143, 2, 22))
+                self.assertTrue(summary["cleanup_unverified"])
+
+    def test_natural_exit_delivery(self):
+        for cost, exit_at in ((.06, 2.93), (.2, 2.85), (.8, 1.9)):
+            with self.subTest(cost=cost):
+                summary, _, _ = asyncio.run(self.timed_run(cost=cost, exit_at=exit_at))
+                self.assertEqual((summary["failure_phase"], summary["phase"]), ("delivery", "session/prompt"))
+                self.assertEqual(summary["reason"], "out_copy_failed")
+
     def test_reap_budget(self):
-        async def run(cancel):
+        async def run(cancel, fast=False):
             clock = 0.
             points = []
             stop = threading.Event()
@@ -1207,7 +1278,10 @@ class Lifecycle(unittest.TestCase):
                 advance(seconds)
             def timeout(timeout):
                 self.assertGreater(timeout, 0)
-                self.assertLessEqual(timeout, 5)
+                self.assertLessEqual(timeout, 2)
+                if fast:
+                    advance(min(timeout, .01))
+                    raise subprocess.CalledProcessError(1, "ps")
                 advance(timeout)
                 raise subprocess.TimeoutExpired("ps", timeout)
             def emit(kind, **data):
@@ -1220,10 +1294,12 @@ class Lifecycle(unittest.TestCase):
             proc, reader = Mock(returncode=None), Mock()
             reader.done.return_value = False
             with patch.object(time, "monotonic", lambda: clock), patch.object(asyncio, "sleep", sleep), \
-                    patch.object(stop, "wait", side_effect=advance), patch.object(bridge, "SELFTEST", False), \
-                    patch.object(bridge, "acp_processes", side_effect=timeout), patch.object(os, "kill") as kill:
-                self.assertTrue(await bridge.reap_acp(client, family, proc, reader, stop))
+                    patch.object(bridge, "write_json", wraps=bridge.write_json) as save, patch.object(bridge, "SELFTEST", False), \
+                    patch.object(bridge, "acp_processes", side_effect=timeout) as ps, patch.object(os, "kill") as kill:
+                self.assertFalse(await bridge.reap_acp(client, family, proc, reader, stop))
                 kill.assert_not_called()
+                save.assert_called_once()
+                self.assertLess(ps.call_count, 180)
             offset = 7 if cancel else 0
             self.assertEqual(points, [("SIGTERM", offset + 3), ("SIGKILL", offset + 13)])
             self.assertEqual(clock, offset + 15)
@@ -1231,17 +1307,9 @@ class Lifecycle(unittest.TestCase):
             self.assertEqual(mail.load(path)["state"], "unverified")
         for cancel in (False, True):
             asyncio.run(run(cancel))
+        asyncio.run(run(False, fast=True))
 
-    def test_stop_and_pool_budget(self):
-        stop = threading.Event()
-        def interrupted(timeout):
-            stop.set()
-            raise subprocess.TimeoutExpired("ps", timeout)
-        with patch.object(bridge, "acp_processes", side_effect=interrupted) as ps:
-            with self.assertRaises(subprocess.TimeoutExpired):
-                bridge.sample_processes(None, stop, time.monotonic() + 30)
-            self.assertEqual(ps.call_count, 1)
-
+    def test_pool_budget(self):
         root = dict(ppid="99", pgid="100", uid="501", start="Wed Dec 16 15:06:26 2026", comm="agy")
         book = dict(state="unverified", bridge_pid=99, root="100", members={"100": root})
         for slot in ("slot", "slot.1"):
@@ -1259,50 +1327,40 @@ class Lifecycle(unittest.TestCase):
                 bridge.reserve_slot(self.req["slot_prefix"], None, 1)
             self.assertEqual(clock, 1.)
 
-    def test_ps_retries(self):
+    def test_ps_unknown(self):
         root = dict(ppid=str(os.getpid()), pgid="100", start="Wed Dec 16 15:06:26 2026", comm="agy", uid="501")
         path = self.d / "slot.acp-cleanup.json"
-        for phase in ("loop", "reap", "persistent"):
-            family = bridge.ACPFamily(path, "100", {"100": root})
-            family.phase = phase
-            clock = 0
-            def advance(seconds):
-                nonlocal clock
-                clock += seconds
-            def attempt(timeout):
-                if phase != "persistent" and ps.call_count == 2:
-                    return {"100": root} if phase == "loop" else {}
-                self.assertFalse(family.unverified)
-                self.assertLessEqual(timeout, 5)
-                advance(timeout)
-                raise subprocess.TimeoutExpired("ps", timeout)
-            with patch.object(time, "monotonic", lambda: clock), patch.object(time, "sleep", advance), \
-                    patch.object(bridge, "acp_processes", side_effect=attempt) as ps:
-                result = family.sample()
-            if phase == "persistent":
-                self.assertIsNone(result)
-                self.assertEqual(clock, 30)
-                self.assertEqual(family.lost["error"], "TimeoutExpired")
-                self.assertEqual(family.slow, ps.call_count)
-                self.assertEqual(mail.load(path)["state"], "unverified")
-            else:
-                self.assertEqual(result, {"100"} if phase == "loop" else False)
-                self.assertEqual((ps.call_count, family.slow, family.unverified), (2, 1, False))
-
-        table = f"{os.getpid()} 1 9 501 S {root['start']} bridge"
-        with patch.object(subprocess, "run", side_effect=[subprocess.CalledProcessError(1, "ps"),
-                subprocess.CompletedProcess([], 0, table + "\n100 1"), subprocess.CompletedProcess([], 0, table)]):
+        family = bridge.ACPFamily(path, "100", {"100": root})
+        error = subprocess.TimeoutExpired("ps", 2)
+        with patch.object(time, "monotonic", return_value=0) as clock, patch.object(os, "kill") as kill, \
+                patch.object(bridge, "acp_processes", side_effect=[error, {"100": root}, error,
+                    subprocess.CalledProcessError(1, "ps"), ValueError("missing lstart")]) as ps:
+            self.assertIsNone(family.sample(signal.SIGTERM))
+            ps.assert_called_once_with(timeout=2)
+            self.assertEqual(family.members, {"100": root})
+            self.assertEqual(family.sample(), {"100"})
+            clock.return_value = 29
+            self.assertIsNone(family.sample())
+            clock.return_value = 58
+            self.assertIsNone(family.sample())
+            self.assertFalse(family.unverified or path.exists())
+            clock.return_value = 59
+            self.assertIsNone(family.sample())
+            self.assertEqual(family.lost["error"], "ValueError")
+            self.assertEqual(mail.load(path)["state"], "unverified")
+            kill.assert_not_called()
+        with patch.object(bridge, "acp_processes", return_value={}):
             self.assertTrue(bridge.recheck_acp(path, []))
             self.assertFalse(path.exists())
 
     def test_tracking_gap(self):
         table = bridge.acp_processes
         def snapshot(timeout):
-            if ps.call_count in (2, 3):
+            if 2 <= ps.call_count <= 5:
                 raise subprocess.TimeoutExpired("ps", timeout)
             return table()
         with patch.dict(os.environ, self.env, ACP_CASE="ok"), patch.object(bridge, "SELFTEST", True), \
-                patch.object(bridge, "PS_WINDOW", .2), patch.object(bridge, "acp_processes", side_effect=snapshot) as ps:
+                patch.object(bridge, "PS_WINDOW", .05), patch.object(bridge, "acp_processes", side_effect=snapshot) as ps:
             self.assertEqual(bridge.run_bridge(self.request("gap")), 1)
         path = self.d / "slot.acp-cleanup.json"
         book = mail.load(path)
