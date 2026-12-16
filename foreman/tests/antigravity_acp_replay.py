@@ -842,10 +842,14 @@ class Lifecycle(unittest.TestCase):
         self.assertIn("--from-queue", self.cli("steer", "--from-queue", "1", rc=1))
         proc = self.launch("run-1", timeout=30)
         self.addCleanup(proc.__exit__, None, None, None)
+        def current_question():
+            try:
+                return (self.d / "run-1.questions.json").read_text()
+            except FileNotFoundError:  # 上题归档与下题发布之间没有当前文件
+                return ""
         for i, value in enumerate(("MUL", "CINNAMON-130", "--cancel", "VIOLET"), 1):
             qid = f"run-1.{i}.q1"
-            question = self.d / "run-1.questions.json"
-            self.until(lambda: question.exists() and qid in question.read_text())
+            self.until(lambda: qid in current_question())
             self.assertIn(qid, self.cli("questions"))
             if i == 4:
                 self.cli("steer", "--thread", "implement", "waiting")
