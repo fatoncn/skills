@@ -10,7 +10,7 @@ import signal
 import sys
 import time
 
-from check_state import check_state
+from check_state import check_state, pid_alive
 from codex_appserver import hold_round_alive, read_pid
 
 
@@ -31,7 +31,8 @@ def covered(registry, project, repo, issue, kind, number):
                 except BlockingIOError:
                     pass
                 entry = json.load(file)
-                os.kill(entry["pid"], 0)
+                if entry["pid"] <= 0 or not pid_alive(entry["pid"]):
+                    continue
                 if time.time() - path.stat().st_mtime > entry["ttl"]:
                     continue
                 if entry["project"] not in (None, project):
@@ -56,10 +57,10 @@ def dispatching(directory):
     try:
         with (directory / ".runs.lock").open() as file:
             fcntl.flock(file, fcntl.LOCK_SH | fcntl.LOCK_NB)
-    except BlockingIOError:
-        return True
+    except FileNotFoundError:
+        return False
     except OSError:
-        pass
+        return True  # 锁被占用或暂时无法核实
     return False
 
 
@@ -70,47 +71,61 @@ def state(stem, thread):
         return "DEAD"
     rc = stem.with_suffix(".rc")
     if rc.exists():
-        return None if not read(rc) or check_state(stem) == "CHECKING" else "DONE"
+        code = read(rc)
+        if not code or check_state(stem) == "CHECKING" or dispatching(stem.parent):
+            return None
+        # release 先写 rc=130，再写 cancelled。交给下一次轮询确认。
+        return "RELEASING" if code == "130" else "DONE"
     try:
-        pid = read_pid(stem.with_suffix(".pid"))
-        if pid:
-            os.kill(pid, 0)
-            if stem.name.startswith("run-") and read(stem.with_suffix(".engine"), "codex") == "codex":
-                if not hold_round_alive(stem, thread):
-                    return None if rc.exists() else "DEAD"
-                hold = stem.parent / ("hold-" + thread)
-                if not (hold / "queue" / (stem.name + ".request.json")).exists():
-                    active = json.loads(read(hold / "active.json", "{}")).get("run", "")
-                    if isinstance(active, str) and re.fullmatch(r"run-\d+", active) and int(active[4:]) > int(stem.name[4:]):
-                        return None if rc.exists() else "DEAD"
+        if stem.name.startswith("run-") and read(stem.with_suffix(".engine"), "codex") == "codex":
+            alive = hold_round_alive(stem, thread)
+            hold = stem.parent / ("hold-" + thread)
+            if alive and not (hold / "queue" / (stem.name + ".request.json")).exists():
+                active = json.loads(read(hold / "active.json", "{}")).get("run", "")
+                if isinstance(active, str) and re.fullmatch(r"run-\d+", active):
+                    alive = int(active[4:]) <= int(stem.name[4:])
+        else:
+            pid = read_pid(stem.with_suffix(".pid"))
+            alive = pid and pid_alive(pid)
+        if alive:
             return "WAITING" if stem.with_suffix(".questions.json").exists() else None
-    except json.JSONDecodeError:
-        return None
     except (OSError, ValueError):
-        pass
-    # 派发写 started、pid 和取消标记期间持 runs 锁。收尾也可能刚写 rc 并删 pid。
+        return None
+    # 派发、释放持锁；driver 退出后 worker 也可能仍在复制报告。
     if dispatching(stem.parent) or rc.exists() or stem.with_suffix(".cancelled").exists():
         return None
-    return "DEAD"
+    return "MISSING"
 
 
-MARKER = re.compile(r"((?:run|review)-\d+)\.(started|pid|rc|cancelled|lost|check\.pending|argv)$")
+MARKER = re.compile(r"((?:run|review)-\d+)\.(started|pid|rc|cancelled|lost|check\.rc|check\.pending|argv)$")
 
 
-def discover(projects, project, issues, stamps, known, pending, initial_scan):
+def discover(projects, project, issues, stamps, pending, started_ns):
     roots = [projects / project] if project else projects.glob("*")
+    removed = set(stamps)
     for root in roots:
         for repo in (root / "issues").glob("*"):
             dirs = (repo / i for i in issues) if issues else repo.glob("*")
             for directory in dirs:
                 try:
-                    stamp = directory.stat().st_mtime_ns
-                    if stamps.get(directory) == stamp:
+                    info = directory.stat()
+                    identity = (info.st_dev, info.st_ino)
+                    removed.discard(directory)
+                    old_id, stamp, known = stamps.get(directory, (identity, None, set()))
+                    if old_id != identity:
+                        for stem in known:
+                            pending.pop(stem, None)
+                        known = set()
+                    elif stamp == info.st_mtime_ns:
                         continue
                     names = os.listdir(directory)
-                except OSError:
+                except FileNotFoundError:
+                    removed.add(directory)
                     continue
-                stamps[directory] = stamp
+                except OSError:
+                    removed.discard(directory)
+                    continue
+                stamps[directory] = identity, info.st_mtime_ns, known
                 rounds = {}
                 for name in names:
                     match = MARKER.fullmatch(name)
@@ -121,10 +136,19 @@ def discover(projects, project, issues, stamps, known, pending, initial_scan):
                     if stem in known:
                         continue
                     known.add(stem)
-                    # 跳过历史终态；已写 rc 但 check 未结束的轮次仍须跟踪。
-                    if initial_scan and markers & {"rc", "cancelled", "lost"} and "check.pending" not in markers:
-                        continue
+                    terminal = markers & {"rc", "cancelled", "lost", "check.rc"}
+                    if started_ns is not None and terminal:
+                        try:
+                            latest = max(stem.with_suffix("." + m).stat().st_mtime_ns for m in terminal)
+                            if latest < started_ns and ("check.pending" not in markers or check_state(stem) != "CHECKING"):
+                                continue
+                        except OSError:
+                            pass  # 标记正在交接，保留到状态复核
                     pending[stem] = None
+    for directory in removed:
+        if directory in stamps:
+            for stem in stamps.pop(directory)[2]:
+                pending.pop(stem, None)
 
 
 def watch(home, project, registry, args):
@@ -140,7 +164,8 @@ def watch(home, project, registry, args):
     if options.all_projects:
         project = None
     deadline = time.monotonic() + options.timeout
-    stamps, known, pending = {}, set(), {}
+    started_ns = time.time_ns()
+    stamps, pending = {}, {}
     total = 0
     first = True
     registry.mkdir(parents=True, exist_ok=True)
@@ -150,12 +175,17 @@ def watch(home, project, registry, args):
     try:
         with path.open("w") as file:
             while True:
-                discover(home / "projects", project, issues, stamps, known, pending, first)
+                discover(home / "projects", project, issues, stamps, pending, started_ns if first else None)
                 events = []
                 for stem in list(pending):
                     kind, number = stem.name.split("-")
                     thread = read(stem.with_suffix(".thread"), "implement" if kind == "run" else stem.name)
                     status = state(stem, thread)
+                    if status in ("MISSING", "RELEASING"):
+                        if pending[stem] != status:
+                            pending[stem] = status
+                            continue
+                        status = "DEAD" if status == "MISSING" else "DONE"
                     if status == "WAITING":
                         try:
                             question = stem.with_suffix(".questions.json").stat().st_mtime_ns
@@ -166,8 +196,6 @@ def watch(home, project, registry, args):
                         pending[stem] = question
                     elif status:
                         del pending[stem]
-                        if first:
-                            continue
                     else:
                         pending[stem] = None
                         continue

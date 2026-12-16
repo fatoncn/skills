@@ -99,7 +99,11 @@ PY
   # run-3 没开跑，run-2 有取消标记；最近可用的材料来自 run-1。
   : > "$dir/run-3.argv"; echo 未开跑 > "$dir/run-3.prompt.md"
   : > "$dir/run-2.started"; echo 已取消 > "$dir/run-2.prompt.md"
-  "$F" review dispatch-test --title materials --detach >/dev/null
+  if "$F" review dispatch-test --title materials --detach >"$T/review.out" 2>"$T/review.err" &&
+     grep -q '无人等待.*foreman watch' "$T/review.err" && ! grep -q '无人等待' "$T/review.out" &&
+     tail -1 "$T/review.out" | grep -q '^==> review #3 已在后台启动'; then
+    ok "review --detach 只在 stderr 提醒，stdout 末行不变"
+  else bad "review --detach 提醒或成功末行"; fi
   if cmp -s "$dir/run-1.prompt.md" "$dir/review-3-inputs/REVIEW_BRIEF.md" &&
      cmp -s "$dir/run-1.last.md" "$dir/review-3-inputs/REVIEW_REPORT.md"; then
     ok "review 取材料时跳过已取消和未开跑的轮次"

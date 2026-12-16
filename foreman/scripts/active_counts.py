@@ -1,10 +1,10 @@
-"""指定票的 status：从本用户的 Python 执行体反查候选目录，避免遍历历史票。"""
-import os
+"""指定票的 status：从本用户的执行体和交接中的 worker 反查候选目录，避免遍历历史票。"""
 from pathlib import Path
 import re
 import subprocess
 import sys
 
+from check_state import pid_alive
 from codex_appserver import hold_round_alive, process_argv, read_pid
 
 
@@ -12,18 +12,29 @@ def candidates(projects):
     processes = subprocess.check_output(["ps", "-xww", "-o", "pid=,comm="], text=True)
     for line in processes.splitlines():
         fields = line.split(None, 1)
-        if len(fields) != 2 or "python" not in fields[1].lower():
+        if len(fields) != 2:
             continue
+        comm = Path(fields[1]).name.lower()
+        if "python" not in comm and comm != "bash":
+            continue
+        pid = int(fields[0])
         try:
-            args = process_argv(int(fields[0]))
+            args = process_argv(pid, lengths=(4, 7, 10))
+        except ProcessLookupError:
+            continue
         except OSError:
+            if pid_alive(pid):
+                raise  # 归属不明，不能把任一池的下界当成确定计数
             continue
-        if len(args) != 4:
-            continue
-        script, mode = Path(args[1]).name, args[2]
-        if (script, mode) == ("codex_appserver.py", "serve"):
-            directory = Path(args[3]).parent
-        elif mode == "run" and script in ("codex_appserver.py", "claude_code.py", "antigravity.py"):
+        # --detach 先经 python setsid 包装，再 exec bash，最后发布 driver PID。
+        if len(args) == 10 and args[1] == "-c":
+            args = args[3:]
+        if len(args) == 7 and Path(args[1]).name == "foreman.sh" and args[2] == "__exec":
+            directory = Path(args[4])
+        elif len(args) == 4 and (Path(args[1]).name, args[2]) in {
+            ("codex_appserver.py", "serve"), ("codex_appserver.py", "run"),
+            ("claude_code.py", "run"), ("antigravity.py", "run"),
+        }:
             directory = Path(args[3]).parent
         else:
             continue
@@ -39,6 +50,8 @@ def counts(projects, selected):
     except (OSError, subprocess.SubprocessError):
         return ("?", "?", "?")
     for directory in directories:
+        if not (directory / "meta.json").is_file():
+            continue
         for marker in directory.glob("*.pid"):
             if not re.fullmatch(r"(run|review)-[0-9]+", marker.stem) or marker.with_suffix(".rc").exists():
                 continue
@@ -54,10 +67,13 @@ def counts(projects, selected):
                     thread = marker.with_suffix(".thread")
                     if not hold_round_alive(marker.with_suffix(""), thread.read_text() if thread.exists() else "implement"):
                         continue
-                os.kill(pid, 0)
+                elif not pid_alive(pid):
+                    continue
                 pools[name].add(pid)
-            except (OSError, ValueError):
+            except FileNotFoundError:
                 continue
+            except (OSError, ValueError):
+                return ("?", "?", "?")
     return [len(pool) for pool in pools.values()]
 
 

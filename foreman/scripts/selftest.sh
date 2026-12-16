@@ -358,6 +358,22 @@ expect_grep "经 PATH 上的软链调用（多跳、相对目标）能定位 ski
 # 用两个不同的活 PID 模拟执行体与自动检查，避免 PID 去重掩盖重复计数。
 count_dir="$FOREMAN_HOME/projects/pid-count/issues/test/1"
 mkdir -p "$count_dir"; printf '{}' > "$count_dir/meta.json"
+expect_grep "超时现场报告测试登记" "PR「here」" "$F" here 47
+timeout47_dir="$(dirname "$(find "$FOREMAN_HOME/projects/proj/issues" -path '*/47/meta.json' -print -quit)")"
+# 在 Python driver 接手之前固定 Bash worker，比较两张票和派发预检共用的全量计数。
+printf '%s\n' 'for ((i=0; i<300; i++)); do [ ! -f "$3/go" ] || break; sleep .1; done' > "$T/foreman.sh"
+bash "$T/foreman.sh" __exec "$T/proj/app" "$timeout47_dir" review 1 &
+worker_pid=$!
+printf '%s' "$worker_pid" > "$timeout47_dir/review-1.pid"
+printf claude > "$timeout47_dir/review-1.engine"
+count_all="$("$F" status | tail -1)"
+if grep -q 'claude: 1 /' <<< "$count_all" &&
+   [ "$("$F" status 1 | tail -1)" = "$count_all" ] &&
+   [ "$("$F" status 47 | tail -1)" = "$count_all" ]; then
+  ok "交接中的 Bash worker 在不同票与派发预检计数一致"
+else bad "Bash worker 漏计" "$count_all"; fi
+touch "$timeout47_dir/go"; wait "$worker_pid"
+rm -f "$timeout47_dir/go" "$timeout47_dir/review-1.pid" "$timeout47_dir/review-1.engine"
 start_fixture_hold "$count_dir/hold-implement"; count_run_pid=$fixture_pid
 sleep 300 & count_check_pid=$!
 for count_engine in codex claude; do
@@ -385,8 +401,6 @@ kill "$count_run_pid" "$count_check_pid" 2>/dev/null || true
 wait "$count_run_pid" "$count_check_pid" 2>/dev/null || true
 rm -rf "$FOREMAN_HOME/projects/pid-count"
 expect_grep "status 说明用时从派发起算且交接不归零" "QUEUED→RUNNING 不归零" "$F" status
-expect_grep "超时现场报告测试登记" "PR「here」" "$F" here 47
-timeout47_dir="$(dirname "$(find "$FOREMAN_HOME/projects/proj/issues" -path '*/47/meta.json' -print -quit)")"
 printf '%s\n' '{"_fleet":"thread","threadId":"timeout-test"}' '{"method":"item/started","params":{"item":{"id":"cmd-1","type":"commandExecution","command":"long-running-command"}}}' '{"method":"item/completed","params":{"item":{"id":"msg-1","type":"agentMessage","text":"partial progress"}}}' '{"_fleet":"turn_summary","rc":143,"status":"interrupted","hasFinalText":false}' > "$timeout47_dir/run-1.jsonl"
 : > "$timeout47_dir/run-1.stderr"; : > "$timeout47_dir/run-1.last.md"; printf 143 > "$timeout47_dir/run-1.rc"
 printf 'codex' > "$timeout47_dir/run-1.engine"; printf 'implement' > "$timeout47_dir/run-1.role"; printf 'here' > "$timeout47_dir/run-1.pr"; : > "$timeout47_dir/run-1.argv"
@@ -1391,6 +1405,8 @@ p=pathlib.Path(sys.argv[1]); a=pathlib.Path(str(p)[:-len('.request.json')]+'.arg
 i=a.index(b'--resume'); assert a[i+1]==b'session-replay-001'
 PY2
 
+python3 -B "$SKILL_DIR/tests/watch_selftest.py" && ok "watch 首扫、交接、换代、跨项目、连续提问和权限回放" || bad "watch 标记回放"
+
 # 先挂再派，覆盖从未出现过的轮号；多等一个周期验证不重复。
 expect_rc "watch 独立测试票登记" 0 "$F" here watch-run
 "$F" watch --issue watch-run,watch-test --timeout 15 > "$T/watch.out" &
@@ -1410,8 +1426,11 @@ else bad "watch 终态" "$(cat "$T/watch.out")"; fi
 grep -q '^watch 到期 事件=4' "$T/watch.out" && [ ! -e "$FOREMAN_HOME/listeners/watch-$watch_pid.json" ] &&
   ok "watch 到期总结并注销" || bad "watch 到期或注销"
 printf '{"pid":%s,"project":"proj","issues":[],"targets":null,"ttl":90}' "$$" > "$FOREMAN_HOME/listeners/stale.json"
-env FOREMAN_SELFTEST=1 CLAUDE_BIN="$SKILL_DIR/tests/claude_replay.py" CLAUDE_REPLAY_SCENARIO=question_answered "$F" run 1 --role implement --thread claude-question --engine claude --prompt "$T/brief.md" --title question --question-timeout 10 --detach --no-check >"$T/uncovered" 2>&1
-grep -q '无人等待.*foreman watch' "$T/uncovered" && ok "残留登记不抑制 detach 提醒" || bad "无人等待未提示"
+env FOREMAN_SELFTEST=1 CLAUDE_BIN="$SKILL_DIR/tests/claude_replay.py" CLAUDE_REPLAY_SCENARIO=question_answered "$F" run 1 --role implement --thread claude-question --engine claude --prompt "$T/brief.md" --title question --question-timeout 10 --detach --no-check >"$T/uncovered.out" 2>"$T/uncovered.err"
+if [ "$?" -eq 0 ] && grep -q '无人等待.*foreman watch' "$T/uncovered.err" &&
+   ! grep -q '无人等待' "$T/uncovered.out" && tail -1 "$T/uncovered.out" | grep -q '^==> run #[0-9]* 已在后台启动'; then
+  ok "残留登记不抑制 run --detach 的 stderr 提醒，stdout 末行不变"
+else bad "run --detach 提醒或成功末行"; fi
 rm -f "$FOREMAN_HOME/listeners/stale.json"
 question_req="$(find "$steer_dir" -maxdepth 1 -name 'run-*.request.json' -print | sort -V | tail -1)"
 question_stem="${question_req%.request.json}"
