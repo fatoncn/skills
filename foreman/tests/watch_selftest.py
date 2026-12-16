@@ -1,5 +1,6 @@
 """用临时账本和可控轮询时钟回放 watch 的交接窗口。"""
 import contextlib
+import fcntl
 import io
 import os
 from pathlib import Path
@@ -37,6 +38,9 @@ class WatchTest(unittest.TestCase):
         old.write_text("0")
         os.utime(old, ns=(1, 1))
         (self.ticket / "review-3.pid").write_text(str(os.getpid()))
+        (self.ticket / "run-4.rc").write_text("0")
+        os.utime(self.ticket / "run-4.rc", ns=(1, 1))
+        (self.ticket / "run-4.check.pending").touch()
         listing = os.listdir
 
         def finish(directory):
@@ -48,6 +52,8 @@ class WatchTest(unittest.TestCase):
             os.utime(mark, ns=(100, 100))
             names = listing(directory)
             (self.ticket / "review-3.rc").write_text("1")
+            (self.ticket / "run-4.check.rc").write_text("0")
+            (self.ticket / "run-4.check.pending").unlink()
             return names
 
         with patch.object(watch.os, "listdir", finish), patch.object(watch.time, "time_ns", return_value=100):
@@ -55,9 +61,32 @@ class WatchTest(unittest.TestCase):
         self.assertNotIn("run#1", out)
         self.assertIn("run#2 DONE rc=0", out)
         self.assertIn("review#3 DONE rc=1", out)
+        self.assertIn("run#4 DONE rc=0", out)
+
+    def test_history(self):
+        (self.ticket / "run-1.argv").touch()
+        (self.ticket / "review-1.pid").write_text("99999999")
+        for _ in range(2):
+            out = self.replay(lambda: None, lambda: None, args=["--once"])
+            self.assertIn("在跑=0", out.splitlines()[0])
+            self.assertIn("watch 到期 事件=0 在跑=0", out)
+        out = self.replay(lambda: (self.ticket / "run-1.rc").write_text("0"), args=["--once"])
+        self.assertIn("run#1 DONE rc=0", out)
+
+    def test_done_during_dispatch(self):
+        with (self.ticket / ".runs.lock").open("w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            out = self.replay(lambda: (self.ticket / "review-1.rc").write_text("0"),
+                              lambda: self.fail("持锁时普通 DONE 多等了一轮"), args=["--once"])
+            self.assertEqual(out.count("review#1 DONE rc=0"), 1)
 
     def test_handoff(self):
+        for n in (1, 2):
+            (self.ticket / f"review-{n}.pid").write_text(str(os.getpid()))
+
         def start():
+            for n in (1, 2):
+                (self.ticket / f"review-{n}.pid").unlink()
             (self.ticket / "review-1.argv").touch()
             (self.ticket / "review-2.argv").touch()
             (self.ticket / "run-3.rc").write_text("130")
@@ -89,6 +118,12 @@ class WatchTest(unittest.TestCase):
         self.assertEqual(out.count("run#1 DONE"), 3)
         self.assertNotIn("DEAD", out)
 
+    def test_parent_access(self):
+        (self.ticket / "run-1.rc").write_text("0")
+        visible = [[self.ticket.parent], [self.ticket]]
+        with patch.object(Path, "glob", side_effect=visible + [[]] + visible):
+            self.assertIn("事件=0", self.replay(lambda: None, lambda: None))
+
     def test_scope_and_waiting(self):
         other = self.home / "projects/q/issues/r"
         for directory in (self.ticket, other / "1", other / "2"):
@@ -112,11 +147,20 @@ class WatchTest(unittest.TestCase):
         with (self.registry / "test.json").open("w") as file, patch.object(os, "kill", side_effect=PermissionError):
             watch.register(file, "p", [])
             self.assertTrue(watch.covered(self.registry, "p", "_nogit", "1", "review", "1"))
-            self.assertIsNone(watch.state(stem, "review-1"))
+            self.assertEqual(watch.state(stem, "review-1"), "RUNNING")
             stem.with_suffix(".rc").write_text("0")
             stem.with_suffix(".check.pending").touch()
             stem.with_suffix(".check.pid").write_text(str(os.getpid()))
             self.assertIsNone(watch.state(stem, "review-1"))
+
+    def test_directory_access(self):
+        (self.ticket / "meta.json").touch()
+        (self.ticket / "review-1.pid").write_text(str(os.getpid()))
+        with patch.object(active_counts, "candidates", return_value=[self.ticket]):
+            with patch.object(os, "scandir", side_effect=PermissionError):
+                self.assertEqual(active_counts.counts(self.home / "projects", []), ("?", "?", "?"))
+            with patch.object(os, "kill", side_effect=PermissionError):
+                self.assertEqual(active_counts.counts(self.home / "projects", []), [0, 0, 0])
 
     def test_unknown_argv(self):
         with patch.object(active_counts.subprocess, "check_output", return_value="123 Python"), \

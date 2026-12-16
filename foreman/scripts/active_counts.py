@@ -1,4 +1,5 @@
 """指定票的 status：从本用户的执行体和交接中的 worker 反查候选目录，避免遍历历史票。"""
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -50,9 +51,16 @@ def counts(projects, selected):
     except (OSError, subprocess.SubprocessError):
         return ("?", "?", "?")
     for directory in directories:
-        if not (directory / "meta.json").is_file():
+        try:
+            with os.scandir(directory) as entries:
+                names = {entry.name for entry in entries}
+        except FileNotFoundError:
             continue
-        for marker in directory.glob("*.pid"):
+        except OSError:
+            return ("?", "?", "?")
+        if "meta.json" not in names:
+            continue
+        for marker in (directory / name for name in names if name.endswith(".pid")):
             if not re.fullmatch(r"(run|review)-[0-9]+", marker.stem) or marker.with_suffix(".rc").exists():
                 continue
             try:
@@ -67,8 +75,12 @@ def counts(projects, selected):
                     thread = marker.with_suffix(".thread")
                     if not hold_round_alive(marker.with_suffix(""), thread.read_text() if thread.exists() else "implement"):
                         continue
-                elif not pid_alive(pid):
-                    continue
+                else:
+                    # 与派发预检的 kill -0 一致；watch 另按保留跟踪处理。
+                    try:
+                        os.kill(pid, 0)
+                    except (PermissionError, ProcessLookupError):
+                        continue
                 pools[name].add(pid)
             except FileNotFoundError:
                 continue

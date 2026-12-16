@@ -72,7 +72,7 @@ def state(stem, thread):
     rc = stem.with_suffix(".rc")
     if rc.exists():
         code = read(rc)
-        if not code or check_state(stem) == "CHECKING" or dispatching(stem.parent):
+        if not code or check_state(stem) == "CHECKING" or (code == "130" and dispatching(stem.parent)):
             return None
         # release 先写 rc=130，再写 cancelled。交给下一次轮询确认。
         return "RELEASING" if code == "130" else "DONE"
@@ -88,11 +88,11 @@ def state(stem, thread):
             pid = read_pid(stem.with_suffix(".pid"))
             alive = pid and pid_alive(pid)
         if alive:
-            return "WAITING" if stem.with_suffix(".questions.json").exists() else None
+            return "WAITING" if stem.with_suffix(".questions.json").exists() else "RUNNING"
     except (OSError, ValueError):
         return None
     # 派发、释放持锁；driver 退出后 worker 也可能仍在复制报告。
-    if dispatching(stem.parent) or rc.exists() or stem.with_suffix(".cancelled").exists():
+    if rc.exists() or stem.with_suffix(".cancelled").exists():
         return None
     return "MISSING"
 
@@ -120,7 +120,8 @@ def discover(projects, project, issues, stamps, pending, started_ns):
                         continue
                     names = os.listdir(directory)
                 except FileNotFoundError:
-                    removed.add(directory)
+                    if directory in stamps:
+                        removed.add(directory)
                     continue
                 except OSError:
                     removed.discard(directory)
@@ -140,15 +141,26 @@ def discover(projects, project, issues, stamps, pending, started_ns):
                     if started_ns is not None and terminal:
                         try:
                             latest = max(stem.with_suffix("." + m).stat().st_mtime_ns for m in terminal)
-                            if latest < started_ns and ("check.pending" not in markers or check_state(stem) != "CHECKING"):
-                                continue
+                            if latest < started_ns:
+                                if "check.pending" not in markers:
+                                    continue
+                                if check_state(stem) != "CHECKING":
+                                    # 枚举后才发布的检查终态也参与首扫时间比较。
+                                    ends = (stem.with_suffix(ext) for ext in (".check.rc", ".check.status"))
+                                    if not any(p.exists() and p.stat().st_mtime_ns >= started_ns for p in ends):
+                                        continue
                         except OSError:
                             pass  # 标记正在交接，保留到状态复核
                     pending[stem] = None
     for directory in removed:
-        if directory in stamps:
+        # glob 可能吞掉父目录的权限错误，仅在确认消失后清理。
+        try:
+            directory.stat()
+        except FileNotFoundError:
             for stem in stamps.pop(directory)[2]:
                 pending.pop(stem, None)
+        except OSError:
+            pass
 
 
 def watch(home, project, registry, args):
@@ -181,6 +193,13 @@ def watch(home, project, registry, args):
                     kind, number = stem.name.split("-")
                     thread = read(stem.with_suffix(".thread"), "implement" if kind == "run" else stem.name)
                     status = state(stem, thread)
+                    if status == "MISSING" and pending[stem] in (None, "RELEASING"):
+                        # 从未观察到存活，不计入在跑或报 DEAD。目录变化后仍能接住迟到的 rc。
+                        del pending[stem]
+                        stamps[stem.parent][2].discard(stem)
+                        continue
+                    if status == "MISSING" and dispatching(stem.parent):
+                        status = None
                     if status in ("MISSING", "RELEASING"):
                         if pending[stem] != status:
                             pending[stem] = status
@@ -194,11 +213,12 @@ def watch(home, project, registry, args):
                         if pending[stem] == question:
                             continue
                         pending[stem] = question
-                    elif status:
-                        del pending[stem]
-                    else:
-                        pending[stem] = None
+                    elif status in ("RUNNING", None):
+                        if status == "RUNNING" or pending[stem] == "MISSING":
+                            pending[stem] = "RUNNING"  # 存活过，失联需连续确认
                         continue
+                    else:
+                        del pending[stem]
                     proj, _, repo, issue = stem.parent.parts[-4:]
                     arg = shlex.quote(issue)
                     report = number if kind == "run" else "review" + number
