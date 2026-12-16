@@ -295,6 +295,14 @@ def acp_snapshot(members):
     return rows, states
 
 
+def validate_generation(pid, row):
+    if not all(re.fullmatch(r"[1-9][0-9]*", v) for v in (pid, row["pgid"])):
+        raise ValueError
+    start = datetime.strptime(row["start"], "%a %b %d %H:%M:%S %Y")
+    if row["start"] != f"{start:%a %b} {start.day} {start:%H:%M:%S %Y}":
+        raise ValueError
+
+
 class ACPFamily:
     lost, emit, slow, phase = None, None, 0, "initial"
 
@@ -318,13 +326,11 @@ class ACPFamily:
         if root["ppid"] != str(bridge) or root["pgid"] != self.root:
             raise ValueError
         for pid, row in self.members.items():
-            if not all(re.fullmatch(r"[1-9][0-9]*", v) for v in (pid, row["ppid"], row["pgid"])) or pid == "1":
+            if not re.fullmatch(r"[1-9][0-9]*", row["ppid"]) or pid == "1":
                 raise ValueError
             if not re.fullmatch(r"0|[1-9][0-9]*", row["uid"]) or not isinstance(row["comm"], str) or not row["comm"].strip():
                 raise ValueError
-            start = datetime.strptime(row["start"], "%a %b %d %H:%M:%S %Y")
-            if row["start"] != f"{start:%a %b} {start.day} {start:%H:%M:%S %Y}":
-                raise ValueError
+            validate_generation(pid, row)
 
     def save(self, state):
         try:
@@ -416,6 +422,40 @@ def acp_outsiders(active):
     return live_agy_processes(members={p: r for a in roots for p, r in a["members"].items()}, roots=roots)
 
 
+def recheck_unverified(record, checking, members, lost):
+    # 同一 PID 可能记录过不同代次或进程组，不能用新快照覆盖旧身份。
+    recorded = list(members.items())  # validate 已确认包含 root
+    if lost is not None:
+        if lost["path"] == "conflict":
+            recorded.extend((lost["pid"], lost[key]) for key in ("old", "new"))
+        elif lost["path"] == "detached":
+            chain = lost["ancestors"]
+            if (not isinstance(chain, dict) or not isinstance(lost["detached"], list)
+                    or not lost["detached"] or not set(lost["detached"]) <= chain.keys()):
+                raise ValueError
+            recorded.extend(chain.items())
+        elif lost["path"] not in ("exception", "publish") or "pid" in lost:
+            raise ValueError
+        for pid, row in recorded[len(members):]:
+            validate_generation(pid, row)
+
+    rows, _ = acp_snapshot(members)
+    live = {pid for pid, row in recorded if pid in rows and rows[pid]["start"] == row["start"]}
+    groups = {row["pgid"] for _, row in recorded} & {row["pgid"] for row in rows.values()}
+    if live or groups:
+        checking.rename(record)
+        raise RuntimeError(f"ACP 清理未核清，存活成员 {len(live)} 个 PID {', '.join(sorted(live)) or '无'}，"
+                           f"存活进程组 {', '.join(sorted(groups)) or '无'}，请人工核对 {record}")
+
+    archive = record.parent / "acp-cleanup-archive"
+    archive.mkdir(mode=0o700, exist_ok=True)
+    folder = tempfile.mkdtemp(dir=archive, prefix=datetime.now(timezone.utc).strftime("%Y%m%d-%H%M-"))
+    target = checking.rename(pathlib.Path(folder) / record.name)
+    print(json.dumps(dict(state="auto_archived", ledger=str(record), member_count=len(members),
+                          archive=str(target)), ensure_ascii=False), file=sys.stderr)
+    return True
+
+
 def recheck_acp(record, active):
     checking = record.with_suffix(".checking")
     if checking.exists():
@@ -437,6 +477,9 @@ def recheck_acp(record, active):
                 return True
             family = ACPFamily(record, old["root"], old["members"])
             family.validate(old["bridge_pid"])
+            if old["state"] == "unverified":
+                record.rename(checking)
+                return recheck_unverified(record, checking, family.members, old.get("lost"))
             if old["state"] not in ("tracking", "residual") or old.get("lost") is not None:
                 raise ValueError
             family.path = record.rename(checking)  # 先持久封住旧快照，写入失败或桥退出都不能自动放行

@@ -1151,8 +1151,14 @@ class Lifecycle(unittest.TestCase):
             return table() if ps.call_count == 1 else {"58172": dict(ppid="1", pgid="58172", comm="python")}
         with patch.dict(os.environ, self.env, ACP_CASE="ok"), patch.object(bridge, "SELFTEST", True), patch.object(bridge, "acp_processes", side_effect=snapshot) as ps:
             self.assertEqual(bridge.run_bridge(self.request("gap")), 1)
-        self.assertEqual(json.loads((self.d / "slot.acp-cleanup.json").read_text())["state"], "unverified")
-        self.check("blocked", 3)
+        path = self.d / "slot.acp-cleanup.json"
+        book = mail.load(path)
+        self.assertEqual(book["state"], "unverified")
+        with patch.object(bridge, "acp_processes", return_value=book["members"]):
+            with self.assertRaisesRegex(RuntimeError, "存活成员"):
+                bridge.recheck_acp(path, [])
+        self.assertEqual(mail.load(path), book)
+        self.check("recovered", 0)
 
     def test_killed_bridge(self):
         prefix = self.req["slot_prefix"]
@@ -1214,6 +1220,58 @@ class Lifecycle(unittest.TestCase):
                     with self.assertRaisesRegex(RuntimeError, "人工核对" if fail else "已封存.*checking"):
                         bridge.reserve_acp(prefix, None)
                     self.assertTrue(path.exists())
+
+    def test_unverified(self):
+        path = self.d / "slot.acp-cleanup.json"
+        checking = path.with_suffix(".checking")
+        root = dict(ppid="99", pgid="100", start="Wed Dec 16 15:06:26 2026", comm="agy", uid="501")
+        child = dict(root, ppid="100", pgid="101", comm="node")
+        changed = dict(child, pgid="102", start="Wed Dec 16 15:06:27 2026")
+        old = dict(state="unverified", root="100", bridge_pid=99, members={"100": root, "101": child},
+                   lost=dict(path="conflict", pid="101", old=child, new=changed))
+        def sample():
+            self.assertTrue(checking.exists())
+            self.assertFalse(path.exists())
+            return rows
+        with patch.object(bridge, "acp_processes", side_effect=sample), patch.object(os, "kill") as kill:
+            for rows, detail in (
+                ({"100": root, "101": child}, "2 个 PID 100, 101，存活进程组 100, 101"),
+                ({"101": dict(changed, pgid="900")}, "1 个 PID 101，存活进程组 无"),
+                ({"200": child, "201": changed}, "0 个 PID 无，存活进程组 101, 102"),
+                ({"101": dict(child, ppid="1", comm="(node)")}, None),
+                ({"101": dict(child, pgid="900", start="Wed Dec 16 15:06:28 2026")}, None),
+                ({}, None),
+            ):
+                path.write_text(json.dumps(old))
+                if detail:
+                    with self.assertRaisesRegex(RuntimeError, detail):
+                        bridge.recheck_acp(path, [])
+                    self.assertEqual(mail.load(path), old)
+                else:
+                    with contextlib.redirect_stderr(io.StringIO()) as log:
+                        self.assertTrue(bridge.recheck_acp(path, []))
+                    event = json.loads(log.getvalue())
+                    archive = Path(event["archive"])
+                    self.assertEqual(archive.parent.parent, self.d / "acp-cleanup-archive")
+                    self.assertEqual(archive.read_bytes(), json.dumps(old).encode())
+                    self.assertEqual((event["state"], event["ledger"], event["member_count"]),
+                                     ("auto_archived", str(path), 2))
+                    self.assertFalse(path.exists() or checking.exists())
+            kill.assert_not_called()
+        self.assertEqual(len(list(self.d.glob("acp-cleanup-archive/*/*.json"))), 3)
+
+        old["lost"] = dict(path="detached", detached=["101"], ancestors={"101": child, "103": changed})
+        path.write_text(json.dumps(old))
+        with patch.object(bridge, "acp_processes", return_value={"103": changed}):
+            with self.assertRaisesRegex(RuntimeError, "1 个 PID 103，存活进程组 102"):
+                bridge.recheck_acp(path, [])
+        with patch.object(bridge, "acp_processes", return_value={}), \
+                patch.object(tempfile, "mkdtemp", side_effect=OSError(errno.ENOSPC, "archive")):
+            with self.assertRaisesRegex(RuntimeError, "人工核对.*checking"):
+                bridge.recheck_acp(path, [])
+            self.assertEqual(mail.load(checking), old)
+            with self.assertRaisesRegex(RuntimeError, "已封存"):
+                bridge.recheck_acp(path, [])
 
     def test_recheck(self):
         root = dict(ppid=str(os.getpid()), pgid="55887", uid="501", comm="agy", start="Mon Dec 7 16:00:00 2026")
