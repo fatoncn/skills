@@ -1374,15 +1374,20 @@ class Lifecycle(unittest.TestCase):
     def test_tracking_gap(self):
         table = bridge.acp_processes
         def snapshot(timeout):
-            if 2 <= ps.call_count <= 5:
+            if ps.call_count in (2, 3):
+                # 两个工具事件可能在同一轮被消费，显式推进采样时钟跨过失败窗口。
+                if ps.call_count == 3:
+                    clock.monotonic.side_effect = lambda: time.monotonic() + .1
                 raise subprocess.TimeoutExpired("ps", timeout)
             return table()
         with patch.dict(os.environ, self.env, ACP_CASE="ok"), patch.object(bridge, "SELFTEST", True), \
-                patch.object(bridge, "PS_WINDOW", .05), patch.object(bridge, "acp_processes", side_effect=snapshot) as ps:
+                patch.object(bridge, "time", wraps=time) as clock, patch.object(bridge, "PS_WINDOW", .05), \
+                patch.object(bridge, "acp_processes", side_effect=snapshot) as ps:
             self.assertEqual(bridge.run_bridge(self.request("gap")), 1)
         path = self.d / "slot.acp-cleanup.json"
         book = mail.load(path)
         self.assertEqual(book["state"], "unverified")
+        self.assertEqual(book["lost"]["error"], "TimeoutExpired")
         with patch.object(bridge, "acp_processes", return_value=book["members"]):
             with self.assertRaisesRegex(RuntimeError, "存活成员"):
                 bridge.recheck_acp(path, [])
