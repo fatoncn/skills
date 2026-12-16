@@ -32,6 +32,8 @@ Foreman 的 `run` 新线程绑定角色、引擎和模型。返工和 `--closeou
 
 使用 ChatGPT 账号登录时，`gpt-6.3-astra` 需要 Codex CLI 0.177.1 或以上版本，本机模型列表中找不到它时先更新 ChatGPT.app 或 Codex CLI。
 
+编排者默认按「推荐引擎」一列派，换引擎先跟用户说一声（只是约定，脚本不设闸）。试行期只有一个例外。派 `implement` 或 `mechanical` 时，若判断该票不适合反重力而直接改用 codex，或从反重力回退到 codex，不必先问，只需在汇报里写明原因。其他角色换引擎，以及把 `implement` 或 `mechanical` 换成 claude，仍要先跟用户说一声。
+
 **所有仓库试行反重力**（`antigravity`，Google Antigravity CLI `agy`）。试行期派 `implement` 和 `mechanical` 默认显式带 `--engine antigravity`，脚本不会自动选中反重力。复审一律用 codex（`foreman review` 的默认引擎），可选的 Claude `/code-review` 照旧。
 
 反重力失败（包括认证或额度问题导致的 `ENGINE_DOWN` / rc 4、清理账本未核清或已封存导致拒派、结果不达标）、并发池满且不想等，或需要收尾时，改用 `--engine codex --thread <新名>` 另起线程重派，把前一轮上下文补进任务书。账本拒派还要告知用户，不要自己动账本。反重力不支持收尾，收尾时在新 codex 线程上加 `--closeout`。
