@@ -1679,6 +1679,48 @@ class Lifecycle(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "已封存"):
                 bridge.recheck_acp(path, [])
 
+    def test_legacy_conflict(self):
+        root = dict(ppid="99", pgid="45235", uid="501", start="Thu Dec 17 07:24:29 2026", comm="agy")
+        parent = dict(root, ppid="45235", pgid="45383", start="Thu Dec 17 07:24:30 2026",
+                      comm="/opt/homebrew/Cellar/node@24/24.16.0/bin/node")
+        child = dict(parent, ppid="45383", pgid="50000")
+        book = dict(state="unverified", root="45235", bridge_pid=99, members={"45235": root, "45383": parent})
+        for case, change, claim in (("adopted", dict(ppid="1", comm="(node)", stat="Ss"), True),
+                                    ("regrouped", dict(pgid="46000"), True), ("uid", dict(uid="502"), False)):
+            with self.subTest(case=case), patch.object(bridge, "acp_processes") as ps, patch.object(os, "kill") as kill:
+                path = self.d / (case + ".json")
+                changed = dict(parent, **change)
+                lost = dict(path="conflict", pid="45383", old=parent, new=changed)
+                mail.write_json(path, dict(book, lost=lost))  # 旧账本没有 pgids
+                ps.return_value = {"45383": dict(changed, uid="501"), "50000": child}
+                with self.assertRaisesRegex(RuntimeError, "存活成员"):
+                    bridge.recheck_acp(path, [])
+                recorded = mail.load(path)
+                ps.return_value = {"50000": dict(child, ppid="1")}
+                if claim:
+                    with self.assertRaisesRegex(RuntimeError, "1 个 PID 50000，存活进程组 50000"):
+                        bridge.recheck_acp(path, [])
+                    self.assertEqual(recorded["members"]["50000"], child)
+                    self.assertIn("50000", recorded["pgids"])
+                    ps.return_value = {}
+                else:
+                    self.assertNotIn("50000", recorded["members"])
+                with contextlib.redirect_stderr(io.StringIO()) as log:
+                    self.assertTrue(bridge.recheck_acp(path, []))
+                self.assertEqual(json.loads(log.getvalue())["state"], "auto_archived")
+                self.assertFalse(path.exists())
+                kill.assert_not_called()
+
+        for key in ("old", "new"):
+            with self.subTest(missing=key), patch.object(bridge, "acp_processes", return_value={}):
+                path = self.d / (key + ".json")
+                broken = dict(book, lost=dict(path="conflict", pid="45383", old=parent.copy(), new=parent.copy()))
+                del broken["lost"][key]["uid"]
+                mail.write_json(path, broken)
+                with self.assertRaisesRegex(RuntimeError, "人工核对.*checking"):
+                    bridge.recheck_acp(path, [])
+                self.assertEqual(mail.load(path.with_suffix(".checking")), broken)
+
     def test_unverified_descendants(self):
         path = self.d / "slot.acp-cleanup.json"
         root = dict(ppid="99", pgid="66846", uid="501", start="Wed Dec 16 15:06:26 2026", comm="agy")

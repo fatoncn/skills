@@ -483,9 +483,14 @@ def recheck_unverified(record, checking, book, deadline):
     rows, _, exiting = acp_snapshot(deadline, members)
     live = {pid for pid, row in recorded if pid in rows and rows[pid]["start"] == row["start"]}
     verified = {p for p in live & members.keys() if all(rows[p][k] == members[p][k] for k in ("start", "uid"))}
-    if lost and lost["path"] == "conflict" and members.get(lost["pid"], {}).get("start") == lost["old"]["start"]:
-        exiting.discard(lost["pid"])
-        verified.discard(lost["pid"])
+    if lost and lost["path"] == "conflict":
+        pid, old, current = lost["pid"], lost["old"], lost["new"]
+        if not all(re.fullmatch(r"0|[1-9][0-9]*", row["uid"]) for row in (old, current)):
+            raise ValueError
+        # 旧账本也会把同 UID 的托管、更名或换组记为冲突。
+        if old["uid"] != current["uid"] and members.get(pid, {}).get("start") == old["start"]:
+            exiting.discard(pid)
+            verified.discard(pid)
     new = descendants(rows, verified | exiting, live - verified)
     pgids = set(book.get("pgids", ())) | {row["pgid"] for _, row in recorded}
     observed = {rows[p]["pgid"] for p in verified | new.keys()}
