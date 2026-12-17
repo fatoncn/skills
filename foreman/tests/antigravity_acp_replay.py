@@ -1157,6 +1157,20 @@ class Lifecycle(unittest.TestCase):
                 else:
                     self.assertEqual(events, [])
 
+    def test_exiting_parent(self):
+        path, start = self.d / "slot.acp-cleanup.json", "Wed Dec 16 15:06:26 2026"
+        root = dict(ppid=str(os.getpid()), pgid="66846", uid="501", start=start, comm="agy")
+        family = bridge.ACPFamily(path, "66846", {"66846": root, "74977": dict(root, ppid="66846", comm="node")})
+        family.save("unverified")
+        with patch.object(subprocess, "run") as ps, patch.object(os, "kill") as kill:
+            ps.return_value.stdout = (f"{os.getpid()} 1 9 501 S {start} bridge\n74977 1 66846 501 ?E {start} (node)\n"
+                                      f"75785 74977 75785 501 S {start} node")
+            with self.assertRaisesRegex(RuntimeError, "1 个 PID 75785，存活进程组 75785"):
+                bridge.recheck_acp(path, [])
+            self.assertEqual(mail.load(path)["members"]["75785"]["pgid"], "75785")
+            self.assertEqual(family.sample(signal.SIGTERM), {"75785"})
+            kill.assert_not_called()
+
     def test_pending_descendants(self):
         for root, parent, child, group in (("68777", "74977", "75785", "75785"),
                                            ("76315", "71215", "71291", "71215")):

@@ -196,7 +196,7 @@ def live_agy_processes(members=None, roots=(), stop=None, deadline=None) -> list
     rx = re.compile(pattern or PROCESS_PATTERN)
     # 只认可执行文件路径（comm），不认整条命令行：别的进程只是在参数里提到这个路径不算 agy
     if members:
-        rows, _ = acp_snapshot(deadline)  # 同一张快照校验代次、身份和父链，允许已托管给 PID 1 的成员
+        rows, _, _ = acp_snapshot(deadline)  # 同一张快照校验代次、身份和父链，允许已托管给 PID 1 的成员
         for a in roots:
             root = str(a["agy_pid"])
             if root in rows and rows[root] != a["members"][root]:
@@ -281,7 +281,7 @@ def acp_processes(timeout=PS_TIMEOUT):
     rows = {}
     for line in out.splitlines():
         pid, parent, group, uid, state, *rest = line.split(None, 10)
-        if state.startswith("Z") or "E" in state:
+        if state.startswith("Z"):
             continue
         if len(rest) != 6 or not all(v.isdecimal() for v in (pid, parent, group, uid)):
             raise ValueError("incomplete process row")
@@ -291,14 +291,20 @@ def acp_processes(timeout=PS_TIMEOUT):
     return rows
 
 
-def acp_snapshot(deadline=None):
+def acp_snapshot(deadline=None, members=None):
     timeout = PS_TIMEOUT if deadline is None else min(PS_TIMEOUT, deadline - time.monotonic())
     if timeout <= 0:
         raise TimeoutError("ps budget")
     # stat 只用于诊断，不参与身份比较或触发账本写入。
     rows = {pid: row.copy() for pid, row in acp_processes(timeout=timeout).items()}
     states = {pid: row.pop("stat", None) for pid, row in rows.items()}
-    return rows, states
+    # 退出行只保留可核实的父链入口，不计入存活、同组检查或信号集合。
+    exiting = set()
+    for pid in (p for p, state in states.items() if state and "E" in state):
+        row = rows.pop(pid)
+        if members and pid in members and all(row[k] == members[pid][k] for k in ("start", "uid", "pgid")):
+            exiting.add(pid)
+    return rows, states, exiting
 
 
 def validate_generation(pid, row):
@@ -386,7 +392,7 @@ class ACPFamily:
     def _sample(self, sig, state):
         self.source, started = "exception", time.monotonic()
         try:
-            rows, states = acp_snapshot(self.deadline)
+            rows, states, exiting = acp_snapshot(self.deadline, self.members)
         except (subprocess.SubprocessError, OSError, ValueError):
             self.ps_failures += 1
             now = time.monotonic()
@@ -448,8 +454,8 @@ class ACPFamily:
         new = descendants(rows, live, conflicts)
         self.members.update(new)
         live.update(new)
-        if pending:  # 暂缓父链的新后代也要登记，等下一帧独立核实后才可发信号。
-            waiting = descendants(rows, pending, live | conflicts)
+        if pending or exiting:  # 暂缓父链的新后代也要登记，等下一帧独立核实后才可发信号。
+            waiting = descendants(rows, pending | exiting, live | conflicts)
             self.members.update(waiting)
             pending.update(waiting)
         # 账本保留认领时的父链，单独记录上一帧实际 PPID。
@@ -499,10 +505,10 @@ def recheck_unverified(record, checking, book, deadline):
         for pid, row in recorded[len(members):]:
             validate_generation(pid, row)
 
-    rows, _ = acp_snapshot(deadline)
+    rows, _, exiting = acp_snapshot(deadline, members)
     live = {pid for pid, row in recorded if pid in rows and rows[pid]["start"] == row["start"]}
     # 只从账本成员沿父链拓展，不能从失核诊断里的系统祖先进程认领后代。
-    new = descendants(rows, live & members.keys())
+    new = descendants(rows, (live & members.keys()) | exiting)
     if new:
         if new.keys() & members.keys():
             raise ValueError  # 不覆盖已复用 PID 的旧代次和进程组
