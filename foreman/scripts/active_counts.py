@@ -24,8 +24,16 @@ def candidates(projects):
         except ProcessLookupError:
             continue
         except OSError:
+            if not pid_alive(pid):
+                continue
+            # 枚举后才退出的进程仍可能通过 kill -0。只在 argv 不可读时复查该 PID。
+            probe = subprocess.run(["ps", "-p", str(pid), "-o", "stat="],
+                                   capture_output=True, text=True, timeout=1)
+            state = probe.stdout.strip()
+            if probe.returncode == 0 and (state.startswith(("Z", "X")) or "E" in state):
+                continue
             if pid_alive(pid):
-                raise  # 归属不明，不能把任一池的下界当成确定计数
+                raise  # 仍存活且归属不明，不能把任一池的下界当成确定计数
             continue
         # --detach 先经 python setsid 包装，再 exec bash，最后发布 driver PID。
         if len(args) == 10 and args[1] == "-c":

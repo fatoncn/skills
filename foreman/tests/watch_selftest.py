@@ -5,6 +5,7 @@ import io
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -202,8 +203,22 @@ class WatchTest(unittest.TestCase):
             with patch.object(os, "kill", side_effect=PermissionError):
                 self.assertEqual(active_counts.counts(self.home / "projects", []), [0, 0, 0])
 
+    def test_exit_between_ps_and_argv(self):
+        (self.ticket / "meta.json").touch()
+        (self.ticket / "review-1.pid").write_text(str(os.getpid()))
+        with patch.object(subprocess, "check_output", return_value="123 bash"), \
+             patch.object(active_counts, "process_argv", side_effect=OSError), \
+             patch.object(os, "kill", return_value=None) as kill, patch.object(subprocess, "run") as ps:
+            for state in ("Z+", "?E", "X"):
+                with self.subTest(state=state):
+                    ps.return_value = subprocess.CompletedProcess([], 0, state + "\n")
+                    self.assertEqual(active_counts.counts(self.home / "projects", [self.ticket]), [1, 0, 0])
+                    kill.assert_any_call(123, 0)
+                    self.assertEqual(ps.call_args.args[0], ["ps", "-p", "123", "-o", "stat="])
+
     def test_unknown_argv(self):
         with patch.object(active_counts.subprocess, "check_output", return_value="123 Python"), \
+             patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "S")), \
              patch.object(active_counts, "process_argv", side_effect=PermissionError), \
              patch.object(os, "kill", side_effect=PermissionError) as probe:
             for selected in (self.ticket, self.ticket.parent / "2"):
