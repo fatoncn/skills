@@ -564,13 +564,22 @@ active46="$(FOREMAN_SELFTEST=1 "$F" __hold_active_run "$active46_dir" "$active46
 [ "$active46" = run-11 ] && ok "无 active 时排除历史 rc 与未来 queue，选当前活动轮" || bad "旧执行体 active 推断" "$active46"
 kill "$active46_pid" 2>/dev/null; wait "$active46_pid" 2>/dev/null || true; rm -rf "$active46_dir/hold-legacy-active"; rm -f "$active46_dir"/run-10.* "$active46_dir"/run-11.* "$active46_dir"/run-12.*
 expect_grep "旧执行体 active 推断测试清理" "已删登记" "$F" cleanup 46 --force
+# 等待登记覆盖指定轮次；登记建立在 wait 完成目标枚举之后。
+wait_for_target() {
+  for _ in $(seq 1 100); do
+    python3 "$SKILL_DIR/scripts/watch.py" covered "$FOREMAN_HOME" proj "$(basename "$T")--bare" "$1" run "$2" && return 0
+    sleep .1
+  done
+  return 1
+}
 expect_grep "wait 摘要隔离测试登记" "PR「here」" "$F" here 42
 wait42_dir="$(dirname "$(find "$FOREMAN_HOME/projects/proj/issues" -path '*/42/meta.json' -print -quit)")"
 start_fixture_hold "$wait42_dir/hold-done-no-log"; wait42_done_pid=$fixture_pid; start_fixture_hold "$wait42_dir/hold-still-running"; wait42_running_pid=$fixture_pid
 make_hold_fixture "$wait42_dir" done-no-log 21 "$wait42_done_pid" here implement; rm -f "$wait42_dir/hold-done-no-log/queue/run-21.request.json"; printf '{"run":"run-21"}' > "$wait42_dir/hold-done-no-log/active.json"
 make_hold_fixture "$wait42_dir" still-running 22 "$wait42_running_pid" here implement; rm -f "$wait42_dir/hold-still-running/queue/run-22.request.json"; printf '{"run":"run-22"}' > "$wait42_dir/hold-still-running/active.json"
-( sleep 1; printf 1 > "$wait42_dir/run-21.rc"; kill "$wait42_done_pid" 2>/dev/null ) &
-wait42_out="$("$F" wait 42 --timeout 2 --interval 1 2>&1)"; wait42_rc=$?
+( { wait_for_target 42 21 || { kill "$wait42_done_pid" 2>/dev/null; exit 1; }; }; printf 1 > "$wait42_dir/run-21.rc" && kill "$wait42_done_pid" 2>/dev/null ) & wait42_signal=$!
+wait42_out="$("$F" wait 42 --timeout 5 --interval 1 2>&1)"; wait42_rc=$?
+wait "$wait42_signal" || bad "wait 42 登记超时"
 if [ "$wait42_rc" -eq 2 ] && printf '%s\n' "$wait42_out" | grep -q '^== 42 run#21 ' && printf '%s\n' "$wait42_out" | grep -q '^== 42 run#22 ' && printf '%s\n' "$wait42_out" | grep -q '无日志，跳过摘要'; then ok "wait 缺日志摘要不覆盖 rc=2 且全表保留"; else bad "wait 摘要 die 隔离" "rc=${wait42_rc}，尾行: $(printf '%s\n' "$wait42_out" | tail -1)"; fi
 if [ "$wait42_rc" -eq 2 ] && printf '%s\n' "$wait42_out" | grep -q '^⚠ 42 run#21 结束 rc=1 模型侧失败 用时 ' && printf '%s\n' "$wait42_out" | grep -q '^== ⛔/⚠ 异常结束 ==$' && printf '%s\n' "$wait42_out" | grep -q '^== ✅ 正常完成 ==$' && printf '%s\n' "$wait42_out" | grep -q '^== 仍在跑 ==$' && printf '%s\n' "$wait42_out" | grep -q '^==> 正常完成 0 / 异常结束 1 / 仍在跑 1 / 提问 0$'; then ok "wait 超时区分 rc 非零异常结束与仍在跑"; else bad "wait 超时分组汇总" "$wait42_out"; fi
 kill "$wait42_running_pid" 2>/dev/null; wait "$wait42_done_pid" 2>/dev/null || true; wait "$wait42_running_pid" 2>/dev/null || true
@@ -596,8 +605,9 @@ expect_grep "wait 正常结束测试登记" "PR「here」" "$F" here 50
 wait50_dir="$(dirname "$(find "$FOREMAN_HOME/projects/proj/issues" -path '*/50/meta.json' -print -quit)")"; start_fixture_hold "$wait50_dir/hold-implement"; wait50_pid=$fixture_pid
 printf 'implement' > "$wait50_dir/run-1.thread"; printf 'implement' > "$wait50_dir/run-1.role"; printf 'codex' > "$wait50_dir/run-1.engine"; printf 'here' > "$wait50_dir/run-1.pr"
 printf '%s' "$wait50_pid" > "$wait50_dir/run-1.pid"; printf '%s' "$(date +%s)" > "$wait50_dir/run-1.started"; printf 30 > "$wait50_dir/run-1.timeout"; : > "$wait50_dir/run-1.argv"; printf '%s\n' '{"_fleet":"thread","threadId":"wait-done"}' > "$wait50_dir/run-1.jsonl"
-( sleep 1.2; printf 0 > "$wait50_dir/run-1.rc"; kill "$wait50_pid" 2>/dev/null ) &
-wait50_out="$("$F" wait 50 --timeout 3 --interval 1 --progress 0 --no-report 2>&1)"; wait50_rc=$?
+( { wait_for_target 50 1 || { kill "$wait50_pid" 2>/dev/null; exit 1; }; }; printf 0 > "$wait50_dir/run-1.rc" && kill "$wait50_pid" 2>/dev/null ) & wait50_signal=$!
+wait50_out="$("$F" wait 50 --timeout 10 --interval 1 --progress 0 --no-report 2>&1)"; wait50_rc=$?
+wait "$wait50_signal" || bad "wait 50 登记超时"
 if [ "$wait50_rc" -eq 0 ] && printf '%s\n' "$wait50_out" | grep -q '结束 rc=0'; then ok "wait 正常结束 rc=0 不受影响"; else bad "wait 正常结束" "rc=$wait50_rc $wait50_out"; fi
 if [ "$wait50_rc" -eq 0 ] && [ "$(printf '%s\n' "$wait50_out" | grep -c '^✅ 50 run#1 结束 rc=0 用时 ')" -eq 1 ]; then ok "wait DONE 专用行只输出一次且不受 --progress 0 影响"; else bad "wait DONE 专用行" "$wait50_out"; fi
 wait "$wait50_pid" 2>/dev/null || true; rm -f "$wait50_dir"/run-1.*
@@ -705,9 +715,10 @@ if [ -n "$req3" ]; then
     : > "$d2/run-97.jsonl"; printf '{"_fleet":"thread","threadId":"t"}\n' > "$d2/run-97.jsonl"; : > "$d2/run-97.stderr"; : > "$d2/run-97.last.md"
     start_fixture_hold "$d2/hold-accept"; accept_pid=$fixture_pid
     printf 'accept' > "$d2/run-97.thread"; printf 'accept' > "$d2/run-97.role"; printf 'a' > "$d2/run-97.pr"; printf '%s' "$accept_pid" > "$d2/run-97.pid"; : > "$d2/run-97.argv"; cp "$wtb" "$d2/run-97.wt-before"
-    (sleep 1; printf 0 > "$d2/run-97.rc"; rm -f "$d2/run-97.pid") &
-    expect_grep "wait 摘要经过工作树 porcelain 探针" "工作树有改动，需人工判" "$F" wait 2 --timeout 3 --interval 1
-    kill "$accept_pid"; rm -f "$d2"/run-97.*
+    (wait_for_target 2 97 && printf 0 > "$d2/run-97.rc" && rm -f "$d2/run-97.pid") & wait97_signal=$!
+    expect_grep "wait 摘要经过工作树 porcelain 探针" "工作树有改动，需人工判" "$F" wait 2 --timeout 10 --interval 1
+    wait "$wait97_signal" || bad "wait 97 登记超时"
+    kill "$accept_pid"; wait "$accept_pid" 2>/dev/null || true; rm -f "$d2"/run-97.*
     rm -f "$wt2/dirty.txt"
   else bad "只看不改的角色起跑前没记 wt-before"; fi
 fi
