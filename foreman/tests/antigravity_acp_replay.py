@@ -1165,6 +1165,18 @@ class Lifecycle(unittest.TestCase):
             self.assertEqual(family.sample(signal.SIGTERM), {"75785"})
             kill.assert_not_called()
 
+    def test_conflicted_exiting_parent(self):
+        parent = dict(ppid="100", pgid="101", uid="501", start="Thu Dec 17 07:24:30 2026", comm="node")
+        child = dict(parent, ppid="101", pgid="103")
+        family = bridge.ACPFamily(self.d/"ledger.json", "100", {"101": parent})
+        with patch.object(bridge, "acp_processes") as ps, patch.object(os, "kill") as kill:
+            ps.side_effect = [{"101": dict(parent, uid="0"), "103": child},
+                              {"101": dict(parent, stat="?E", pgid="120"), "103": child},
+                              {"103": dict(child, ppid="1")}]
+            for _ in range(3): family.sample(signal.SIGTERM)
+            kill.assert_not_called()
+            self.assertNotIn("103", family.members)
+
     def test_adopted_descendants(self):
         for root, parent, child, group in (("68777", "74977", "75785", "75785"),
                                            ("76315", "71215", "71291", "71215")):
@@ -1243,23 +1255,29 @@ class Lifecycle(unittest.TestCase):
         sample = bridge.ACPFamily._sample
         def inject(f, sig, state):
             if f.phase == "tool" and not f.lost:
+                if path == "publish":
+                    rows = {f.root: dict(f.members[f.root], comm="exec")}
+                    with patch.object(bridge, "acp_processes", return_value=rows), patch.object(f, "publish", side_effect=OSError):
+                        return sample(f, sig, state)
                 with patch.object(bridge, "PS_WINDOW", 0), patch.object(bridge, "acp_processes", side_effect=subprocess.TimeoutExpired("ps", 2)):
                     return sample(f, sig, state)
             return sample(f, sig, state)
-        with patch.dict(os.environ, self.env, ACP_CASE="ok"), patch.object(bridge, "SELFTEST", True), \
-                patch.object(bridge.ACPFamily, "_sample", inject):
-            self.assertEqual(bridge.run_bridge(self.request("recover")), 0)
-        events = list(map(json.loads, (self.d/"recover.log").read_text().splitlines()))
-        self.assertEqual([e["path"] for e in events if e.get("acp") == "tracking_lost"], ["exception"])
-        self.assertFalse(events[-1]["_foreman"]["cleanup_unverified"])
-        self.assertFalse((self.d/"slot.acp-cleanup.json").exists())
+        for path in ("exception", "publish"):
+            with patch.dict(os.environ, self.env, ACP_CASE="ok"), patch.object(bridge, "SELFTEST", True), \
+                    patch.object(bridge.ACPFamily, "_sample", inject):
+                self.assertEqual(bridge.run_bridge(self.request("recover")), 0)
+            events = list(map(json.loads, (self.d/"recover.log").read_text().splitlines()))
+            self.assertEqual([e["path"] for e in events if e.get("acp") == "tracking_lost"], [path])
+            self.assertEqual(events[-1]["_foreman"]["reason"], "latest")
+            self.assertFalse(events[-1]["_foreman"]["cleanup_unverified"])
+            self.assertFalse((self.d/"slot.acp-cleanup.json").exists())
 
-    async def timed_run(self, count=0, cost=.06, exit_at=2.93):
+    async def timed_run(self, count=0, cost=.06, exit_at=2.93, late=None):
         # 仅替换启动握手、传输、时钟和 ps，实际消费队列并经过回收、交付、写 rc。
         clock = 0.
         stop = threading.Event()
         stop.when = None
-        stem = self.d / f"timed-{count}-{cost}"
+        stem = self.d / f"timed-{count}-{cost}-{late}"
         proc = Mock(pid=100, returncode=None, stdout=asyncio.StreamReader())
         root = dict(ppid=str(os.getpid()), pgid="100", uid="501", start="Wed Dec 16 15:06:26 2026", comm="agy")
         async def start(client, req, ref):
@@ -1275,12 +1293,24 @@ class Lifecycle(unittest.TestCase):
             if not count:
                 update(sessionUpdate="agent_message_chunk", messageId="m", content=dict(type="text", text="## STATUS"))
                 client.enqueue(dict(jsonrpc="2.0", id=msg["id"], result=dict(stopReason="end_turn")))
+                if late:
+                    def close():
+                        client.enqueue(dict(jsonrpc="2.0", id=msg["id"], error=dict(code=-32603, message="late_error")))
+                        proc.stdout.feed_eof()
+                    proc.stdin.close.side_effect = close
         async def sleep(seconds):
             nonlocal clock
             clock += seconds
             await tick(0)
         def sample(timeout):
             nonlocal clock
+            if late and late != "normal":
+                uid = "501" if ps.call_count == 1 else "502"
+                child = {"101": dict(root, ppid="100", pgid="101", uid=uid)}
+                if proc.stdin.close.called:
+                    proc.returncode = 0
+                    return child if late == "residual" else {}
+                return {"100": root, **child}
             if count and ps.call_count > 1:
                 if not stop.is_set():
                     stop.when = clock
@@ -1299,6 +1329,8 @@ class Lifecycle(unittest.TestCase):
         if not count:
             proc.stdin.close.side_effect = proc.stdout.feed_eof
         req = dict(self.req, slot_prefix=str(stem)+".slot", last_path=str(stem)+".last", out_path=str(self.d/"absent/out"))
+        if late:
+            req.pop("out_path")
         with contextlib.ExitStack() as stack, patch.object(time, "monotonic", lambda: clock), \
                 patch.object(asyncio, "sleep", sleep), patch.object(ACPClient, "start", start), patch.object(ACPClient, "write", write), \
                 patch("antigravity_acp.open_acp", return_value=proc), patch.object(bridge, "live_agy_processes", return_value=[]), \
@@ -1309,9 +1341,21 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(Path(str(stem)+".rc").read_text(), str(rc))
         events = list(map(json.loads, Path(str(stem)+".log").read_text().splitlines()))
         self.assertEqual(sum(e.get("acp") == "tool" for e in events), count)
+        if late:
+            self.assertEqual([e["reason"] for e in events if e.get("acp") == "protocol_error"], ["unexpected_reply"])
+            self.assertEqual([e["path"] for e in events if e.get("acp") == "tracking_lost"],
+                             [] if late == "normal" else ["conflict"])
         if count:
             self.assertEqual([(e["count"], e["failures"]) for e in events if e.get("acp") == "slow_ps"], [(12, 12)])
         return events[-1]["_foreman"], next(e["at"] for e in events if e.get("event") == "reap_start"), clock
+
+    def test_late_error_after_tracking_loss(self):
+        for late in ("normal", "clean", "residual"):
+            with self.subTest(late=late):
+                summary, _, _ = asyncio.run(self.timed_run(late=late))
+                self.assertEqual(summary["cleanup_unverified"], late == "residual")
+                self.assertEqual((summary["rc"], summary["reason"], summary["failure_phase"]),
+                                 (1, "unexpected_reply", "protocol"))
 
     def test_stop_queue(self):
         for count in (1, 2, 5):
@@ -1326,6 +1370,36 @@ class Lifecycle(unittest.TestCase):
                 summary, _, _ = asyncio.run(self.timed_run(cost=cost, exit_at=exit_at))
                 self.assertEqual((summary["failure_phase"], summary["phase"]), ("delivery", "session/prompt"))
                 self.assertEqual(summary["reason"], "out_copy_failed")
+
+    def test_reap_previous_group(self):
+        path = self.d/"slot.acp-cleanup.json"
+        root = dict(ppid=str(os.getpid()), pgid="100", uid="501", start="Thu Dec 17 07:24:30 2026", comm="agy")
+        child = dict(root, ppid="100", pgid="120")
+        orphan = {"120": dict(child, ppid="1")}
+        family = bridge.ACPFamily(path, "100", {"100": root, "101": child})
+        family.save("tracking")
+        client = Mock(abort_answer=None, pending={}, drain_received=AsyncMock())
+        with patch.object(bridge, "acp_processes") as ps, patch.object(os, "kill") as kill, \
+                patch.object(bridge, "SELFTEST", True), patch.dict(os.environ, FOREMAN_TEST_ACP_SCALE=".01"):
+            ps.return_value = {"101": child, **orphan}
+            family.sample()
+            self.assertEqual(family.group_only, {"120"})
+            ps.return_value.update({"101": dict(child, pgid="130"), "130": dict(child, ppid="1", pgid="130")})
+            family.sample()
+            self.assertEqual(family.group_only, {"120", "130"})
+            ps.return_value = orphan
+            asyncio.run(bridge.reap_acp(client, family, Mock(returncode=0), Mock(done=lambda: True), Mock(when=None)))
+            kill.assert_not_called()
+            self.assertTrue(path.exists())
+            book = mail.load(path)
+            self.assertEqual(book["state"], "residual")
+            self.assertIn("120", book["pgids"])
+            for state in ("residual", "unverified"):
+                mail.write_json(path, dict(book, state=state))
+                with self.assertRaisesRegex(RuntimeError, "仅同组 PID 120"):
+                    bridge.recheck_acp(path, [])
+                self.assertTrue(path.exists())
+            kill.assert_not_called()
 
     def test_reap_nonroot_group(self):
         async def run(recover):

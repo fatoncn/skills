@@ -322,8 +322,7 @@ def descendants(rows, parents, excluded=()):
     return {pid: rows[pid] for pid in live - parents}
 
 
-def registered_group_processes(rows, recorded):
-    pgids = {row["pgid"] for _, row in recorded}
+def registered_group_processes(rows, pgids):
     return {pid: row["pgid"] for pid, row in rows.items() if row["pgid"] in pgids}
 
 
@@ -349,6 +348,7 @@ class ACPFamily:
         self.deadline = self.failed_since = None
         self.ps_failures = 0
         self.signalled = False
+        self.pgids = set()  # 成员换组或 PID 复用不能抹掉已登记的组
         self.group_only = set()
         self.path, self.root, self.members = path, root, members
         self.unverified, self.bridge_pid = False, os.getpid()
@@ -369,7 +369,8 @@ class ACPFamily:
 
     def save(self, state):
         try:
-            write_json(self.path, dict(state="unverified" if self.unverified else state, bridge_pid=self.bridge_pid, root=self.root, members=self.members, lost=self.lost),
+            write_json(self.path, dict(state="unverified" if self.unverified else state, bridge_pid=self.bridge_pid, root=self.root,
+                                       members=self.members, pgids=sorted(self.pgids), lost=self.lost),
                        readonly=self.readonly)
         except OSError:
             if self.path.suffix != ".checking":
@@ -433,8 +434,13 @@ class ACPFamily:
         self.members.update(new)
         live.update(new)
         # 退出父链的新后代先登记，下一帧独立核实后才可发信号。
+        exiting = {p for p in exiting if (p, self.members[p]["start"]) not in self.conflicts}
         pending = descendants(rows, exiting, live | conflicts) if exiting else {}
         self.members.update(pending)
+        self.pgids.update(row["pgid"] for row in before.values())
+        self.pgids.update(row["pgid"] for row in self.members.values())
+        if self.lost and self.lost["path"] == "conflict":
+            self.pgids.add(self.lost["new"]["pgid"])
         if self.members != before or self.unverified != was_lost:
             self.save(state)
         if sig:
@@ -449,10 +455,7 @@ class ACPFamily:
         if self.publish and self.members != before:
             self.source = "publish"
             self.publish()
-        recorded = self.members.items()
-        if self.lost and self.lost["path"] == "conflict":
-            recorded = [*recorded, (self.lost["pid"], self.lost["new"])]
-        grouped = registered_group_processes(rows, recorded)
+        grouped = registered_group_processes(rows, self.pgids)
         self.group_only = grouped.keys() - live - conflicts - pending.keys()
         if state == "residual":
             return {"已核实存活": live, "代次冲突（已复用）": conflicts, "等待确认退出": pending,
@@ -480,15 +483,22 @@ def recheck_unverified(record, checking, book, deadline):
     rows, _, exiting = acp_snapshot(deadline, members)
     live = {pid for pid, row in recorded if pid in rows and rows[pid]["start"] == row["start"]}
     verified = {p for p in live & members.keys() if all(rows[p][k] == members[p][k] for k in ("start", "uid"))}
+    if lost and lost["path"] == "conflict" and members.get(lost["pid"], {}).get("start") == lost["old"]["start"]:
+        exiting.discard(lost["pid"])
+        verified.discard(lost["pid"])
     new = descendants(rows, verified | exiting, live - verified)
+    pgids = set(book.get("pgids", ())) | {row["pgid"] for _, row in recorded}
+    observed = {rows[p]["pgid"] for p in verified | new.keys()}
     if new:
         if new.keys() & members.keys():
             raise ValueError  # 不覆盖已复用 PID 的旧代次和进程组
         members.update(new)
-        write_json(checking, book)
         live.update(new)
-        recorded.extend(new.items())
-    grouped = registered_group_processes(rows, recorded)
+    if new or observed - pgids:
+        pgids.update(observed)
+        book["pgids"] = sorted(pgids)
+        write_json(checking, book)
+    grouped = registered_group_processes(rows, pgids)
     groups = set(grouped.values())
     others = grouped.keys() - live
     if live or groups:
@@ -527,6 +537,10 @@ def recheck_acp(record, active, stop=None, deadline=None):
                 return True
             family = ACPFamily(record, old["root"], old["members"])
             family.validate(old["bridge_pid"])
+            pgids = old.get("pgids", [])
+            if not isinstance(pgids, list) or any(not re.fullmatch(r"[1-9][0-9]*", g) for g in pgids):
+                raise ValueError
+            family.pgids.update(pgids)
             if old["state"] == "unverified":
                 record.rename(checking)
                 return recheck_unverified(record, checking, old, deadline)
@@ -631,7 +645,6 @@ async def reap_acp(client, family, proc, reader, stop):
                     family.save("unverified")
                 else:
                     family.path.unlink()
-                await client.drain_received()
                 return family.signalled
             await pause(.01 if sent_kill else .08)
     family.save("residual" if last_live else "unverified")
@@ -675,6 +688,7 @@ async def run_acp(req, stem, jsonl, stderr_path, stack, stop):
     client.phase = "preflight"
     proc = job = family = failure = down = None
     forced = False
+    late_failure = None
     try:
         consent = req.get("full_access_reason")
         require(req.get("user_explicitly_approved_full_access") is True and isinstance(consent, str)
@@ -760,6 +774,12 @@ async def run_acp(req, stem, jsonl, stderr_path, stack, stop):
             reader.cancel()
             await asyncio.gather(reader, return_exceptions=True)
             reaping.unlink(missing_ok=True)
+            # 核清和硬截止都消费已收到的帧。迟到的协议错误属于执行结果。
+            try:
+                await client.drain_received()
+            except Exception as exc:
+                late_failure = str(exc) if isinstance(exc, ProtocolError) else type(exc).__name__
+                client.emit("protocol_error", phase=client.phase, reason=late_failure)
     meta = scan(client.events)["antigravity_meta"]
     decision = meta["decision"]
     rc, reason = decision["rc"], decision["reason"]
@@ -777,6 +797,8 @@ async def run_acp(req, stem, jsonl, stderr_path, stack, stop):
     if cleanup and rc != 143 and not preserve:
         rc, reason = 1, "cleanup_unverified"
     stage = "cleanup" if (forced or cleanup) and not preserve else "protocol"
+    if late_failure and not (failure or down or stop.is_set()):
+        rc, reason, stage = (1 if ready or client.early_text else 3), late_failure, "protocol"
     mid = decision.get("messageId")
     body = meta["messages"].get(mid, {}).get("text", "")
     note = ""
