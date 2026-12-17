@@ -1287,6 +1287,42 @@ class Lifecycle(unittest.TestCase):
                 self.assertEqual((summary["failure_phase"], summary["phase"]), ("delivery", "session/prompt"))
                 self.assertEqual(summary["reason"], "out_copy_failed")
 
+    def test_reap_nonroot_group(self):
+        async def run(recover):
+            path = self.d / "slot.acp-cleanup.json"
+            root = dict(ppid=str(os.getpid()), pgid="76315", uid="501", start="Wed Dec 16 15:06:26 2026", comm="agy")
+            parent = dict(root, ppid="76315", pgid="71215", comm="python")
+            orphan = {"71291": dict(parent, ppid="1")}
+            family = bridge.ACPFamily(path, "76315", {"76315": root, "71215": parent})
+            family.save("tracking")
+            clock = 0.
+            async def sleep(seconds):
+                nonlocal clock
+                clock += seconds
+            def sample(timeout):
+                nonlocal clock
+                if ps.call_count == 1:
+                    return {"71215": parent}
+                if recover and ps.call_count > 2:
+                    return orphan
+                clock += timeout
+                raise subprocess.TimeoutExpired("ps", timeout)
+            client = Mock(abort_answer=None, pending={}, drain_received=AsyncMock())
+            with patch.object(time, "monotonic", lambda: clock), patch.object(asyncio, "sleep", sleep), \
+                    patch.object(bridge, "acp_processes", side_effect=sample) as ps, patch.object(os, "kill") as kill:
+                await bridge.reap_acp(client, family, Mock(returncode=0), Mock(done=lambda: True), Mock(when=None))
+                self.assertEqual(mail.load(path)["state"], "residual")
+                if recover:
+                    client.emit.assert_called_with("group_only", pids=["71291"])
+                ps.side_effect, ps.return_value = None, orphan
+                with self.assertRaisesRegex(RuntimeError, "仅同组 PID 71291"):
+                    bridge.recheck_acp(path, [])
+                self.assertNotIn("71291", mail.load(path)["members"])
+                kill.assert_not_called()
+        for recover in (True, False):
+            with self.subTest(recover=recover):
+                asyncio.run(run(recover))
+
     def test_reap_budget(self):
         async def run(cancel, fast=False):
             clock = 0.
@@ -1599,7 +1635,10 @@ class Lifecycle(unittest.TestCase):
             self.assertFalse(family.unverified)
             ps.return_value = {"58172": orphan}
             self.assertEqual([family.sample() for _ in range(3)], [{"58172"}] * 3)  # T:84–86
-            ps.return_value = {"42": orphan}  # 独立同名外来进程
+            ps.return_value = {"42": orphan}  # 仅同组，阻止清账但不发信号
+            self.assertTrue(family.sample(signal.SIGTERM))
+            kill.assert_not_called()
+            ps.return_value = {"42": dict(orphan, pgid="42")}  # 独立同名外来进程
             self.assertFalse(family.sample(signal.SIGTERM))
             ps.return_value = {"58172": orphan}
             family.sample(signal.SIGTERM)

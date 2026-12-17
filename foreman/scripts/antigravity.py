@@ -316,6 +316,11 @@ def descendants(rows, parents, excluded=()):
     return {pid: rows[pid] for pid in live - parents}
 
 
+def registered_group_processes(rows, recorded):
+    pgids = {row["pgid"] for _, row in recorded}
+    return {pid: row["pgid"] for pid, row in rows.items() if row["pgid"] in pgids}
+
+
 class ACPFamily:
     lost, emit, slow, phase = None, None, 0, "initial"
 
@@ -337,6 +342,7 @@ class ACPFamily:
         self.deadline = self.failed_since = None
         self.ps_failures = 0
         self.signalled = False
+        self.group_only = set()
         self.path, self.root, self.members = path, root, members
         self.unverified, self.bridge_pid = False, os.getpid()
 
@@ -462,11 +468,12 @@ class ACPFamily:
         if self.publish and self.members != before:
             self.source = "publish"
             self.publish()
+        grouped = registered_group_processes(rows, self.members.items())
+        self.group_only = grouped.keys() - live - conflicts - pending
         if state == "residual":
-            group = {p for p, row in rows.items() if row["pgid"] == self.root}
             return {"已核实存活": live, "代次冲突（已复用）": conflicts, "等待确认退出": pending,
-                    "仅同组": group - live - conflicts - pending}
-        return live or pending or any(row["pgid"] == self.root for row in rows.values())
+                    "仅同组": self.group_only}
+        return live or pending or bool(grouped)
 
 
 def acp_outsiders(active, stop=None, deadline=None):
@@ -503,8 +510,7 @@ def recheck_unverified(record, checking, book, deadline):
         write_json(checking, book)
         live.update(new)
         recorded.extend(new.items())
-    pgids = {row["pgid"] for _, row in recorded}
-    grouped = {pid: row["pgid"] for pid, row in rows.items() if row["pgid"] in pgids}
+    grouped = registered_group_processes(rows, recorded)
     groups = set(grouped.values())
     others = grouped.keys() - live
     if live or groups:
@@ -650,6 +656,8 @@ async def reap_acp(client, family, proc, reader, stop):
                 return family.signalled
             await pause(.01 if sent_kill else .08)
     family.save("residual" if last_live else "unverified")
+    if family.group_only:
+        client.emit("group_only", pids=sorted(family.group_only))
     return family.signalled
 
 
