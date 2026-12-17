@@ -622,6 +622,9 @@ def trace_on_failure(test):
 
 
 class Lifecycle(unittest.TestCase):
+    # 轮次计时从启动前开始，给根身份采样和假服务端握手留出时间，再触发超时取消。
+    HOLD_TIMEOUT = 5
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -717,7 +720,7 @@ class Lifecycle(unittest.TestCase):
             return await reap(client, family, proc, reader, stop)
         with patch.dict(os.environ, self.env, ACP_CASE="hold", FOREMAN_TEST_ACP_SCALE="1"), \
                 patch.object(bridge, "SELFTEST", True), patch.object(bridge, "reap_acp", late_child):
-            self.assertEqual(bridge.run_bridge(self.request("hold", timeout=1)), 143)
+            self.assertEqual(bridge.run_bridge(self.request("hold", timeout=self.HOLD_TIMEOUT)), 143)
         self.assertTrue((self.d/"ready").exists())
         self.assertFalse((self.d/"slot.acp-cleanup.json").exists())
 
@@ -1058,7 +1061,7 @@ class Lifecycle(unittest.TestCase):
     @trace_on_failure
     def test_cancel(self):
         for release in (True, False):
-            proc = self.launch("hold", concurrency=1, timeout=10 if release else 1)
+            proc = self.launch("hold", concurrency=1, timeout=10 if release else self.HOLD_TIMEOUT)
             if release:
                 for _ in range(100):
                     if (self.d / "ready").exists():
