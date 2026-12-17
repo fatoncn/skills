@@ -537,6 +537,7 @@ newest = max(glob.glob(sys.argv[2] + "/run-*.jsonl"), key=lambda f: int(f.rsplit
 sums = [json.loads(l) for l in open(newest) if '"turn_summary"' in l]
 assert sums and sums[-1].get("status") != "not_started" and sums[-1].get("rc") != 3, sums
 PY
+expect_rc   "释放 --full-access 常驻执行体" 0 "$F" release 2 --thread fullturn
 expect_rc   "未配 full_access 的角色不受影响（假 codex）" 4 "$F" run 2 --pr a --role research --writable "$T/deliver" --prompt "$T/brief.md" --title "调研-对照" --timeout 30
 req_nofa="$(ls -t "$FOREMAN_HOME"/projects/proj/issues/*/2/run-*.request.json 2>/dev/null | head -1)"
 [ -n "$req_nofa" ] && python3 -c 'import json,sys; r=json.load(open(sys.argv[1])); assert r["sandbox"]=="workspace-write", r["sandbox"]' "$req_nofa" && [ ! -e "${req_nofa%.request.json}.full-access" ] && ok "未配 full_access 的角色仍是 workspace-write" || bad "full_access 串到了别的角色"
