@@ -1,5 +1,6 @@
 """只读轮次标记。等待者持有登记文件的锁，mtime 是心跳。"""
 import argparse
+from contextlib import nullcontext
 import fcntl
 import json
 import os
@@ -64,6 +65,23 @@ def dispatching(directory):
     return False
 
 
+def recheck_missing(stem):
+    # 转引导会在派发锁内删除整轮文件。锁忙或无法确认时留到下一轮。
+    lock = stem.parent / ".runs.lock"
+    try:
+        with (lock.open() if lock.exists() else nullcontext()) as file:
+            if file:
+                fcntl.flock(file, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            names = {name for name in os.listdir(stem.parent) if name.startswith(stem.name + ".")}
+            if not names:
+                return "WITHDRAWN"
+            if names.intersection(stem.name + ext for ext in (".rc", ".cancelled", ".lost")):
+                return None  # 判活后才发布终态，下次按完整标记读取
+            return "MISSING"
+    except OSError:
+        return None
+
+
 def state(stem, thread):
     if stem.with_suffix(".cancelled").exists():
         return "CANCELLED"
@@ -97,7 +115,7 @@ def state(stem, thread):
     return "MISSING"
 
 
-MARKER = re.compile(r"((?:run|review)-\d+)\.(started|pid|rc|cancelled|lost|check\.rc|check\.pending|argv)$")
+MARKER = re.compile(r"((?:run|review)-\d+)\.(started|pid|rc|cancelled|lost|check\.rc|check\.status|check\.pending|argv)$")
 
 
 def discover(projects, project, issues, stamps, pending, started_ns):
@@ -138,15 +156,18 @@ def discover(projects, project, issues, stamps, pending, started_ns):
                         continue
                     known.add(stem)
                     terminal = markers & {"rc", "cancelled", "lost", "check.rc"}
-                    if started_ns is not None and terminal:
+                    if stamp is None and terminal:
                         try:
                             latest = max(stem.with_suffix("." + m).stat().st_mtime_ns for m in terminal)
                             if latest < started_ns:
-                                if "check.pending" not in markers:
+                                if not markers & {"check.pending", "check.status"}:
                                     continue
                                 if check_state(stem) != "CHECKING":
-                                    # 枚举后才发布的检查终态也参与首扫时间比较。
-                                    ends = (stem.with_suffix(ext) for ext in (".check.rc", ".check.status"))
+                                    # 检查可能在枚举前后异常结束，只发布 FAILED 并删除 pending。
+                                    ends = [stem.with_suffix(".check.rc")]
+                                    status = stem.with_suffix(".check.status")
+                                    if re.match(r"^FAILED(:|$)", read(status)):
+                                        ends.append(status)
                                     if not any(p.exists() and p.stat().st_mtime_ns >= started_ns for p in ends):
                                         continue
                         except OSError:
@@ -187,19 +208,19 @@ def watch(home, project, registry, args):
     try:
         with path.open("w") as file:
             while True:
-                discover(home / "projects", project, issues, stamps, pending, started_ns if first else None)
+                discover(home / "projects", project, issues, stamps, pending, started_ns)
                 events = []
                 for stem in list(pending):
                     kind, number = stem.name.split("-")
                     thread = read(stem.with_suffix(".thread"), "implement" if kind == "run" else stem.name)
                     status = state(stem, thread)
-                    if status == "MISSING" and pending[stem] in (None, "RELEASING"):
-                        # 从未观察到存活，不计入在跑或报 DEAD。目录变化后仍能接住迟到的 rc。
+                    if status == "MISSING":
+                        status = "UNSEEN" if pending[stem] in (None, "RELEASING") else recheck_missing(stem)
+                    if status in ("WITHDRAWN", "UNSEEN"):
+                        # 撤销或从未观察到存活。允许同号重派，也能接住迟到的 rc。
                         del pending[stem]
                         stamps[stem.parent][2].discard(stem)
                         continue
-                    if status == "MISSING" and dispatching(stem.parent):
-                        status = None
                     if status in ("MISSING", "RELEASING"):
                         if pending[stem] != status:
                             pending[stem] = status

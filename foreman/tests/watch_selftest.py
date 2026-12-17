@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import active_counts
+import codex_appserver
 import watch
 
 
@@ -104,6 +105,28 @@ class WatchTest(unittest.TestCase):
         self.assertLess(out.index("run#4 DEAD"), out.index("review#2 DEAD"))
         self.assertIn("事件=4", out)
 
+    def test_queue_to_steer_and_reuse(self):
+        queue = self.ticket / "hold-implement/queue"
+        queue.mkdir(parents=True)
+        (queue / "run-4.request.json").write_text("{}")
+        (self.ticket / "meta.json").write_text('{"threads":{"implement":{"runs":["run-4"]}}}')
+        stem = self.ticket / "run-4"
+        stem.with_suffix(".thread").write_text("implement")
+        stem.with_suffix(".pid").write_text(str(os.getpid()))
+        stem.with_suffix(".request.json").write_text("{}")
+        stem.with_suffix(".prompt.md").write_text("task")
+
+        def steer():
+            codex_appserver.submit_steer(self.ticket, "implement", None, None, 4)
+            self.assertFalse(any(self.ticket.glob("run-4.*")))
+
+        with patch.object(codex_appserver, "hold_process", return_value=True):
+            out = self.replay(steer, lambda: None, lambda: stem.with_suffix(".pid").write_text(str(os.getpid())),
+                              lambda: stem.with_suffix(".rc").write_text("0"))
+        self.assertIn("在跑=1", out.splitlines()[0])
+        self.assertNotIn("DEAD", out)
+        self.assertEqual(out.count("run#4 DONE rc=0"), 1)
+
     def test_recreate(self):
         def finish():
             self.ticket.mkdir(exist_ok=True)
@@ -123,6 +146,23 @@ class WatchTest(unittest.TestCase):
         visible = [[self.ticket.parent], [self.ticket]]
         with patch.object(Path, "glob", side_effect=visible + [[]] + visible):
             self.assertIn("事件=0", self.replay(lambda: None, lambda: None))
+
+        os.utime(self.ticket / "run-1.rc", ns=(1, 1))
+        with patch.object(Path, "glob", side_effect=[[]] + visible), patch.object(watch.time, "time_ns", return_value=100):
+            out = self.replay(lambda: (self.ticket / "run-2.rc").write_text("0"))
+        self.assertNotIn("run#1", out)
+        self.assertIn("run#2 DONE rc=0", out)
+
+    def test_failed_check_before_listing(self):
+        for n, status in enumerate(("FAILED: check worker 异常退出", "SKIPPED", "UNCONFIGURED"), 1):
+            rc = self.ticket / f"run-{n}.rc"
+            rc.write_text("0")
+            os.utime(rc, ns=(1, 1))
+            rc.with_suffix(".check.status").write_text(status)
+        with patch.object(watch.time, "time_ns", return_value=100):
+            out = self.replay()
+        self.assertIn("run#1 DONE rc=0", out)
+        self.assertIn("事件=1", out)
 
     def test_scope_and_waiting(self):
         other = self.home / "projects/q/issues/r"
