@@ -1404,12 +1404,14 @@ class Lifecycle(unittest.TestCase):
     def test_incomplete_ps(self):
         start = "Wed Dec 16 15:06:26 2026"
         root = dict(ppid=str(os.getpid()), pgid="100", uid="501", start=start, comm="agy")
-        family = bridge.ACPFamily(self.d / "ledger", "100", {"100": root})
         table = f"{os.getpid()} 1 9 501 S {start} bridge\n100 {os.getpid()} 100 501 S {start} agy"
-        with patch.object(subprocess, "run", side_effect=[Mock(stdout=table+"\n200 1"), Mock(stdout=table)]):
-            self.assertIsNone(family.sample())
-            self.assertEqual(family.sample(), {"100"})
-            self.assertEqual((family.failed_since, family.ps_failures, family.unverified), (None, 1, False))
+        for incomplete in ("200 1", f"200 1 200 501 S {start}"):
+            with self.subTest(incomplete=incomplete):
+                family = bridge.ACPFamily(self.d / "ledger", "100", {"100": root})
+                with patch.object(subprocess, "run", side_effect=[Mock(stdout=table+"\n"+incomplete), Mock(stdout=table)]):
+                    self.assertIsNone(family.sample())
+                    self.assertEqual(family.sample(), {"100"})
+                    self.assertEqual((family.failed_since, family.ps_failures, family.unverified), (None, 1, False))
 
     def test_ps_unknown(self):
         root = dict(ppid=str(os.getpid()), pgid="100", start="Wed Dec 16 15:06:26 2026", comm="agy", uid="501")
