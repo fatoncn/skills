@@ -14,7 +14,7 @@ antigravity_selftest() {
   }
 
   echo "== antigravity 引擎（beta）=="
-  if python3 -B "$SKILL_DIR/tests/antigravity_acp_replay.py" > "$T/agy-acp.out" 2>&1; then
+  if "${agy_env[@]}" python3 -B "$SKILL_DIR/tests/antigravity_acp_replay.py" > "$T/agy-acp.out" 2>&1; then
     ok "antigravity ACP 协议、配置与交付回放"
   else
     bad "antigravity ACP 回放" "$(tail -20 "$T/agy-acp.out")"

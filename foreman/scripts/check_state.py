@@ -16,6 +16,17 @@ def _read(path: Path) -> str:
         return ""
 
 
+def pid_alive(pid: int) -> bool:
+    """权限不足仍有进程；探活失败时只把明确不存在的 PID 判死。"""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        pass
+    return True
+
+
 def check_state(prefix) -> str:
     prefix = Path(prefix)
     pending = Path(str(prefix) + ".check.pending")
@@ -31,11 +42,12 @@ def check_state(prefix) -> str:
     if rc != "0":
         return "TERMINAL"
     try:
-        pid = int(_read(Path(str(prefix) + ".check.pid")))
-        os.kill(pid, 0)
-    except (OSError, ValueError):
+        pid = int(Path(str(prefix) + ".check.pid").read_text())
+        return "CHECKING" if pid > 0 and pid_alive(pid) else "WORKER_GONE"
+    except (FileNotFoundError, ValueError, OverflowError):
         return "WORKER_GONE"
-    return "CHECKING"
+    except OSError:
+        return "CHECKING"
 
 
 def check_result(prefix) -> str:

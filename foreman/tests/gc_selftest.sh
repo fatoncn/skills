@@ -449,7 +449,7 @@ PY
     ok "项目根校验只用 stdout，Python 导入诊断保留在 stderr"
   else bad "项目根校验误收导入诊断"; fi
 
-  if (cd "$GC_PROJECT" && "$F" status held) > "$T/gc-hold-status" &&
+  if (cd "$GC_PROJECT" && "$F" status held unreadable-hold) > "$T/gc-hold-status" &&
     grep -q '^HOLD   unreadable-hold .*线程「blocked」' "$T/gc-hold-status" &&
     ! grep -q '^HOLD   held .*线程「blocked」' "$T/gc-hold-status"; then
     ok "status 保留无法核实的 hold，排除确认失联的 hold"

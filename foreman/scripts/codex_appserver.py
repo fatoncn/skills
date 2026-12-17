@@ -409,7 +409,7 @@ def original_prompt(directory, n, template):
     raise ValueError("原任务书和 run-N.prompt.md 都不可读，不能转引导")
 
 
-def process_argv(pid):
+def process_argv(pid, *, lengths=(4,)):
     """读取参数边界，避免把命令正文或带空格的路径错认成 serve 参数。"""
     if sys.platform == "darwin":
         import ctypes as c
@@ -423,7 +423,7 @@ def process_argv(pid):
             raise OSError(c.get_errno(), "KERN_PROCARGS2")
         data = buf.raw[:size.value]
         argc = int.from_bytes(data[:4], sys.byteorder)
-        if argc != 4:
+        if argc not in lengths:
             return []
         # argc、可执行文件路径、NUL 填充、argv；其后的环境变量不解码。
         data = data[4:].partition(b"\0")[2].lstrip(b"\0")

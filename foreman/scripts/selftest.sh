@@ -337,6 +337,13 @@ if [ -n "$req" ]; then
   printf '%s' "$release_pid" > "$rd/hold-release-test/bridge.pid"
   cp "$req" "$rd/hold-release-test/queue/run-88.request.json"; printf '%s' "$release_pid" > "$rd/run-88.pid"
   printf 'release-test' > "$rd/run-88.thread"; : > "$rd/run-88.argv"
+  start_fixture_hold "$rd/../other/hold-other"; other_pid=$fixture_pid
+  single_status="$("$F" status 1)"
+  if grep -q '^HOLD   1 .*release-test' <<< "$single_status" && ! grep -q '^HOLD   other ' <<< "$single_status"; then
+    ok "单票 status 只列本票 HOLD"
+  else bad "单票 status 的 HOLD 范围"; fi
+  kill "$other_pid"; wait "$other_pid" 2>/dev/null || true
+  rm -rf "$rd/../other"
   expect_grep "release 丢弃排队轮次" "已丢弃 run #88" "$F" release 1 --thread release-test
   [ "$(cat "$rd/run-88.rc" 2>/dev/null)" = 130 ] && ! kill -0 "$release_pid" 2>/dev/null && ok "release TERM 超时后 KILL 且轮次可读为 CANCELLED" || bad "release 强杀 / CANCELLED 状态"
   expect_grep "status 展示统一 CANCELLED 状态" "run#88.*CANCELLED.*release" "$F" status 1
@@ -351,6 +358,22 @@ expect_grep "经 PATH 上的软链调用（多跳、相对目标）能定位 ski
 # 用两个不同的活 PID 模拟执行体与自动检查，避免 PID 去重掩盖重复计数。
 count_dir="$FOREMAN_HOME/projects/pid-count/issues/test/1"
 mkdir -p "$count_dir"; printf '{}' > "$count_dir/meta.json"
+expect_grep "超时现场报告测试登记" "PR「here」" "$F" here 47
+timeout47_dir="$(dirname "$(find "$FOREMAN_HOME/projects/proj/issues" -path '*/47/meta.json' -print -quit)")"
+# 在 Python driver 接手之前固定 Bash worker，比较两张票和派发预检共用的全量计数。
+printf '%s\n' 'for ((i=0; i<300; i++)); do [ ! -f "$3/go" ] || break; sleep .1; done' > "$T/foreman.sh"
+bash "$T/foreman.sh" __exec "$T/proj/app" "$timeout47_dir" review 1 &
+worker_pid=$!
+printf '%s' "$worker_pid" > "$timeout47_dir/review-1.pid"
+printf claude > "$timeout47_dir/review-1.engine"
+count_all="$("$F" status | tail -1)"
+if grep -q 'claude: 1 /' <<< "$count_all" &&
+   [ "$("$F" status 1 | tail -1)" = "$count_all" ] &&
+   [ "$("$F" status 47 | tail -1)" = "$count_all" ]; then
+  ok "交接中的 Bash worker 在不同票与派发预检计数一致"
+else bad "Bash worker 漏计" "$count_all"; fi
+touch "$timeout47_dir/go"; wait "$worker_pid"
+rm -f "$timeout47_dir/go" "$timeout47_dir/review-1.pid" "$timeout47_dir/review-1.engine"
 start_fixture_hold "$count_dir/hold-implement"; count_run_pid=$fixture_pid
 sleep 300 & count_check_pid=$!
 for count_engine in codex claude; do
@@ -378,8 +401,6 @@ kill "$count_run_pid" "$count_check_pid" 2>/dev/null || true
 wait "$count_run_pid" "$count_check_pid" 2>/dev/null || true
 rm -rf "$FOREMAN_HOME/projects/pid-count"
 expect_grep "status 说明用时从派发起算且交接不归零" "QUEUED→RUNNING 不归零" "$F" status
-expect_grep "超时现场报告测试登记" "PR「here」" "$F" here 47
-timeout47_dir="$(dirname "$(find "$FOREMAN_HOME/projects/proj/issues" -path '*/47/meta.json' -print -quit)")"
 printf '%s\n' '{"_fleet":"thread","threadId":"timeout-test"}' '{"method":"item/started","params":{"item":{"id":"cmd-1","type":"commandExecution","command":"long-running-command"}}}' '{"method":"item/completed","params":{"item":{"id":"msg-1","type":"agentMessage","text":"partial progress"}}}' '{"_fleet":"turn_summary","rc":143,"status":"interrupted","hasFinalText":false}' > "$timeout47_dir/run-1.jsonl"
 : > "$timeout47_dir/run-1.stderr"; : > "$timeout47_dir/run-1.last.md"; printf 143 > "$timeout47_dir/run-1.rc"
 printf 'codex' > "$timeout47_dir/run-1.engine"; printf 'implement' > "$timeout47_dir/run-1.role"; printf 'here' > "$timeout47_dir/run-1.pr"; : > "$timeout47_dir/run-1.argv"
@@ -595,15 +616,16 @@ with open(sys.argv[2],"w") as f:
     row=json.dumps({"method":"selftest/noop","params":{},"_at":stamp})+"\n"
     f.write(row*120000)
 PY2
-( sleep 1.2; python3 - "$wait51_dir/run-1.jsonl" "$wait51_dir/run-2.jsonl" <<'PY2'
+# 两份初始进展快照都已建立后再注入同一批事件，避免慢机器把其中一条算进基线。
+wait51_timed="$( ( "$F" wait 51 --timeout 3 --interval 1 --progress 1 --no-report 2>&1 || true ) | python3 -c '
 import json,sys,time
-stamp=int(time.time()*1000)
-for path,text in zip(sys.argv[1:],("fast-progress","slow-progress")):
-    with open(path,"a") as f: f.write(json.dumps({"method":"item/completed","params":{"item":{"id":text,"type":"agentMessage","text":text}},"_at":stamp})+"\n")
-PY2
-) &
-wait51_timed="$( ( "$F" wait 51 --timeout 3 --interval 1 --progress 1 --no-report 2>&1 || true ) | python3 -c 'import sys,time
-for line in sys.stdin: print(f"{time.monotonic():.6f}\t{line.rstrip()}",flush=True)' )"
+for line in sys.stdin:
+    print(f"{time.monotonic():.6f}\t{line.rstrip()}",flush=True)
+    if line.startswith("==> 等待 "):
+        stamp=int(time.time()*1000)
+        for path,text in zip(sys.argv[1:],("fast-progress","slow-progress")):
+            with open(path,"a") as f: f.write(json.dumps({"method":"item/completed","params":{"item":{"id":text,"type":"agentMessage","text":text}},"_at":stamp})+"\n")
+' "$wait51_dir/run-1.jsonl" "$wait51_dir/run-2.jsonl" )"
 if printf '%s\n' "$wait51_timed" | python3 -c 'import sys
 rows=[line.rstrip().split("\t",1) for line in sys.stdin if "进展 51 run#" in line]
 assert len(rows)>=2, rows
@@ -1383,10 +1405,40 @@ p=pathlib.Path(sys.argv[1]); a=pathlib.Path(str(p)[:-len('.request.json')]+'.arg
 i=a.index(b'--resume'); assert a[i+1]==b'session-replay-001'
 PY2
 
-env FOREMAN_SELFTEST=1 CLAUDE_BIN="$SKILL_DIR/tests/claude_replay.py" CLAUDE_REPLAY_SCENARIO=question_answered "$F" run 1 --role implement --thread claude-question --engine claude --prompt "$T/brief.md" --title question --question-timeout 10 --detach --no-check >/dev/null
+python3 -B "$SKILL_DIR/tests/watch_selftest.py" && ok "watch 首扫、交接、换代、跨项目、连续提问和权限回放" || bad "watch 标记回放"
+
+# 先挂再派，覆盖从未出现过的轮号；多等一个周期验证不重复。
+expect_rc "watch 独立测试票登记" 0 "$F" here watch-run
+"$F" watch --issue watch-run,watch-test --timeout 15 > "$T/watch.out" &
+watch_pid=$!
+for _ in $(seq 1 100); do grep -q '^watch 项目=proj' "$T/watch.out" && break; sleep .1; done
+expect_no_grep "watch 覆盖的 detach 不提醒" "无人等待" env FOREMAN_SELFTEST=1 CLAUDE_BIN="$SKILL_DIR/tests/claude_replay.py" CLAUDE_REPLAY_SCENARIO=success "$F" run watch-run --role implement --thread watch-claude --engine claude --prompt "$T/brief.md" --title watch --timeout 30 --detach --no-check
+watch_dir="$FOREMAN_HOME/projects/proj/issues/another/watch-test"
+mkdir -p "$watch_dir"
+printf 4 > "$watch_dir/review-1.rc"
+printf 130 > "$watch_dir/run-2.rc"; touch "$watch_dir/run-2.cancelled" "$watch_dir/run-3.lost"
+wait "$watch_pid"
+if [ "$(grep -c '线程=watch-claude run#1 DONE rc=0' "$T/watch.out")" = 1 ] &&
+   [ "$(grep -c 'proj/another .*review#1 DONE rc=4 .*foreman report watch-test review1' "$T/watch.out")" = 1 ] &&
+   grep -q 'run#2 CANCELLED' "$T/watch.out" && grep -q 'run#3 DEAD' "$T/watch.out"; then
+  ok "watch 跨仓纳入新轮次且每个终态只报一次"
+else bad "watch 终态" "$(cat "$T/watch.out")"; fi
+grep -q '^watch 到期 事件=4' "$T/watch.out" && [ ! -e "$FOREMAN_HOME/listeners/watch-$watch_pid.json" ] &&
+  ok "watch 到期总结并注销" || bad "watch 到期或注销"
+printf '{"pid":%s,"project":"proj","issues":[],"targets":null,"ttl":90}' "$$" > "$FOREMAN_HOME/listeners/stale.json"
+env FOREMAN_SELFTEST=1 CLAUDE_BIN="$SKILL_DIR/tests/claude_replay.py" CLAUDE_REPLAY_SCENARIO=question_answered "$F" run 1 --role implement --thread claude-question --engine claude --prompt "$T/brief.md" --title question --question-timeout 10 --detach --no-check >"$T/uncovered.out" 2>"$T/uncovered.err"
+if [ "$?" -eq 0 ] && grep -q '无人等待.*foreman watch' "$T/uncovered.err" &&
+   ! grep -q '无人等待' "$T/uncovered.out" && tail -1 "$T/uncovered.out" | grep -q '^==> run #[0-9]* 已在后台启动'; then
+  ok "残留登记不抑制 run --detach 的 stderr 提醒，stdout 末行不变"
+else bad "run --detach 提醒或成功末行"; fi
+rm -f "$FOREMAN_HOME/listeners/stale.json"
 question_req="$(find "$steer_dir" -maxdepth 1 -name 'run-*.request.json' -print | sort -V | tail -1)"
 question_stem="${question_req%.request.json}"
 for _ in $(seq 1 100); do [ -f "$question_stem.questions.json" ] && break; sleep 0.05; done
+once_out="$("$F" watch --all-projects --issue 1 --once --timeout 4)"
+if grep -q '线程=claude-question .* WAITING .*foreman questions 1' <<< "$once_out" && [ "$(wc -l <<< "$once_out")" -eq 2 ]; then
+  ok "watch --once 立即报告已有 WAITING 后退出"
+else bad "watch --once WAITING" "$once_out"; fi
 questions_out="$("$F" questions 1 2>&1)"
 question_qid="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["questions"][0]["id"])' "$question_stem.questions.json" 2>/dev/null)"
 if [ -n "$question_qid" ] && printf '%s\n' "$questions_out" | grep -q "$question_qid"; then ok "Claude 提问可由 foreman questions 列出 qid"; else bad "Claude questions 未列出问题或 qid" "$questions_out"; fi
@@ -1520,8 +1572,14 @@ make_hold_fixture "$live94_dir" implement 1 "$live94_pid" here implement
 live94_state="$(cd "$T/nogit-cleanup" && "$F" status 94 2>&1 | grep 'run#1' | head -1)"
 (cd "$T/nogit-cleanup" && "$F" wait 94 --timeout 20 --interval 1 --no-report >"$T/live94.out" 2>&1; echo $? > "$T/live94.rc") &
 live94_wait=$!
+for _ in $(seq 1 100); do grep -q '等待 1 个会话' "$T/live94.out" && break; sleep .1; done
+listener_probe=(python3 "$SKILL_DIR/scripts/watch.py" covered "$FOREMAN_HOME" nogit-cleanup _nogit 94 run)
+if "${listener_probe[@]}" 1 && ! "${listener_probe[@]}" 2; then
+  ok "wait 登记仅覆盖快照内的轮次"
+else bad "wait 登记范围"; fi
 sleep 2; kill "$live94_pid" 2>/dev/null; wait "$live94_pid" 2>/dev/null || true
 wait "$live94_wait" 2>/dev/null || true
+if "${listener_probe[@]}" 1; then bad "wait 结束仍有登记"; else ok "wait 结束后不再覆盖"; fi
 live94_rc="$(cat "$T/live94.rc" 2>/dev/null)"
 if [ "$live94_rc" = 1 ] && grep -q 'DEAD' "$T/live94.out"; then ok "wait 期间执行体失联返回 1"; else bad "wait 期间执行体失联应返回 1" "rc=$live94_rc state=$live94_state $(cat "$T/live94.out" 2>/dev/null)"; fi
 (cd "$T/nogit-cleanup" && "$F" cleanup 94 --force >/dev/null 2>&1) || true
