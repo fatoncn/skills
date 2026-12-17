@@ -685,6 +685,8 @@ class Lifecycle(unittest.TestCase):
         self.fail("未到达预期状态 " + "".join(f.read_text() for f in self.d.glob("*.stderr")))
 
     def test_startup_overlap(self):
+        # 两个桥都跑真实 ps，给自然退出留足正常回收预算。
+        self.env["FOREMAN_TEST_ACP_SCALE"] = "1"
         prefix = self.req["slot_prefix"]
         async def barrier(*args, **kwargs):
             child = await open_acp(*args, **kwargs)
@@ -763,7 +765,9 @@ class Lifecycle(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "无法核实"):
                     bridge.reserve_acp(prefix, None, 3)
             bridge.write_slot(fd, **info)
-            with patch.object(bridge, "acp_processes", return_value={"101": dict(row, ppid="1")}):
+            with patch.object(bridge, "acp_processes", return_value={"101": dict(row, ppid="1", pgid="42", comm="(agy)")}):
+                bridge.reserve_acp(prefix, None, 3)
+            with patch.object(bridge, "acp_processes", return_value={"101": dict(row, ppid="1", uid="502")}):
                 with self.assertRaisesRegex(RuntimeError, "外来"):
                     bridge.reserve_acp(prefix, None, 3)
             with patch.object(bridge, "acp_processes", return_value={"100": dict(row, ppid="1")}):
@@ -1136,29 +1140,16 @@ class Lifecycle(unittest.TestCase):
         ):
             start = f"Wed Dec 16 15:06:{second} 2026"
             old = dict(ppid=parent, pgid=group, uid="501", start=start, comm=comm)
-            for stat, name, pgid, conflict in (("S", after, group, False), ("?E", "other", group, False),
-                                               ("Z+", "other", group, False), ("R", "other", group, True),
-                                               ("S", after, "42", True)):
+            for stat in ("S", "?E", "Z+"):
                 family = bridge.ACPFamily(self.d / "ledger.json", group, {pid: old})
-                events = []
-                family.emit = lambda event, **data: events.append((event, data))
-                table = f"{os.getpid()} 1 9 501 S {start} bridge\n{pid} 1 {pgid} 501 {stat} {start} {name}"
+                bridge_row = f"{os.getpid()} 1 9 501 S {start} bridge"
                 with patch.object(subprocess, "run") as ps, patch.object(os, "kill") as kill:
-                    ps.return_value.stdout = table
-                    if stat == "S" and not conflict:
-                        self.assertEqual(family.sample(signal.SIGTERM), {pid})
-                        self.assertFalse(family.unverified)
-                        ps.return_value.stdout = table.splitlines()[0]
-                        self.assertFalse(family.sample(signal.SIGTERM))
-                    else:
-                        self.assertEqual(family.sample(signal.SIGTERM), conflict and pgid == group)
+                    ps.return_value.stdout = f"{bridge_row}\n{pid} 1 {group} 501 {stat} {start} {after}"
+                    self.assertEqual(family.sample(), {pid} if stat == "S" else False)
+                    ps.return_value.stdout = bridge_row
+                    self.assertFalse(family.sample(signal.SIGTERM))
                     kill.assert_not_called()
-                self.assertEqual(family.unverified, conflict)
-                if conflict:
-                    self.assertEqual(events, [("tracking_lost", family.lost)])
-                    self.assertEqual((family.lost["path"], family.lost["new"]["stat"]), ("conflict", stat))
-                else:
-                    self.assertEqual(events, [])
+                    self.assertFalse(family.unverified)
 
     def test_exiting_parent(self):
         path, start = self.d / "slot.acp-cleanup.json", "Wed Dec 16 15:06:26 2026"
@@ -1174,7 +1165,7 @@ class Lifecycle(unittest.TestCase):
             self.assertEqual(family.sample(signal.SIGTERM), {"75785"})
             kill.assert_not_called()
 
-    def test_pending_descendants(self):
+    def test_adopted_descendants(self):
         for root, parent, child, group in (("68777", "74977", "75785", "75785"),
                                            ("76315", "71215", "71291", "71215")):
             path = self.d / "slot.acp-cleanup.json"
@@ -1183,7 +1174,7 @@ class Lifecycle(unittest.TestCase):
             family = bridge.ACPFamily(path, root, {root: dict(row, ppid=str(os.getpid()), pgid=root), parent: row})
             with patch.object(bridge, "acp_processes") as ps, patch.object(os, "kill") as kill:
                 ps.return_value = {parent: dict(row, ppid="1", comm="(node)"), child: process}
-                self.assertEqual(family.sample(signal.SIGTERM), {parent, child})
+                self.assertEqual(family.sample(), {parent, child})
                 kill.assert_not_called()
                 self.assertEqual(mail.load(path)["members"][child], process)
                 ps.return_value = {child: dict(process, ppid="1")}
@@ -1192,46 +1183,76 @@ class Lifecycle(unittest.TestCase):
                 ps.return_value = {}
                 self.assertFalse(family.sample())
 
-    def test_parenthesized_survivor(self):
-        root = dict(ppid="99", pgid="100", uid="501", comm="agy", start="Wed Dec 16 15:06:26 2026")
-        child = dict(root, ppid="100", pgid="101", comm="node")
-        adopted = dict(child, ppid="1")
-        renamed = dict(adopted, comm="(node)")
+    def test_adopted_survivor(self):
+        old = dict(ppid="45235", pgid="45383", uid="501", start="Thu Dec 17 07:24:30 2026",
+                   comm="/opt/homebrew/Cellar/node@24/24.16.0/bin/node")
         path = self.d / "slot.acp-cleanup.json"
-        with patch.object(bridge, "acp_processes") as ps, patch.object(os, "kill") as kill:
-            for first in (renamed, adopted):
-                family = bridge.ACPFamily(path, "100", {"100": root, "101": child})
-                ps.return_value = {"101": first}
-                self.assertEqual(family.sample(), {"101"})
-                self.assertFalse(family.unverified)
-                ps.return_value = {"101": renamed}
-                family.sample(signal.SIGTERM)
-                self.assertEqual(family.lost["path"], "conflict")
-            kill.assert_not_called()
-            active = dict(agy_pid=100, bridge_pid=99, members={"100": root})
-            ps.return_value = {"99": root, "100": dict(root, ppid="1", comm="(agy)")}
-            self.assertEqual(bridge.acp_outsiders([active]), ["ACP 根进程身份变化"])
-            ps.return_value = {"99": root}
-            self.assertEqual(bridge.acp_outsiders([active]), [])
+        for survives in (False, True):
+            family = bridge.ACPFamily(path, "45383", {"45383": old})
+            client = Mock(abort_answer=None, pending={}, drain_received=AsyncMock())
+            with patch.object(bridge, "acp_processes") as ps, patch.object(os, "kill") as kill, \
+                    patch.object(bridge, "SELFTEST", True), patch.dict(os.environ, FOREMAN_TEST_ACP_SCALE=".05"):
+                ps.return_value = {"45383": dict(old, ppid="1", comm="(node)", stat="Ss")}
+                self.assertEqual([family.sample() for _ in range(3)], [{"45383"}] * 3)
+                self.assertEqual(family.members["45383"], dict(old, comm="(node)", current_ppid="1"))
+                if not survives:
+                    ps.return_value = {}
+                kill.side_effect = lambda *_: ps.return_value.clear()
+                self.assertEqual(asyncio.run(bridge.reap_acp(client, family, Mock(returncode=0),
+                                 Mock(done=lambda: True), Mock(when=None))), survives)
+                if survives:
+                    kill.assert_called_once_with(45383, signal.SIGTERM)
+                else:
+                    kill.assert_not_called()
+                self.assertFalse(family.unverified or path.exists())
 
     def test_tracking_lost(self):
         sample = bridge.ACPFamily._sample
+        path = self.d / "slot.acp-cleanup.json"
         def inject(f, sig, state):
-            if f.phase != "tool": return sample(f, sig, state)
-            rows = bridge.acp_processes()
-            rows[f.root].update(change)
-            with patch.object(bridge, "PS_WINDOW", 0), patch.object(bridge, "acp_processes", side_effect=error, return_value=rows), \
-                    patch.object(f, "publish", side_effect=OSError("publish")):
+            if not f.published or (f.phase != "tool" and not f.lost):
                 return sample(f, sig, state)
-        for path, error, change in (("exception", subprocess.TimeoutExpired("ps", 1), {}), ("exception", ValueError("missing lstart"), {}),
-                                    ("conflict", None, dict(uid="other")), ("detached", None, dict(pgid="42", comm="new")), ("publish", None, dict(comm="new"))):
-            with patch.dict(os.environ, self.env, ACP_CASE="hold"), patch.object(bridge, "SELFTEST", True), patch.object(bridge.ACPFamily, "_sample", inject):
-                self.assertEqual(bridge.run_bridge(self.request("hold")), 1)
-            events = list(map(json.loads, (self.d/"hold.log").read_text().splitlines()))
-            book = mail.load((self.d/"slot.acp-cleanup.json").rename(self.d/"lost"))
+            child = dict(f.members[f.root], ppid=f.root, pgid="999999", uid="501")
+            f.members["999999"] = child
+            rows = bridge.acp_processes()
+            rows["999999"] = dict(child, uid="502", stat="Ss")
+            with patch.object(bridge, "acp_processes", return_value=rows):
+                return sample(f, sig, state)
+        for case, rc, reason in (("ok", 0, "latest"), ("last", 6, "no_report")):
+            with patch.dict(os.environ, self.env, ACP_CASE=case), patch.object(bridge, "SELFTEST", True), \
+                    patch.object(bridge.ACPFamily, "_sample", inject), patch.object(os, "kill") as kill:
+                self.assertEqual(bridge.run_bridge(self.request(case, out_path=str(self.d/"out"))), rc)
+                self.assertNotIn(999999, [c.args[0] for c in kill.call_args_list])
+            events = list(map(json.loads, (self.d/f"{case}.log").read_text().splitlines()))
+            summary = events[-1]["_foreman"]
+            self.assertEqual((summary["rc"], summary["reason"], summary["cleanup_unverified"]), (rc, reason, True))
+            body = (self.d/f"{case}.last.md").read_text()
+            self.assertEqual(body, (self.d/"out").read_text())
+            self.assertIn(f"清理未核清，账本 {path}，下次派发前会自动复查", body)
+            self.assertEqual("ACP 本轮失败" in body, bool(rc))
+            if rc:
+                self.assertIn(summary["cleanup_note"].strip(), summarize.scan(events)["notices"])
+            else:
+                self.assertEqual(summarize.scan(events)["final"], body)
+                self.assertTrue(body.endswith("  ## STATUS  \n答复"))
+            book = mail.load(path.rename(self.d/"lost"))
             self.assertEqual([{k: e[k] for k in book["lost"]} for e in events if e.get("acp") == "tracking_lost"], [book["lost"]])
-            self.assertEqual((book["state"], book["lost"]["path"], book["lost"]["phase"]), ("unverified", path, "tool"))
-            self.assertIn("cancelled", [e.get("stopReason") for e in events])
+            self.assertEqual((book["state"], book["lost"]["path"], book["lost"]["new"]["stat"]), ("unverified", "conflict", "Ss"))
+
+    def test_tracking_recovered(self):
+        sample = bridge.ACPFamily._sample
+        def inject(f, sig, state):
+            if f.phase == "tool" and not f.lost:
+                with patch.object(bridge, "PS_WINDOW", 0), patch.object(bridge, "acp_processes", side_effect=subprocess.TimeoutExpired("ps", 2)):
+                    return sample(f, sig, state)
+            return sample(f, sig, state)
+        with patch.dict(os.environ, self.env, ACP_CASE="ok"), patch.object(bridge, "SELFTEST", True), \
+                patch.object(bridge.ACPFamily, "_sample", inject):
+            self.assertEqual(bridge.run_bridge(self.request("recover")), 0)
+        events = list(map(json.loads, (self.d/"recover.log").read_text().splitlines()))
+        self.assertEqual([e["path"] for e in events if e.get("acp") == "tracking_lost"], ["exception"])
+        self.assertFalse(events[-1]["_foreman"]["cleanup_unverified"])
+        self.assertFalse((self.d/"slot.acp-cleanup.json").exists())
 
     async def timed_run(self, count=0, cost=.06, exit_at=2.93):
         # 仅替换启动握手、传输、时钟和 ps，实际消费队列并经过回收、交付、写 rc。
@@ -1443,17 +1464,15 @@ class Lifecycle(unittest.TestCase):
             self.assertFalse(path.exists())
 
     def test_tracking_gap(self):
-        table = bridge.acp_processes
-        def snapshot(timeout):
-            if ps.call_count in (2, 3):
-                # 两个工具事件可能在同一轮被消费，显式推进采样时钟跨过失败窗口。
-                if ps.call_count == 3:
-                    clock.monotonic.side_effect = lambda: time.monotonic() + .1
-                raise subprocess.TimeoutExpired("ps", timeout)
-            return table()
+        # 根身份核实后、会话发布前失核仍然阻断。
+        sample = bridge.ACPFamily._sample
+        def inject(f, sig, state):
+            result = sample(f, sig, state)
+            if f.phase == "initial":
+                raise subprocess.TimeoutExpired("ps", 2)
+            return result
         with patch.dict(os.environ, self.env, ACP_CASE="ok"), patch.object(bridge, "SELFTEST", True), \
-                patch.object(bridge, "time", wraps=time) as clock, patch.object(bridge, "PS_WINDOW", .05), \
-                patch.object(bridge, "acp_processes", side_effect=snapshot) as ps:
+                patch.object(bridge.ACPFamily, "_sample", inject):
             self.assertEqual(bridge.run_bridge(self.request("gap")), 1)
         path = self.d / "slot.acp-cleanup.json"
         book = mail.load(path)
@@ -1577,11 +1596,7 @@ class Lifecycle(unittest.TestCase):
             self.assertTrue(bridge.recheck_acp(path, []))
         self.assertEqual(len(list(self.d.glob("acp-cleanup-archive/*/*.json"))), 3)
 
-        old["lost"] = dict(path="detached", detached=["101"], ancestors={"101": child, "103": changed})
         path.write_text(json.dumps(old))
-        with patch.object(bridge, "acp_processes", return_value={"103": changed}):
-            with self.assertRaisesRegex(RuntimeError, "1 个 PID 103，存活进程组 102"):
-                bridge.recheck_acp(path, [])
         with patch.object(bridge, "acp_processes", return_value={}), \
                 patch.object(tempfile, "mkdtemp", side_effect=OSError(errno.ENOSPC, "archive")):
             with self.assertRaisesRegex(RuntimeError, "人工核对.*checking"):
@@ -1674,10 +1689,11 @@ class Lifecycle(unittest.TestCase):
             ps.return_value = {"58172": orphan}
             family.sample(signal.SIGTERM)
             kill.assert_called_once_with(58172, signal.SIGTERM)
-            ps.return_value = {"58172": dict(orphan, comm="other", pgid="42")}
+            ps.return_value = {"58172": dict(orphan, comm="other", pgid="42"), "42": dict(orphan, pgid="42")}
             family.sample(signal.SIGKILL)
-            self.assertEqual(kill.call_count, 1)
-            self.assertEqual(json.loads(path.read_text())["state"], "unverified")
+            self.assertEqual([c.args[0] for c in kill.call_args_list], [58172, 58172])
+            self.assertEqual(family.group_only, {"42"})
+            self.assertFalse(family.unverified)
 
     def test_identity(self):
         rows = bridge.acp_processes()

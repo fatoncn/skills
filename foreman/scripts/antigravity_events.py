@@ -346,7 +346,9 @@ def scan_acp(events, state, meta):
     summary = meta["turn_summary"]
     state["status"] = summary.get("reason")
     if summary.get("rc") == decision["rc"] == 0 and summary.get("messageId") == decision["messageId"]:
-        state["final"] = messages[decision["messageId"]]["text"]
+        state["final"] = summary.get("cleanup_note", "") + messages[decision["messageId"]]["text"]
     elif summary:
+        if summary.get("cleanup_note"):
+            state["notices"].append(summary["cleanup_note"].strip())
         state["errors"].append(f"ACP rc={summary.get('rc')} {state['status']} / {decision['reason']}")
     return state

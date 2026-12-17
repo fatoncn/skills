@@ -197,16 +197,16 @@ def live_agy_processes(members=None, roots=(), stop=None, deadline=None) -> list
     # 只认可执行文件路径（comm），不认整条命令行：别的进程只是在参数里提到这个路径不算 agy
     if members:
         rows, _, _ = acp_snapshot(deadline)  # 同一张快照校验代次、身份和父链，允许已托管给 PID 1 的成员
+        for pid, old in members.items():
+            cur = rows.get(pid)
+            if cur and cur["start"] == old["start"] and cur["uid"] == old["uid"]:
+                registered[int(pid)] = int(cur["ppid"])
         for a in roots:
             root = str(a["agy_pid"])
-            if root in rows and rows[root] != a["members"][root]:
+            if root in rows and int(root) not in registered:
                 return ["ACP 根进程身份变化"]
             if root not in rows and str(a["bridge_pid"]) not in rows:
                 return ["ACP 桥已退出"]
-        for pid, old in members.items():
-            cur = rows.get(pid)
-            if cur and cur["ppid"] in (old["ppid"], "1") and dict(cur, ppid=old["ppid"]) == old:
-                registered[int(pid)] = int(cur["ppid"])
         entries = ((pid, r["ppid"], r["comm"]) for pid, r in rows.items())
     else:
         timeout = min(PS_TIMEOUT, deadline - time.monotonic()) if deadline is not None else PS_TIMEOUT
@@ -302,7 +302,7 @@ def acp_snapshot(deadline=None, members=None):
     exiting = set()
     for pid in (p for p, state in states.items() if state and "E" in state):
         row = rows.pop(pid)
-        if members and pid in members and all(row[k] == members[pid][k] for k in ("start", "uid", "pgid")):
+        if members and pid in members and all(row[k] == members[pid][k] for k in ("start", "uid")):
             exiting.add(pid)
     return rows, states, exiting
 
@@ -343,7 +343,8 @@ class ACPFamily:
 
     def __init__(self, path, root, members, publish=None):
         self.publish = publish
-        self.parents = None
+        self.published = False
+        self.conflicts = set()
         self.readonly = False
         self.deadline = self.failed_since = None
         self.ps_failures = 0
@@ -357,7 +358,7 @@ class ACPFamily:
             raise ValueError
         self.bridge_pid = bridge
         root = self.members[self.root]
-        if root["ppid"] != str(bridge) or root["pgid"] != self.root:
+        if root["ppid"] != str(bridge):
             raise ValueError
         for pid, row in self.members.items():
             if not re.fullmatch(r"[1-9][0-9]*", row["ppid"]) or pid == "1":
@@ -407,60 +408,34 @@ class ACPFamily:
             self.elapsed = time.monotonic() - started
             self.slow += self.elapsed > .5
             self.trace("ps", ms=round(self.elapsed * 1000, 2), failed=self.failed_since is not None)
-        before = self.members.copy()
+        before, was_lost = self.members.copy(), self.unverified
         if not before:
             root = rows[self.root]
             if root["ppid"] != str(os.getpid()) or root["pgid"] != self.root:
                 raise ValueError("unverified root")
             self.members[self.root] = root
-        live, conflicts, detached, pending = set(), set(), set(), set()
+        live, conflicts = set(), set()
         for pid in self.members.keys() & rows.keys():
             old, cur = self.members[pid], rows[pid]
             if old["start"] != cur["start"]:
                 if state == "residual":
                     conflicts.add(pid)  # 复查时不认领复用的 PID，也不据此放行
                 continue  # 新代次只能从当前祖先链重新认领
-            # 仅刚托管这一帧暂缓。保留在存活表中，不发信号，下一帧消失才算退出。
-            previous = old["ppid"] if self.parents is None else self.parents.get(pid)
-            if (previous not in (None, "1") and cur["ppid"] == "1"
-                    and old["uid"] == cur["uid"] and old["pgid"] == cur["pgid"]
-                    and old["comm"] != cur["comm"] and re.fullmatch(r"\([^()]+\)", cur["comm"])):
-                pending.add(pid)
-                continue
-            if (old["uid"] == cur["uid"] and cur["ppid"] != "1"
-                    and cur["comm"] != old["comm"] and cur["pgid"] != old["pgid"]):
-                detached.add(pid)  # 同次采样间隔 setsid + exec，等父进程身份核实
-                continue
-            if (old["uid"] != cur["uid"] or cur["ppid"] not in (old["ppid"], "1")
-                    or cur["pgid"] not in (old["pgid"], pid)
-                    or (cur["comm"] != old["comm"] and (cur["ppid"] == "1" or cur["pgid"] != old["pgid"]))):
+            if old["uid"] != cur["uid"] or (pid, cur["start"]) in self.conflicts:
+                self.conflicts.add((pid, cur["start"]))  # 本代次失核后不再发信号
                 self.lose("conflict", pid=pid, old=old, new=dict(cur, stat=states[pid]))
                 conflicts.add(pid)
                 continue
             live.add(pid)
-            self.members[pid] = dict(cur, ppid=old["ppid"])  # 保留认领时的父链，托管后仍能校验根与桥
-        while confirmed := {p for p in detached if rows[p]["ppid"] in live}:
-            self.members.update({p: rows[p] for p in confirmed})
-            live.update(confirmed)
-            detached.difference_update(confirmed)
-        if detached:
-            chain = {}
-            for pid in detached:
-                while pid in rows and pid not in chain:
-                    chain[pid] = dict(rows[pid], stat=states[pid])
-                    pid = rows[pid]["ppid"]
-            self.lose("detached", detached=sorted(detached), ancestors=chain)
-            conflicts.update(detached)
+            # ppid 保留认领时的父链，托管后仍能校验根与桥。
+            self.members[pid] = cur if cur["ppid"] == old["ppid"] else dict(cur, ppid=old["ppid"], current_ppid=cur["ppid"])
         new = descendants(rows, live, conflicts)
         self.members.update(new)
         live.update(new)
-        if pending or exiting:  # 暂缓父链的新后代也要登记，等下一帧独立核实后才可发信号。
-            waiting = descendants(rows, pending | exiting, live | conflicts)
-            self.members.update(waiting)
-            pending.update(waiting)
-        # 账本保留认领时的父链，单独记录上一帧实际 PPID。
-        self.parents = {pid: rows[pid]["ppid"] for pid in live | pending}
-        if self.members != before or conflicts:
+        # 退出父链的新后代先登记，下一帧独立核实后才可发信号。
+        pending = descendants(rows, exiting, live | conflicts) if exiting else {}
+        self.members.update(pending)
+        if self.members != before or self.unverified != was_lost:
             self.save(state)
         if sig:
             for pid in live:  # 仅发给刚核过的成员，不对可能混入其他进程的组广播
@@ -474,12 +449,15 @@ class ACPFamily:
         if self.publish and self.members != before:
             self.source = "publish"
             self.publish()
-        grouped = registered_group_processes(rows, self.members.items())
-        self.group_only = grouped.keys() - live - conflicts - pending
+        recorded = self.members.items()
+        if self.lost and self.lost["path"] == "conflict":
+            recorded = [*recorded, (self.lost["pid"], self.lost["new"])]
+        grouped = registered_group_processes(rows, recorded)
+        self.group_only = grouped.keys() - live - conflicts - pending.keys()
         if state == "residual":
             return {"已核实存活": live, "代次冲突（已复用）": conflicts, "等待确认退出": pending,
                     "仅同组": self.group_only}
-        return live or pending or bool(grouped)
+        return live or set(pending) or bool(conflicts or grouped)
 
 
 def acp_outsiders(active, stop=None, deadline=None):
@@ -494,12 +472,6 @@ def recheck_unverified(record, checking, book, deadline):
     if lost is not None:
         if lost["path"] == "conflict":
             recorded.extend((lost["pid"], lost[key]) for key in ("old", "new"))
-        elif lost["path"] == "detached":
-            chain = lost["ancestors"]
-            if (not isinstance(chain, dict) or not isinstance(lost["detached"], list)
-                    or not lost["detached"] or not set(lost["detached"]) <= chain.keys()):
-                raise ValueError
-            recorded.extend(chain.items())
         elif lost["path"] not in ("exception", "publish") or "pid" in lost:
             raise ValueError
         for pid, row in recorded[len(members):]:
@@ -507,8 +479,8 @@ def recheck_unverified(record, checking, book, deadline):
 
     rows, _, exiting = acp_snapshot(deadline, members)
     live = {pid for pid, row in recorded if pid in rows and rows[pid]["start"] == row["start"]}
-    # 只从账本成员沿父链拓展，不能从失核诊断里的系统祖先进程认领后代。
-    new = descendants(rows, (live & members.keys()) | exiting)
+    verified = {p for p in live & members.keys() if all(rows[p][k] == members[p][k] for k in ("start", "uid"))}
+    new = descendants(rows, verified | exiting, live - verified)
     if new:
         if new.keys() & members.keys():
             raise ValueError  # 不覆盖已复用 PID 的旧代次和进程组
@@ -654,7 +626,8 @@ async def reap_acp(client, family, proc, reader, stop):
                 last_live = live  # 无信息不能抹掉已确认的残留，也不能用旧帧清账
                 sig = None
             if live is False and proc.returncode is not None and reader.done():
-                if family.unverified:
+                if family.unverified and (not family.published or family.lost["phase"] == "reap"
+                                          or family.readonly or family.path.suffix == ".checking"):
                     family.save("unverified")
                 else:
                     family.path.unlink()
@@ -678,9 +651,11 @@ async def run_acp(req, stem, jsonl, stderr_path, stack, stop):
     def record_event(event):
         print(json.dumps(event, ensure_ascii=False), file=log)
         if event.get("acp") == "session":
+            require(not family.unverified, "tracking_interrupted")
             require(all(a["sessionId"] != client.sid for a in active), "sessionId 已在使用")
             info["sessionId"] = client.sid
             publish()
+            family.published = True
             lock.close()
         if (event.get("acp") == "tool" and event.get("status") in ("pending", "in_progress")
                 and not stop.is_set() and family.phase != "reap"):
@@ -730,9 +705,9 @@ async def run_acp(req, stem, jsonl, stderr_path, stack, stop):
         family = ACPFamily(record, str(proc.pid), {}, publish)
         family.emit = client.emit
         family.trace("start")
-        while not stop.is_set() and not family.unverified:
+        while not stop.is_set():
             family.sample()
-            require(not family.unverified, "tracking_interrupted")
+            require(family.published or not family.unverified, "tracking_interrupted")
             if stop.is_set():
                 break
             if not family.members:  # 首帧未知，核实根身份后才能发布会话
@@ -756,6 +731,7 @@ async def run_acp(req, stem, jsonl, stderr_path, stack, stop):
             client.begin(req, ref)
         client.emit("protocol_error", phase=client.phase, reason=failure)
     finally:
+        preserve = family and family.published and family.unverified
         if family:
             family.phase = "reap"
             reaping = pathlib.Path(str(stem) + ".reaping")
@@ -778,7 +754,8 @@ async def run_acp(req, stem, jsonl, stderr_path, stack, stop):
                 if family.path.exists():
                     with suppress(OSError):  # 结算时再试一次写入或封存
                         family.save("unverified")
-                failure = failure or type(exc).__name__
+                if not preserve:
+                    failure = failure or type(exc).__name__
                 client.emit("cleanup_error", reason=type(exc).__name__)
             reader.cancel()
             await asyncio.gather(reader, return_exceptions=True)
@@ -790,23 +767,27 @@ async def run_acp(req, stem, jsonl, stderr_path, stack, stop):
     down = down or engine_failure(client.rpc_message)
     if failure:
         rc, reason = (1 if ready or client.early_text else 3), failure
-    if forced:
+    if forced and not preserve:
         rc, reason = 1, "forced_cleanup"
     if down:
         rc, reason = 4, down
     if stop.is_set():
         rc, reason = 143, "interrupted"
-    cleanup = bool(family and (family.unverified or family.path.exists()))
-    if cleanup and rc != 143:
+    cleanup = bool(family and family.path.exists())
+    if cleanup and rc != 143 and not preserve:
         rc, reason = 1, "cleanup_unverified"
-    stage = "cleanup" if forced or cleanup else "protocol"
+    stage = "cleanup" if (forced or cleanup) and not preserve else "protocol"
     mid = decision.get("messageId")
     body = meta["messages"].get(mid, {}).get("text", "")
-    note = f"请人工核对 {family.path}" if cleanup else ""
+    note = ""
+    if cleanup:
+        action = "下次派发前会自动复查" if preserve and not family.readonly and family.path == record else "请人工核对"
+        note = f"提示：ACP 清理未核清，账本 {family.path}，{action}。\n\n"
+        body = note + body
 
     rewrite_failed = []
     def deliver(rewrite=False):
-        text = f"## foreman：ACP 本轮失败（rc={rc} {reason}）\n{note}\n\n" + body if rc else body
+        text = f"## foreman：ACP 本轮失败（rc={rc} {reason}）\n\n" + body if rc else body
         for target in ("last_path", "out_path"):
             if target == "out_path" and (not req.get(target) or reason == "out_copy_failed"):
                 continue
@@ -832,7 +813,7 @@ async def run_acp(req, stem, jsonl, stderr_path, stack, stop):
     client.log(_foreman=dict(type="turn_summary", rc=rc, reason=reason, phase=client.phase, prompt_ready=ready,
                              failure_phase=stage if rc else None, rewrite_failed_targets=rewrite_failed,
                              pending=list(client.pending), unknown=dict(client.unknown), raw_rc=proc.returncode if proc else None,
-                             usage_basis="per_prompt", messageId=mid, cleanup_unverified=cleanup, ended_at=now_iso()))
+                             usage_basis="per_prompt", messageId=mid, cleanup_unverified=cleanup, cleanup_note=note, ended_at=now_iso()))
     write_out_file(pathlib.Path(str(stem) + ".rc"), str(rc))
     return rc
 
