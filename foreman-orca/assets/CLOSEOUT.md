@@ -19,16 +19,16 @@
 
 1. **两处都要读**：行内的 review 线程，以及被路由进 PR summary 评论、没有线程也没有 resolve 按钮的条目。每次 push 都会触发新一轮 review。
 2. **不默认采纳**：逐条结合任务说明的口径、整体架构、真实执行路径和测试证据判断；只有问题真实成立、且改动的整体收益明确大于风险时才改。明确无效、过期、超出本 PR 范围的可以不改，但要说明依据。
-3. **轮次**：一轮是一次 push 触发并跑出结论的 review；同步基线的 merge push 不算。低风险只修确认成立的 high 和 medium；中高风险第 2 轮只修第 1 轮修复本身引入的新 high 和 medium。low、nit、风格、超范围的重构建议一律回复判断并 resolve，不为它们再 push。到上限仍有未决项，列表交编排者，不自动进下一轮。
+3. **轮次**：一轮是一次 push 触发并跑出结论的 review；同步基线的 merge push 不算。上限写在收尾说明里，默认低风险 1 轮、中高风险 2 轮。低风险只修确认成立的 high 和 medium；中高风险第 2 轮只修第 1 轮修复本身引入的新 high 和 medium。low、nit、风格、超范围的重构建议一律回复判断并 resolve，不为它们再 push。到上限仍有未决项，列表交编排者，不自动进下一轮。
 4. **修与不修都闭环**：改了的说明改动与验证并注明 commit；不改的说明依据。行内条目回在线程里并 resolve；summary 条目回在 PR 评论里。每处理完一批发一条判定表评论；收尾说明注明是小修的不用发。
 5. **同步基线**：base 有新合入时 `git merge origin/<base>`（不 rebase），解完冲突重跑相关验证再 push。语义冲突（另一条 PR 改了名、删了词条、改了签名）当真实问题修，不占轮次。
 6. **PR 描述同步**：描述必须与最终改动一致；「复测入口」「实测」等节核对内容还是不是真的。
 7. **不等 CI**：只核 push 前当前 head 的未解决线程与最新 summary，新 head 触发的结果由编排者重新核对；push 并回复、resolve 后立即交报告结束，不等这次 push 的 CI，也不等待或计入它触发的下一轮 review。不要用 `gh pr checks --watch` 占住前台。
-8. 只 push 本分支、只 `git add <具体文件>`、不动别的 worktree、凭证不回显。
+8. **纪律**：只 push 本分支、只 `git add <具体文件>`、不动别的 worktree、凭证不回显。
 
 ## 仍然禁止
 
-`gh pr merge`、`gh pr close`、任何 force push、动别人的分支或 worktree、DDL、部署命令、外发消息、`git stash`、`reset --hard`、rebase。撤销已推的改动用 `git revert`。**合并由人按。** 上面白名单之外的远端动作，除非项目规则或收尾说明明确允许，否则判本轮失败。
+`gh pr merge`、`gh pr close`、任何 force push、动别人的分支或 worktree、DDL、部署命令、外发消息、`git stash`、`reset --hard`、rebase。撤销已推的改动用 `git revert`。**合并不归你，任何时候都不合并。** 上面白名单之外的远端动作，除非项目规则或收尾说明明确允许，否则判本轮失败。
 
 ## 本轮的报告（替代角色契约里的实现报告格式）
 
@@ -38,7 +38,7 @@
 ## STATUS
 READY | BLOCKED_ON_DECISION | PARTIAL
 
-（收尾说明明确要求「只列不修」的项即使仍开着也报 READY，并在未决项附清单；需求边界或业务口径要变、要编排者定了才能继续的报 BLOCKED_ON_DECISION；PARTIAL 只用于收尾说明内真正没做完的事）
+（收尾说明明确要求「只列不修」的项即使仍开着也报 READY，并在未决项附清单；能做的都做完了、只剩必须编排者拍板的事，报 BLOCKED_ON_DECISION 并在未决项写清要定什么；PARTIAL 只用于收尾说明内真正没做完的事）
 
 ## PR
 <PR 链接>  head=<sha>  base=<分支>  draft/ready=<状态>
