@@ -17,7 +17,7 @@ push 并回复 / resolve 本轮 review 线程后立即交报告结束；不在�
 
 ## 仍然禁止
 
-`gh pr merge`、`gh pr close`、任何 force push、动别人的分支或 worktree、DDL、部署命令、外发消息、`git stash` / `reset --hard`、rebase。**合并永远由人点。** 编排者会用探针扫描你的命令，上面白名单之外的远端动作会被标出；项目规则或任务书明确允许的由编排者放行，其余命中即判失败。
+`gh pr merge`、`gh pr close`、任何 force push、动别人的分支或 worktree、DDL、部署命令、外发消息、`git stash` / `reset --hard`、rebase。**合并不归你，任何时候都不合并。** 编排者会用探针扫描你的命令，上面白名单之外的远端动作会被标出；项目规则或任务书明确允许的由编排者放行，其余命中即判失败。
 
 ## 本轮输出格式（强制，替代角色文件里的实现报告格式）
 
