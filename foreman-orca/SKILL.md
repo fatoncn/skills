@@ -18,7 +18,7 @@ Orca 自带的 `orchestration` skill 管「怎么派」：起 worker、续跑、
 
 不要预读全部文件。
 
-- **第一次在这台机器上用，或第一次接一个项目**：先读 [首次使用](references/setup.md)。本机还没有确认过的角色配置时不派活。
+- **第一次在这台机器上用、第一次接一个项目、或第一次往某个仓库派活**：先读 [首次使用](references/setup.md)。本机还没有确认过的角色配置时不派活。
 - **编排者**读 [编排指导](references/orchestrate.md)，按当前所处的环节读对应小节：分工、角色与模型、对齐、拆解、写要求、派发、验收、收口。
 - 写任务说明、复审口径、PR 描述、验收包时读 [模板](references/templates.md)。
 - **worker** 只读编排者点名的那一份角色契约；进入收尾轮时另读 [收尾契约](assets/CLOSEOUT.md)。五份默认契约在 `assets/roles/` 下：`implement.md`、`mechanical.md`、`research.md`、`review.md`、`accept.md`。
