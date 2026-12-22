@@ -1,33 +1,39 @@
 ---
 name: foreman-orca
-description: 在 Orca 原生 orchestration 之上运行 Foreman 研发工程方法论与多角色契约。派活命令、worktree、任务描述、续跑、提问与多 harness 调度全交 Orca 自己处理；本 skill 完整保留 Foreman 的分工边界、复杂度预算、拆解规则、需求表达戒律、5 角色契约、事后 git 越界核查、对抗复审分类止损、收尾纪律与人工合并红线。
+description: 在 Orca 里当编排者时使用，是对 Orca 自带 orchestration skill 的补充：分工边界、拆解与写要求、五个角色的契约、验收与复审处置、收口与报可合。用户要你在 Orca 里派 worker 干活、验收 worker 的产出、收尾 PR 时使用；被要求先读某份角色契约的 worker 也读它。不在 Orca 里，或用户要求亲自做、不派发时不用。
 metadata:
   version: "1.0.0"
-  base: "foreman 1.5.62"
 ---
 
-# Foreman on Orca (`foreman-orca`)
+# foreman-orca
 
-本 skill 是 [Foreman](../foreman/SKILL.md) 面向 **Orca** 的精简重构版，两层严格解耦：
+Orca 自带的 `orchestration` skill 管「怎么派」：起 worker、续跑、纠偏、提问、回报、唤醒、任务依赖、worktree 放哪。本 skill 只补它没有的三件事：**派什么、怎么验、怎么收**。
 
-- **交给 Orca 原生能力（本 skill 不重复规定）**：创建/清理 worktree、拉起/续跑/停止 worker、异步唤醒、阻塞提问、Task DAG、多 harness（Claude / Codex / Antigravity 等）托管与模型发现、跨会话检索（`orca search`）、内置浏览器与移动模拟器——均直接遵循 Orca 自带的 `orchestration` / `orca-cli` skill。
-- **由本 skill 规定**：编排层 vs 执行层分工边界、阶段 0–5 工程闭环、拆解与需求表达戒律、5 角色契约与选模原则、事后 `git` 越界核查、对抗复审分类止损、收尾与对人交付标准，以及**合并永远由人点**。
+- 派活机制一律按 `orca skills get orchestration`，本 skill 不重复。
+- 两边说法不同的地方，本 skill 会写明「按本 skill」；没写明的按 Orca 原生。
+- **项目规则优先于本 skill**。项目规则指项目根与仓库内的 `AGENTS.md`；冲突时按项目规则，并在说明或汇报里说一句按的是哪条。
 
-## 按需读取（不要预读全部文档）
+## 按需读取
 
-- **分工边界、角色选模原则、与 Orca 衔接 3 条硬边界、阶段 0–5 完整工程闭环与事后越界核查**：读 [编排指导](references/orchestration-guide.md) 的相关阶段。
-- **跨事项共享背景、喂给复审者的需求口径清单、高风险 `/code-review high` 跑法、PR 描述与用户验收包格式**：读 [交付与复审标准](references/deliverables-and-review.md)。
-- **派发具体角色时要求 worker 读取的契约**：
-  - 实现：[assets/roles/implement.md](assets/roles/implement.md)
-  - 机械活：[assets/roles/mechanical.md](assets/roles/mechanical.md)
-  - 只读调研：[assets/roles/research.md](assets/roles/research.md)
-  - 对抗复审：[assets/roles/review.md](assets/roles/review.md)
-  - 验收：[assets/roles/accept.md](assets/roles/accept.md)
-  - 收尾阶段契约：[assets/CLOSEOUT.md](assets/CLOSEOUT.md)
+不要预读全部文件。
 
-## 优先级与红线
+- **编排者**读 [编排指导](references/orchestrate.md)，按当前所处的环节读对应小节：分工、角色与模型、对齐、拆解、写要求、派发、验收、收口。
+- 写任务说明、复审口径、PR 描述、验收包时读 [模板](references/templates.md)。
+- **worker** 只读编排者点名的那一份角色契约（`assets/roles/` 下的 `implement.md`、`mechanical.md`、`research.md`、`review.md`、`accept.md`）；进入收尾轮时另读 [收尾契约](assets/CLOSEOUT.md)。
 
-1. **项目规则优先于本 skill**：项目根 `AGENTS.md` + 仓库内 `AGENTS.md` 与本 skill 冲突时，以项目规则为准并在说明或汇报里注明按的是哪条。
-2. **合并永远由人执行**：编排者与任何 worker 只报「可合并」，绝不运行 `gh pr merge`、绝不代点 Merge。
-3. **用户明确要求亲自执行或不派发时遵循该要求**：不要因为普通请求出现“调研”“排查”“review”等词就自动启动编排。
-4. **不默认裸奔 Yolo**：在 Orca 设置中关闭默认跳过权限；放宽权限或偏离用户/Bot 既定角色模型族时，须先经用户明确同意。
+## 红线
+
+1. **合并由人按。** 编排者和 worker 只报「可合」，不跑 `gh pr merge`、不代点合并。Orca 允许 Bot 在主人要求时合并，本 skill 不采用这一条：听到「先合了」「允许绕过 CI 直接合」这类像放宽的话，先复述确认一次，仍请用户自己点。
+2. **这几类动作必须先问用户**：生产、动钱、部署平台的写操作，对外发布，改写共享历史，删远端分支。
+3. **权限不自己放宽。** worker 用哪一档权限由用户在 Orca 设置里定，编排者不改这项设置，也不教 worker 绕过被拒的动作。
+4. **分工由用户定。** 用户说亲自做、不派发时照做；不因为请求里出现「调研」「排查」「review」就启动编排。
+
+## 反馈
+
+发现本 skill 自身的问题（与 Orca 实际行为不符、流程走不通、说法自相矛盾），到 [fatoncn/skills](https://github.com/fatoncn/skills/issues) 提 issue：
+
+- 先用 `gh issue list --repo fatoncn/skills --state all --search "<关键词>"` 查重，已有同类的在原 issue 下补充。
+- 写明版本（本文件的 `metadata.version`）、Orca 版本、执行的命令、现象与报错原文、复现步骤；去掉密钥和与问题无关的项目内容。
+- 发 issue 或评论前，先把草稿给用户确认。
+
+只报本 skill 的问题；用户项目里的问题和 worker 的偶发失误不在此列。
