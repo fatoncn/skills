@@ -27,7 +27,7 @@
 
 项目指一个工作区，里面可以有多个仓库。
 
-1. **在 Orca 里登记好项目**，并把 worktree 落在项目根之下：用 `orca project setup-update --worktree-base-path` 把落点设成项目根里面的一个目录。Orca 里 worker 的工作目录就是那个 worktree，默认落在项目之外。落到项目根之下后，会沿目录往上找规则文件的 agent 就能自动读到项目根的规则；不是每个 agent 都这样找，所以派发头里的规则路径照样要给。
+1. **在 Orca 里登记好项目。** worktree 放在哪按 Orca 自己的设置，不用为本 skill 改。worker 的工作目录是它的 worktree，实测 Codex 和 Antigravity 只自动读 worktree 所在仓库里的规则文件，项目根的规则放在它上层也读不到，所以项目根的规则靠派发头里的路径给。
 2. **项目规则里要查得到这几样**：GitHub 走哪个入口，分支命名规范，中间产物放哪个目录。查不到的问用户，补进项目规则，不写进本 skill，也不写进本机配置。
 
 ## 每个仓库第一次派活前
