@@ -1,8 +1,8 @@
 ---
 name: foreman-orca
-description: 在 Orca 里当编排者时使用，是对 Orca 自带 orchestration skill 的补充：拆解与写要求、五个角色的契约、验收与复审处置、收口与报可合。用户要你在 Orca 里派 worker 干活、验收 worker 的产出、把 PR 跟到可合并时使用；被要求先读某份角色契约的 worker 也读它。不在 Orca 里，或用户要求亲自做、不派发时不用。
+description: 在 Orca 里当编排者时使用，是对 Orca 自带 orchestration skill 的补充：拆解与写要求、六个角色的契约、验收与复审处置、收口与报可合。用户要你在 Orca 里派 worker 干活、验收 worker 的产出、把 PR 跟到可合并时使用；被要求先读某份角色契约的 worker 也读它。不在 Orca 里，或用户要求亲自做、不派发时不用。
 metadata:
-  version: "1.0.2"
+  version: "1.0.3"
 ---
 
 # foreman-orca
@@ -21,7 +21,7 @@ Orca 自带的 `orchestration` skill 管「怎么派」：起 worker、续跑、
 - **第一次在这台机器上用**：先读 [首次使用](references/setup.md)。本机还没有确认过的角色配置时不派活。
 - **编排者**读 [编排指导](references/orchestrate.md)，按当前所处的环节读对应小节：角色与模型、对齐、拆解、写要求、派发、验收、收口。
 - 写任务说明、复审口径、PR 描述、验收包时读 [模板](references/templates.md)。
-- **worker** 只读编排者点名的那一份角色契约。五份默认契约在 `assets/roles/` 下：`implement.md`、`mechanical.md`、`research.md`、`review.md`、`accept.md`。
+- **worker** 只读编排者点名的那一份角色契约。六份默认契约在 `assets/roles/` 下：`implement.md`、`mechanical.md`、`research.md`、`review.md`、`trim.md`、`accept.md`。
 
 ## 红线
 
