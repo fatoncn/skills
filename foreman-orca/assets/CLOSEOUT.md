@@ -8,7 +8,7 @@
 
 角色契约里的「远端动作归编排者」在本阶段按下面这份放宽，只在本轮、只放这些：
 
-- `git push origin HEAD:refs/heads/<本分支>`（**禁止** `--force`，禁止推别的分支）
+- `git push origin HEAD:refs/heads/<收尾说明给的远端分支>`（**禁止** `--force`，禁止推别的分支）
 - `gh pr comment`、在 review 线程里回复、用 `gh api graphql` 解决线程（`resolveReviewThread`）
 - `gh pr edit`（改标题和描述）、`gh pr ready`
 - `gh pr view`、`gh pr checks`、`gh run view`、`gh api` 的读操作
@@ -22,7 +22,7 @@
 3. **轮次**：一轮是一次 push 触发并跑出结论的 review；同步基线的 merge push 不算。上限写在收尾说明里，默认低风险 1 轮、中高风险 2 轮。低风险只修确认成立的 high 和 medium；中高风险第 2 轮只修第 1 轮修复本身引入的新 high 和 medium。low、nit、风格、超范围的重构建议一律回复判断并 resolve，不为它们再 push。到上限仍有未决项，列表交编排者，不自动进下一轮。
 4. **修与不修都闭环**：改了的说明改动与验证并注明 commit；不改的说明依据。行内条目回在线程里并 resolve；summary 条目回在 PR 评论里。每处理完一批发一条判定表评论；收尾说明注明是小修的不用发。
 5. **同步基线**：base 有新合入时 `git merge origin/<base>`（不 rebase），解完冲突重跑相关验证再 push。语义冲突（另一条 PR 改了名、删了词条、改了签名）当真实问题修，不占轮次。
-6. **PR 描述同步**：描述必须与最终改动一致；「复测入口」「实测」等节核对内容还是不是真的。收尾说明写了本轮转 Ready 才跑 `gh pr ready`，没写不转。
+6. **PR 描述同步**：描述必须与最终改动一致；「复测入口」「实测」等节核对内容还是不是真的。收尾说明写了本轮转 Ready、而且本轮你没有推新提交时才跑 `gh pr ready`；推了新提交就不转，在报告里说明，等编排者核过新 head 再定。
 7. **不等 CI**：只核 push 前当前 head 的未解决线程与最新 summary，新 head 触发的结果由编排者重新核对；push 并回复、resolve 后立即交报告结束，不等这次 push 的 CI，也不等待或计入它触发的下一轮 review。不要用 `gh pr checks --watch` 占住前台。
 8. **纪律**：只 push 本分支、只 `git add <具体文件>`、不动别的 worktree、凭证不回显。
 
