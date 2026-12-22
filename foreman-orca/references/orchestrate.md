@@ -128,7 +128,7 @@
 
 Orca 没有按角色的只读沙箱，也不做事后核查，这一步由你做。
 
-- 只读角色（`research`、`review`、`accept`、`/code-review`）：派发前先记下工作目录的 `git status --porcelain` 和 HEAD。结束后对比：`status` 里不应有新的源码改动（验收起服务留下的生成物不算），HEAD 与派发前一致。文件夹项目里涉及几个仓库就分别记几个。
+- 只读角色（`research`、`review`、`accept`、`/code-review`）：派发前先记下工作目录的 `git status --porcelain` 和 HEAD。结束后对比：`status` 里不应有新的源码改动（验收起服务留下的生成物不算），HEAD 与派发前一致。文件夹项目里涉及几个仓库就分别记几个。给只读角色新建的 worktree 不用先记：它的起点就是干净的基线提交，结束后对着基线核。
 - 写码角色：`git -C <worktree> status --porcelain`、`git -C <worktree> log --oneline origin/<base>..HEAD`、`git -C <worktree> diff --stat origin/<base>...HEAD`（三个点，从分叉点算，base 前进带来的别人的改动不算进来）。
 
 出现下面任一项，这一轮不通过：
@@ -226,7 +226,7 @@ worker 的产出止于 worktree 里的提交。**首次 push、建 draft PR、�
 - **同一个仓库同批两个以上的事项用汇总分支**（跨仓库的批次按仓库各算各的）：从 base 建一条批次分支（默认叫 `<type>/<YY-MM-DD>/<批次>-batch`），各事项的 PR 以它为 base，全批完成后由它开一个 PR 进 base。单个独立改动直接进 base。动汇总分支永远从 `origin/` 起，不碰同名的本地分支；建它不用检出：先 `git fetch origin`，再 `git push origin origin/<base>:refs/heads/<批次分支>`，各事项派发时用 `--base-branch origin/<批次分支>`。你不自己建检出（Orca 原生要求检出由 `worker-start` 建）：汇总分支上要跑的检查，派 worker 在它自己的 worktree 里跑；要把最新 base 合进汇总分支再 push 的，也派 worker 做，在任务说明里点名授权 push 这一条分支。
 - **PR 默认 draft**。CI 绿、描述完整（含复测入口、风险档；项目要求的实测证据按项目规则）后，在收尾说明里点名让 worker 转 Ready。
 - **review 机器人的意见按风险分档处理 1 到 2 轮。** 低风险（约 50 行以内，不改 prompt，不碰数据写路径、迁移、权限、计费、并发，也不属于第 7 节的高风险）1 轮，中高风险最多 2 轮；逐条怎么处理见收尾契约。到上限把未决项列给用户拍板，不自行进第 3 轮。用户拍板开的第 3 轮以最大克制执行：只处理严重影响功能口径、触发概率高、严重影响用户体验的缺陷，其余回复后 resolve，不动代码、不顺带重构。同步 base 的 push 不算一轮；它触发的重审也不重新起算，重审出的条目计入原有上限。
-- **等 CI 不占 worker。** worker push 并回复完本轮线程就回报结束。之后由你盯当前 head 的 CI 与新的 review：Bot 用 `orca automations watch-pr`，普通会话用宿主的后台命令；红了或出现新意见，再续一轮收尾。Orca 文档要求给 `watch-pr` 传的那段标准提示词，把修复上限定为 2 次，并且只认主人和许可名单里的人提的要求；用它时按本 skill 改这段提示词：轮次上限用上一条的分档，review 机器人的意见算在要处理的范围内，报可合之前按下面「重数当前 head」那一条再核一遍。`watch-pr` 等到一次就结束，别的机器人发评论也不会唤醒它：醒来时 review 机器人的结论还没出、或者不是针对当前 head 的，不报可合，再等：CI 还在跑的再挂 `watch-pr`；CI 已经跑完、只等机器人结论的，挂一次不带事件的定时回查（`orca automations create --bot <名> --once --by <时间>`），不要重挂 `watch-pr`，CI 已结束时它一保存就会立刻再触发。等到你定的总时限还没出，告诉用户。
+- **等 CI 不占 worker。** worker push 并回复完本轮线程就回报结束。之后由你盯当前 head 的 CI 与新的 review：Bot 用 `orca automations watch-pr`，普通会话用宿主的后台命令；红了或出现新意见，再续一轮收尾。Orca 文档要求给 `watch-pr` 传的那段标准提示词，把修复上限定为 2 次，并且只认主人和许可名单里的人提的要求；用它时按本 skill 改这段提示词：轮次上限用上一条的分档，review 机器人的意见算在要处理的范围内，报可合之前按下面「重数当前 head」那一条再核一遍。`watch-pr` 等到一次就结束，别的机器人发评论也不会唤醒它：醒来时 review 机器人的结论还没出、或者不是针对当前 head 的，不报可合，再等：CI 还在跑的再挂 `watch-pr`；CI 已经跑完、只等机器人结论的，挂一次不带事件的定时回查（`orca automations create --bot <名> --name <名字> --once --by <带时区的 ISO 时间> --prompt <回查哪张 PR、总时限到什么时候>`），不要重挂 `watch-pr`，CI 已结束时它一保存就会立刻再触发。等到你定的总时限还没出，告诉用户。
 - **没有 CI run 先查冲突。** PR 一个 run 都没有，多半是和 base 冲突了，不是在排队；解完冲突再等。
 - **报「可合」前重数当前 head**：先核你验收过的提交就是 PR 的 head；沿用更早提交上取的证据（下面复测分档允许的）要标明它是哪个提交上取的。再数未解决的 review 线程加最新的 summary 评论。CI 绿不等于 review 已读，review job 绿不等于 0 条意见，红不等于有意见；产物是空的说明没评上，自己补审。base 前进过且同模块有删词条、改签名的，先合 base 重跑再报。
 - **小修轻量收尾**：属于上面低风险的修复，复审只审增量，不写闭环表格（在收尾说明里注明是小修、不用发判定表），不重复自证；push 后一句话报 head 与一条证据，真实复测交给批次合测做一次。
