@@ -36,8 +36,8 @@
 |---|---|---|---|
 | `implement` | 实现、补测试、接线等写码活；不做真机或浏览器验收 | antigravity / `gemini-4-neon` / high（试行）；回退 codex / `gpt-6.3-astra` / medium | `claude-sonnet-5-5` / medium |
 | `mechanical` | 轻活：按既定契约接线、补测试、改文案、批量重命名，不做设计取舍 | antigravity / `gemini-4-neon` / medium（试行）；回退 codex / `gpt-6.1-terra` / medium | `claude-sonnet-5-5` / low |
-| `research` | 只读调研：排查、核事实、找锚点、复现，交事实清单不下判断 | codex / `gpt-6.3-astra` / medium | `claude-opus-5-5` / high |
-| `review` | 对抗性复审：挑破坏项目约定、仓库约定、最佳实践的地方，只提意见 | codex / `gpt-6.3-astra` / high | `claude-opus-5-5` / xhigh |
+| `research` | 只读调研：排查、核事实、找锚点、复现，交事实清单不下判断 | codex / `gpt-6.3-astra` / medium | `claude-opus-5-6` / high |
+| `review` | 对抗性复审：挑破坏项目约定、仓库约定、最佳实践的地方，只提意见 | codex / `gpt-6.3-astra` / high | `claude-opus-5-6` / xhigh |
 | `accept` | 验收：把产品真跑起来对清单看，交证据，只报不修 | codex / `gpt-6.2-sol` / high | `claude-sonnet-5-5` / high |
 
 - **按表派。** `worker-start` 的 `--agent`、`--model`、`--effort` 按表填。Orca 原生默认用你自己所在的 agent，并且用户点名才加 `--model`；这张表就是用户点名的默认值（按本 skill）。Bot 的 SOUL.md 或项目规则另有指定的，按它们。
