@@ -2,7 +2,7 @@
 name: foreman-orca
 description: 在 Orca 里当编排者时使用，是对 Orca 自带 orchestration skill 的补充：拆解与写要求、五个角色的契约、验收与复审处置、收口与报可合。用户要你在 Orca 里派 worker 干活、验收 worker 的产出、把 PR 跟到可合并时使用；被要求先读某份角色契约的 worker 也读它。不在 Orca 里，或用户要求亲自做、不派发时不用。
 metadata:
-  version: "1.0.1"
+  version: "1.0.2"
 ---
 
 # foreman-orca
