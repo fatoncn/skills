@@ -39,5 +39,3 @@
 3. **新 worktree 要带的东西。** 只是带几个被 git 忽略的文件（比如 `.env`），在仓库根的 `.worktreeinclude` 里逐行列出，Orca 建 worktree 时会拷过去。要装依赖的，写进这个仓库的 setup 脚本（Orca 的仓库设置里，或仓库根的 `orca.yaml`），并把启动策略设成等 setup 跑完再启动 agent（`wait-for-setup`）：默认是两边同时启动，worker 会在依赖没装完时就开工。写在 `orca.yaml` 里的脚本要先在 Orca 里批准，否则会被跳过。仓库的 setup 策略不是默认运行的，派活时加 `--setup run`。setup 只在新建 worktree 时跑，续派到已有的 worktree 不会补跑。
 4. **项目规则里要查得到**：这个仓库的验收命令，它允不允许代合。查不到的问用户后补进项目规则。
 5. **念给用户过一遍再开工。**
-
-Bot 的 SOUL.md 写什么，见编排指导第 9 节。
