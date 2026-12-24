@@ -3,6 +3,7 @@
 ## 1.0.11 — 2026-12-24
 
 - 角色表重排：`implement` 和 `trim` 的顺序是 Claude、反重力、Codex；`mechanical`、`research`、`accept` 的顺序是 Codex、Claude、反重力；`review` 的顺序是 Codex、反重力、Claude，让复审尽量不和实现用同一个模型。此前 `research`、`review`、`accept` 没有回退，Claude 只在用户点名时才用。
+- `mechanical` 和 `accept` 的 Claude 型号从 `claude-sonnet-5-5` 升到 `claude-sonnet-5-6`。
 - 去掉「用户点名 Claude 时」一列：每个角色的 Claude 档位已经在默认或回退里；用户点名某个 agent 时用表里它的那一档。
 
 ## 1.0.10 — 2026-12-23
