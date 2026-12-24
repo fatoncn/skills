@@ -8,16 +8,16 @@
 
 六个角色，各有一份契约。
 
-| 角色 | 干什么 | 默认 agent / 模型 / 推理档 | 用不了时依次回退到 | 用户点名 Claude 时 |
-|---|---|---|---|---|
-| `implement` | 实现、补测试、接线等写码活；不做真机或浏览器验收 | claude / `claude-opus-5-6` / medium | antigravity / `gemini-4-neon` / high，再 codex / `gpt-6.3-astra` / medium | 默认就是 |
-| `mechanical` | 轻活：按既定契约接线、补测试、改文案、批量重命名，不做设计取舍 | antigravity / `gemini-4-neon` / medium | codex / `gpt-6.1-terra` / medium | `claude-sonnet-5-5` / low |
-| `research` | 只读调研：排查、核事实、找锚点、复现，交事实清单不下判断 | codex / `gpt-6.3-astra` / medium | 无，告知用户 | `claude-opus-5-6` / high |
-| `review` | 对抗性复审：挑破坏项目约定、仓库约定、最佳实践的地方，并核 review 机器人的意见；只提意见 | codex / `gpt-6.3-astra` / high | 无，告知用户 | `claude-opus-5-6` / xhigh |
-| `trim` | 减法复审：看做法是不是比需求重了，指出能删、能做轻的；只提意见 | antigravity / `gemini-4-neon` / high | codex / `gpt-6.3-astra` / high | `claude-opus-5-6` / high |
-| `accept` | 验收：把产品真跑起来对清单看，交证据，只报不修 | codex / `gpt-6.2-sol` / high | 无，告知用户 | `claude-sonnet-5-5` / high |
+| 角色 | 干什么 | 默认 agent / 模型 / 推理档 | 用不了时依次回退到 |
+|---|---|---|---|
+| `implement` | 实现、补测试、接线等写码活；不做真机或浏览器验收 | claude / `claude-opus-5-6` / medium | antigravity / `gemini-4-neon` / high，再 codex / `gpt-6.3-astra` / medium |
+| `mechanical` | 轻活：按既定契约接线、补测试、改文案、批量重命名，不做设计取舍 | codex / `gpt-6.1-terra` / medium | claude / `claude-sonnet-5-5` / low，再 antigravity / `gemini-4-neon` / medium |
+| `research` | 只读调研：排查、核事实、找锚点、复现，交事实清单不下判断 | codex / `gpt-6.3-astra` / medium | claude / `claude-opus-5-6` / high，再 antigravity / `gemini-4-neon` / high |
+| `review` | 对抗性复审：挑破坏项目约定、仓库约定、最佳实践的地方，并核 review 机器人的意见；只提意见 | codex / `gpt-6.3-astra` / high | claude / `claude-opus-5-6` / xhigh，再 antigravity / `gemini-4-neon` / high |
+| `trim` | 减法复审：看做法是不是比需求重了，指出能删、能做轻的；只提意见 | claude / `claude-opus-5-6` / high | antigravity / `gemini-4-neon` / high，再 codex / `gpt-6.3-astra` / high |
+| `accept` | 验收：把产品真跑起来对清单看，交证据，只报不修 | codex / `gpt-6.2-sol` / high | claude / `claude-sonnet-5-5` / high，再 antigravity / `gemini-4-neon` / high |
 
-- **按表派。** `worker-start` 的 `--agent`、`--model`、`--effort` 按表填。Orca 原生默认用你自己所在的 agent，并且用户点名才加 `--model`；这张表就是用户点名的默认值（按本 skill）。
+- **按表派。** `worker-start` 的 `--agent`、`--model`、`--effort` 按表填。Orca 原生默认用你自己所在的 agent，并且用户点名才加 `--model`；这张表就是用户点名的默认值（按本 skill）。用户点名了某个 agent 但没说模型和档位时，用表里这个角色下它的那一档。
 - **本机可以覆盖这张表和角色契约。** 派活前先读 `~/.config/foreman-orca/roles.md`：它写了的角色以它为准，没写的用本表，它里面的补充规则（比如某个 agent 失败后回退到谁）也照做。`~/.config/foreman-orca/roles/` 下有同名的角色契约时，用本机那份。这份配置在 [首次使用](setup.md) 时建立并由用户确认；没有它或没有确认记录时先去做首次使用，不派活。优先级从高到低：用户当次点名、项目规则、本机配置、本表。
 - **换模型要先同意。** 换型号（升档降档都算）、选定的模型不可用要改用别的，先向用户说明理由，得到明确同意再派；用户为某次派发点名模型即视为同意，按表里或本机文件写好的回退顺序换也不用另问。同意带用户原话和日期，记在汇报里。推理档是默认值，可按任务难度调整，不用问。
 - **agent 用不了时按回退顺序换，换完了告知用户。** 用不了指额度用尽、登录失效、启动不起来。表里或本机文件写了回退的，按顺序换下一个，在汇报里写明换成了谁、原始报错是什么。本 skill 只定换成谁，怎么换按 Orca 原生的恢复流程。没写回退或顺序走完了，一句话告诉用户并附原始报错，等还是换由用户定。不自己排障，不反复重试。

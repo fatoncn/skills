@@ -1,5 +1,10 @@
 # foreman-orca 版本记录
 
+## 1.0.11 — 2026-12-24
+
+- 角色表重排：`implement` 和 `trim` 的顺序是 Claude、反重力、Codex；`mechanical`、`research`、`review`、`accept` 的顺序是 Codex、Claude、反重力。此前 `research`、`review`、`accept` 没有回退，Claude 只在用户点名时才用。
+- 去掉「用户点名 Claude 时」一列：每个角色的 Claude 档位已经在默认或回退里；用户点名某个 agent 时用表里它的那一档。
+
 ## 1.0.10 — 2026-12-23
 
 - 红线第 4 条从「分工由用户定」改为「分工不用专门问」：用户没说的按 Orca 的默认走，用户说亲自做时照做。此前会在开工前专门来问一次分工。
