@@ -30,7 +30,7 @@ mailbox.alias.archive = "[Gmail]/All Mail"
 
 ```toml
 [accounts.work]
-gmail.auth.token.command = ["ortie", "token", "show", "-a", "google"]
+gmail.auth.token.command = ["ortie", "token", "show", "-a", "google-work"]
 ```
 
 ## Outlook / Microsoft 365
@@ -39,7 +39,7 @@ gmail.auth.token.command = ["ortie", "token", "show", "-a", "google"]
 
 ```toml
 [accounts.outlook]
-msgraph.auth.token.command = ["ortie", "token", "show", "-a", "microsoft-graph"]
+msgraph.auth.token.command = ["ortie", "token", "show", "-a", "msgraph-outlook"]
 ```
 
 需要按未读搜索时改用 IMAP。两者的令牌不通用，ortie 里要各建一个账号：
@@ -48,7 +48,7 @@ msgraph.auth.token.command = ["ortie", "token", "show", "-a", "microsoft-graph"]
 [accounts.outlook-imap]
 imap.server = "imaps://outlook.office365.com:993"
 imap.sasl.xoauth2.username = "alice@example.com"
-imap.sasl.xoauth2.token.command = ["ortie", "token", "show", "-a", "microsoft-imap-smtp"]
+imap.sasl.xoauth2.token.command = ["ortie", "token", "show", "-a", "msimap-outlook"]
 ```
 
 ## 网易 163 / 126 / Coremail
@@ -128,20 +128,39 @@ jmap.auth.bearer.token.command = ["security", "find-generic-password", "-s", "hi
 
 ## OAuth 令牌：ortie
 
-`brew install pimalaya/tap/ortie`。从 [ortie README](https://github.com/pimalaya/ortie#configuration) 复制 Google 或 Microsoft 的现成账号到 `~/.config/ortie/config.toml`，然后改两处：
+`brew install pimalaya/tap/ortie`。从 [ortie README](https://github.com/pimalaya/ortie#configuration) 复制 Google 或 Microsoft 的现成账号到 `~/.config/ortie/config.toml`。
 
-1. `scopes` 收窄成只读，原样照抄会带上发信和日历、联系人权限：
+**每个邮箱加协议的组合用一个独立别名**，如 `google-work`、`msgraph-outlook`、`msimap-outlook`；同一厂商的多个邮箱也要分开。ortie 不会按账号隔离存储，共用钥匙串条目时，后登录的会覆盖前一个的令牌，甚至读到别人的信箱。同一个别名要出现在四处：
+
+- ortie 配置的表头 `[accounts.<ortie别名>]`
+- 两条 `storage` 命令的 `-s ortie-<ortie别名> -a <邮箱地址>`
+- 登录命令 `ortie auth get -a <ortie别名>`
+- Himalaya 配置的 `["ortie", "token", "show", "-a", "<ortie别名>"]`
+
+复制后改这几处：
+
+1. 表头换成自己的别名。
+2. `scopes` 收窄成只读，原样照抄会带上发信和日历、联系人权限：
    - Google：`["https://www.googleapis.com/auth/gmail.readonly"]`
    - Microsoft Graph：`["offline_access", "https://graph.microsoft.com/User.Read", "https://graph.microsoft.com/Mail.Read"]`
    - Microsoft IMAP：`["offline_access", "https://outlook.office.com/IMAP.AccessAsUser.All"]`，这个权限能改信，但不能发信
-2. 令牌存进钥匙串：
+3. 令牌存进钥匙串，每个别名各用各的条目（下面省略了照抄的 `client-id`、`endpoints` 等）：
 
    ```toml
-   storage.read.command = "security find-generic-password -s ortie-google -a ortie-google -w"
-   storage.write.command = "security add-generic-password -U -s ortie-google -a ortie-google -w \"$(cat)\""
+   [accounts.google-work]
+   storage.read.command = "security find-generic-password -s ortie-google-work -a alice@example.com -w"
+   storage.write.command = "security add-generic-password -U -s ortie-google-work -a alice@example.com -w \"$(cat)\""
+
+   [accounts.msgraph-outlook]
+   storage.read.command = "security find-generic-password -s ortie-msgraph-outlook -a alice@example.com -w"
+   storage.write.command = "security add-generic-password -U -s ortie-msgraph-outlook -a alice@example.com -w \"$(cat)\""
+
+   [accounts.msimap-outlook]
+   storage.read.command = "security find-generic-password -s ortie-msimap-outlook -a alice@example.com -w"
+   storage.write.command = "security add-generic-password -U -s ortie-msimap-outlook -a alice@example.com -w \"$(cat)\""
    ```
 
-最后由用户在自己的终端运行 `ortie auth get -a google` 完成登录。之后过期会自动刷新。
+最后由用户在自己的终端逐个别名运行 `ortie auth get -a <ortie别名>` 完成登录，再用 `ortie token inspect -a <ortie别名>` 核对实际授予的 scope 是否只读、有没有 refresh token（不会打印令牌）。有 refresh token 时，过期会自动刷新。
 
 ## 多台 Mac 同步
 
