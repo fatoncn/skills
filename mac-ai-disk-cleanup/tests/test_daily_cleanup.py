@@ -1343,6 +1343,38 @@ class CleanupTests(unittest.TestCase):
         f.chmod(0)
         self.assertRaisesRegex(m.CheckFailed, 'session_directory_unavailable', self.c.activity)
 
+    def test_config_regex_that_matches_everything_rejected(self):
+        for key in m.REGEXES:
+            for bad in ('.+', '.', r'^\S+$', '[^/].*'):
+                if bad == '.' and key in ('generated_extra', 'basetemp_extra_patterns'):
+                    continue  # there it must match the whole name, so it is harmless
+                with self.subTest(key=key, bad=bad), self.assertRaises(m.ConfigError):
+                    m.make_config({key: [bad]}, self.home)
+        good = dict(garbage_extra=[r'^gen/'], ignored_extra=[r'\.db$'], generated_extra=[r'src/gen/.*'], basetemp_extra_patterns=[r'job-\d+'])
+        self.assertEqual({k: v for k, v in m.make_config(good, self.home).items() if k in good}, good)
+
+    def test_cli_empty_config_path_and_shortened_options_rejected(self):
+        err = io.StringIO()
+        with patch.object(m, 'Cleaner', side_effect=AssertionError), contextlib.redirect_stderr(err):
+            for path in ('', '  '):
+                self.assertEqual(m.main(['--config', path]), 2)
+            for args in (['--conf', 'x.json'], ['--ru'], ['--dry']):
+                with self.assertRaises(SystemExit):
+                    m.main(args)
+        self.assertIn('path is empty', err.getvalue())
+
+    def test_run_leaves_no_bytecode_behind(self):
+        import shutil
+        import subprocess
+        for n in ('references/daily_cleanup.py', 'scripts/worktree_check.py'):
+            (self.home / 'skill' / n).parent.mkdir(parents=True)
+            shutil.copy(HERE / n, self.home / 'skill' / n)
+        link = self.home / 'cleanup.py'
+        link.symlink_to(self.home / 'skill/references/daily_cleanup.py')
+        env = {k: v for k, v in os.environ.items() if not k.startswith('PYTHON')}
+        subprocess.run([sys.executable, str(link), '--help'], check=True, stdout=subprocess.DEVNULL, env=env)
+        self.assertEqual(list((self.home / 'skill').rglob('__pycache__')), [])
+
     def test_missing_foreman_is_skipped(self):
         root = self.home / '.foreman/projects'
         root.rmdir()

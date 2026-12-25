@@ -26,6 +26,7 @@ import sys
 import tempfile
 import time
 
+sys.dont_write_bytecode = True  # run through a symlink, this would leave __pycache__ in the skill's repository
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parent / 'scripts')]
 from worktree_check import AGY_SESSIONS, CheckFailed, absent, agy_inputs, present, session_root  # noqa: E402
@@ -73,6 +74,8 @@ PATHS = ('worktree_roots', 'managed_worktree_roots', 'space_extra_roots', 'data_
          'docker_socket', 'colima_bin', 'colima_disk', 'log_dir')
 NAMES = ('dep_dirs', 'task_skip', 'empty_ignored_dirs')
 REGEXES = ('garbage_extra', 'ignored_extra', 'generated_extra', 'basetemp_extra_patterns')
+# Files a regex must not all match: one that does would stop protecting everything
+SENTINELS = ('.env', 'README.md', 'src/main.py')
 ZERO_OK = ('task_min_kib', 'low_space_gib')
 
 MODULE = 'disk-daily-cleanup'
@@ -137,10 +140,12 @@ def make_config(overrides=None, home=None):
                 raise ConfigError('%s: not a plain %s: %s' % (key, 'name' if key in NAMES else 'relative path', v))
         for v in value if key in REGEXES else []:
             try:
-                matches_all = re.compile(v).search('')
+                regex = re.compile(v)
             except re.error as e:
                 raise ConfigError('%s: bad regex %s: %s' % (key, v, e))
-            if matches_all:
+            match = regex.search if key in ('garbage_extra', 'ignored_extra') else regex.fullmatch
+            samples = ('.env', 'keep_me') if key == 'basetemp_extra_patterns' else SENTINELS
+            if regex.search('') or all(match(x) for x in samples):
                 raise ConfigError('%s: this regex matches everything: %s' % (key, v))
     if cfg['data_dir']:
         cfg['notes_archive_dir'] = cfg['notes_archive_dir'] or cfg['data_dir'] + '-notes-archive'
@@ -153,6 +158,8 @@ def make_config(overrides=None, home=None):
 
 
 def load_config(path, home=None):
+    if not str(path).strip():
+        raise ConfigError('--config: the path is empty')
     try:
         overrides = json.loads(Path(path).expanduser().read_text(encoding='utf-8'))
     except (OSError, ValueError) as e:
@@ -1170,14 +1177,15 @@ def run_logged(config, dry_run, log, state_dir=None):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
+                                     allow_abbrev=False)
     parser.add_argument('--config', metavar='FILE.json', help='settings that replace the defaults in CONFIG')
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--run', action='store_true', help='really clean up')
     mode.add_argument('--dry-run', action='store_true', help='only report (the default)')
     args = parser.parse_args(argv)
     try:
-        config = load_config(args.config) if args.config else make_config()
+        config = load_config(args.config) if args.config is not None else make_config()
     except ConfigError as e:
         print('config error: %s' % e, file=sys.stderr)
         if args.run:
