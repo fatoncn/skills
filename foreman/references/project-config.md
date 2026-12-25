@@ -60,7 +60,7 @@
 | `engines.claude.concurrency` | 在跑 Claude 轮次上限，独立计数 | 3 |
 | `roles.<名>` | 角色 = `engine` / `model` / `effort` + 角色文件；implement / review / mechanical 三个都必需，再多的自定 | Codex 档位 |
 | `roles.<名>.claude` | 该角色在 Claude 引擎下的 `model` / `effort`；缺失则 `--engine claude` 直接拒绝 | 见[角色表](orchestration-guide.md#角色与模型档位) |
-| `roles.<名>.antigravity` | 该角色在反重力引擎下的 `model`（带档位后缀 `-low` / `-medium` / `-high` / `-xhigh`，即默认档）和可选的 `effort`（换掉后缀；`--effort` 优先）；五个角色均可用，未配时派发报错提示配置或用 `--model` 加 `--model-consent` | 试行预置为 `implement` 用 `gemini-4-neon-high`、`mechanical` 用 `gemini-4-neon-medium` |
+| `roles.<名>.antigravity` | 该角色在反重力引擎下的 `model`（带档位后缀 `-low` / `-medium` / `-high` / `-xhigh`，即默认档）和可选的 `effort`（换掉后缀；`--effort` 优先）；五个角色均可用，未配时派发报错提示配置或用 `--model` 加 `--model-consent` | 推荐 `implement` 用 `gemini-4-neon-high`、`mechanical` 用 `gemini-4-neon-medium` |
 | `roles.<名>.full_access` | 该角色的 codex 轮次常开完全权限（无沙箱、无审批，同 `run --full-access`，理由记为该配置项）；review 角色不生效；用户明确要求才打开 | false |
 | `roles.<名>.prompt` | 角色文件路径（契约：位置 / 沙箱事实 / 分工边界 / 提问 / 输出格式，不含干活纪律） | `~/.foreman/roles/<名>.md`，`setup` 从 `assets/roles/` 拷样例 |
 
@@ -90,7 +90,7 @@
 
 反重力角色的 `model` 写带档位后缀的完整名。`run` / `review` 支持 `--model opus|sonnet|gemini` 简写，依次对应 `claude-opus-5-5`、`claude-sonnet-5-5`、`gemini-4-neon`。新线程和复审的简写优先取 `--effort`，否则沿用角色模型后缀，角色未配模型时取 `medium`。Opus 和 Sonnet 支持 low / medium / high，Gemini 还支持 xhigh。显式指定 `--model` 时不套用角色的 `effort`，只有省略 `--model` 和 `--effort` 时才使用角色档位。这些派发偏离角色模型族或角色未配模型时须带 `--model-consent "<用户原话>"`。新线程绑定首轮实际生效的模型名和档位。已有绑定的 ACP 线程只允许同族换档，简写沿用绑定后缀，续跑的 `--effort` 只改变本轮后缀。完全权限同意另配在本机的 `[engines.antigravity] full_access_consent`。
 
-反重力试行配置示例。初始化脚本只预置 `implement`，新装时需在本机 `config.toml` 补上 `mechanical`。
+反重力配置示例。初始化脚本只预置 `implement`，新装时需在本机 `config.toml` 补上 `mechanical`。
 
 ```toml
 [roles.implement.antigravity]

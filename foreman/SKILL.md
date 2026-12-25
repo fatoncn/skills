@@ -2,7 +2,7 @@
 name: foreman
 description: 旧版，暂不维护，已由 foreman-orca 接替。只在用户点名要用旧版 Foreman，或要处理已有的 Foreman 票或线程时使用；新的派活、调研、排查和代码审查都不触发。
 metadata:
-  version: "1.5.72"
+  version: "1.5.73"
 ---
 
 # Foreman（旧版，暂不维护）
