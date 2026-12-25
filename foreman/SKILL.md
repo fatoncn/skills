@@ -1,11 +1,13 @@
 ---
 name: foreman
-description: 使用 Foreman 外派执行器并管理其票、线程、验收和收尾。用户明确要求 Foreman 外派，或任务涉及已有 Foreman 票或线程时使用；普通调研、排查和代码审查不触发。
+description: 旧版，暂不维护，已由 foreman-orca 接替。只在用户点名要用旧版 Foreman，或要处理已有的 Foreman 票或线程时使用；新的派活、调研、排查和代码审查都不触发。
 metadata:
-  version: "1.5.71"
+  version: "1.5.72"
 ---
 
-# Foreman
+# Foreman（旧版，暂不维护）
+
+> 2026-12-25 起暂停维护，已知问题不再修复。新任务改用 [foreman-orca](../foreman-orca/SKILL.md)；本 skill 只留给已有的 Foreman 票和线程。
 
 Foreman 是本地 Agent 外派框架。按用户或项目规则已选定的执行通道工作；本 skill 不因“调研”“排查”“review”等通用词自动启动编排或派发。
 
@@ -22,10 +24,4 @@ Foreman 是本地 Agent 外派框架。按用户或项目规则已选定的执�
 
 ## 反馈
 
-使用中发现 Foreman 自身的问题（脚本报错或行为异常、文档与实际行为不符、流程设计缺陷），欢迎到 [fatoncn/skills](https://github.com/fatoncn/skills/issues) 提 issue：
-
-- 先用 `gh issue list --repo fatoncn/skills --state all --search "<关键词>"` 查重；已有同类 issue 的，在原 issue 下补充。
-- 写明版本（本文件 `metadata.version`）、执行的命令、现象和报错原文、复现步骤；去掉密钥和与问题无关的项目内容。
-- 发 issue 或评论前，先把草稿给用户确认，同意后再提交；`gh` 不可用时，把草稿和链接交给用户。
-
-只报 Foreman 本身的问题；用户项目里的问题和执行器的偶发失误不在此列。
+暂停维护期间不再收新问题。遇到脚本报错或行为异常时，直接告诉用户现象和影响，不提 issue。
