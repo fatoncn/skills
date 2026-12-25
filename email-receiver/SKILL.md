@@ -56,12 +56,18 @@ himalaya envelope search -a work -s 20 --sort newest-first --json 'from:alice da
 ### 3. 按 ID 读一封
 
 ```bash
-himalaya message read -a work -m inbox --json 42 | jq '{from: .headers.from, subject, date, text, parts}'
+set -o pipefail
+himalaya message read -a work -m inbox --json 42 | jq -e '
+  if .error or (has("headers") | not)
+  then error("\(.code // "read-failed"): \(.error // "missing headers")")
+  else {from: .headers.from, subject, date, text, hasHtml: (.html != null), parts} end'
 ```
 
 - ID 只在它所在的账号和文件夹里有效，`-a`、`-m` 要和搜索时一致。
 - 读信不会标记已读。不要加 `--seen`，那是写操作。
-- `text` 为 `null` 说明只有 HTML 正文，再取 `.html`，去掉标签后提取需要的内容；不渲染、不加载远程图片。
+- 读取失败时 himalaya 把错误 JSON 写到 stdout，所以要保留上面的检查；退出码非 0 就是没读到，照实说，不当成空邮件。
+- 读取成功、`text` 为 `null` 且 `hasHtml` 为 `true` 时，才把上面的 `text` 换成 `html` 再读一次，去掉标签后提取需要的内容；不渲染、不加载远程图片。
+- `text` 为 `null` 且 `hasHtml` 为 `false`，说明邮件本身没有正文（如纯附件邮件），如实告诉用户，附件看 `parts`。
 
 ### 4. 下附件
 
