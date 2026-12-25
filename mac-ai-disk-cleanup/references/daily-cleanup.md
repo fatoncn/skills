@@ -72,10 +72,10 @@
 | `ignored_extra` | `[]` | 正则，匹配到的**被 git 忽略**的文件不再保护 |
 | `generated_extra` | `[]` | 同上，但要匹配整个路径，目录以 `/` 结尾 |
 | `empty_ignored_dirs` | `[]` | 被忽略的目录名，里面没有文件和软链时才放行 |
-| `data_dir` | `null` | agent 任务目录的上级。设了才有 `basetemp` 和 `task_dir`；**里面每个闲置的子目录都可能被移走**，不要填 `~/Documents` 这类目录 |
+| `data_dir` | `null` | agent 任务目录的上级。设了才有 `basetemp` 和 `task_dir`；**里面每个闲置的子目录都可能被移走**，不要填 `~/Documents` 这类目录。放在 git 仓库里面时什么都不清 |
 | `notes_archive_dir` | `<data_dir>-notes-archive` | 笔记归档到哪里，不能在 `data_dir` 里面 |
 | `task_idle_days`、`task_min_kib` | `30`、`102400` | 任务目录的闲置天数；还在用的任务目录里，闲置子目录至少多大才清 |
-| `task_skip` | `["worktrees"]` | `data_dir` 下不碰的目录名 |
+| `task_skip` | `["worktrees"]` | `data_dir` 下第一层不碰的目录名，`basetemp` 和 `task_dir` 都跳过；点开头的也不碰 |
 | `basetemp_extra_patterns` | `[]` | 正则，`*-tmp` 目录里额外认得的子目录名，要匹配整个名字 |
 | `docker` | `false` | 只支持 Colima |
 | `docker_keep_hours` | `168` | 保留最近多久的缓存和镜像 |

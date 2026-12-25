@@ -1258,6 +1258,34 @@ class CleanupTests(unittest.TestCase):
         c.dep_usage()
         self.assertEqual(c.reason('build_cache', cache), 'dependencies_borrowed')
 
+    def test_basetemp_leaves_skipped_and_hidden_task_folders_alone(self):
+        self.c.cfg['task_skip'] = ['worktrees', 'keep', 'keep-tmp']
+        for rel in ('keep/full-tmp', 'keep-tmp', '.hidden/full-tmp', '.x-tmp', 'task/full-tmp', 'task/keep/full-tmp', 'task/worktrees/full-tmp'):
+            p = self.home / 'code/data' / rel
+            (p / 'test_a0').mkdir(parents=True)
+            self.age(p, 2)
+        self.c.run = lambda args: str(self.home / 'temp') if args[0] == '/usr/bin/getconf' else m.command(args)
+        self.c.scan()
+        found = {str(i['path'].relative_to(self.home / 'code/data')) for c, i in self.c.candidates if c == 'basetemp'}
+        self.assertEqual(found, {'task/full-tmp', 'task/keep/full-tmp'})
+
+    def test_task_folders_inside_a_repository_are_kept(self):
+        p = self.task('old-task')
+        self.age(p, 40)
+        self.c.task_usage()
+        self.assertIsNone(self.c.reason('task_dir', dict(path=p)))
+        for top in (self.home / 'code/data', self.home / 'code', self.home):
+            for names in (('.git',), ('HEAD', 'objects', 'refs')):
+                with self.subTest(top=top, names=names):
+                    for n in names:
+                        (top / n).mkdir()
+                    self.assertEqual(self.c.reason('task_dir', dict(path=p)), 'inside_git_worktree')
+                    self.c.scan_task_dirs()
+                    self.assertEqual(self.c.candidates, [])
+                    self.assertEqual((self.c.events[-1]['reason'], self.c.events[-1]['level']), ('inside_git_worktree', 'warning'))
+                    for n in names:
+                        (top / n).rmdir()
+
     def test_missing_foreman_is_skipped(self):
         root = self.home / '.foreman/projects'
         root.rmdir()

@@ -519,16 +519,23 @@ class Cleaner:
             return 'live_pid'
         return 'process_reference' if self.busy(p) else None
 
+    @staticmethod
+    def in_git(p):
+        """Whether p or any folder above it is a checkout or a bare repository, found by the scan or not"""
+        for parent in (p,) + tuple(p.parents):
+            names = {x.name for x in parent.iterdir()}
+            if '.git' in names or {'HEAD', 'objects', 'refs'} <= names:
+                return True
+        return False
+
     def basetemp_reason(self, item):
         p = item['path']
         if p.is_symlink() or not p.is_dir():
             return 'missing_or_symlink'
         if p.stat().st_mtime >= self.now - 86400:
             return 'recent_mtime'
-        # Check every ancestor, including linked worktrees not discovered as main clones.
-        for parent in (p,) + tuple(p.parents):
-            if (parent / '.git').exists() or {'HEAD', 'objects', 'refs'}.issubset({x.name for x in parent.iterdir()}):
-                return 'inside_git_worktree'
+        if self.in_git(p):
+            return 'inside_git_worktree'
         children = list(p.iterdir())
         if not children:
             return 'empty_directory'
@@ -725,9 +732,8 @@ class Cleaner:
         rel = p.relative_to(data)
         if not 1 <= len(rel.parts) <= 3 or rel.parts[0] in self.cfg['task_skip'] or rel.parts[0].startswith('.'):
             return 'out_of_scope'
-        for parent in [p] + [data / Path(*rel.parts[:i]) for i in range(1, len(rel.parts))]:
-            if (parent / '.git').exists():
-                return 'inside_git_worktree'
+        if self.in_git(p):
+            return 'inside_git_worktree'
         cut = self.now - self.cfg['task_idle_days'] * 86400
         newest, kib = p.lstat().st_mtime, 0
         for d, dirs, files in self.walk(p):
@@ -750,6 +756,9 @@ class Cleaner:
         task_dir_reason then re-checks each unit that looks idle."""
         data = self.data
         if not data.is_dir():
+            return
+        if self.in_git(data):
+            self.event('task_dir', 'scan', 'skipped', 'warning', reason='inside_git_worktree')
             return
         self.task_usage()
         cut = self.now - self.cfg['task_idle_days'] * 86400
@@ -968,6 +977,8 @@ class Cleaner:
         try:
             for d, dirs, files in self.walk(self.data, 'basetemp') if self.data else ():
                 dirs[:] = [n for n in dirs if n != 'worktrees' and not (Path(d) / n).is_symlink() and n not in ('.git', 'node_modules', '.venv')]
+                if Path(d) == self.data:
+                    dirs[:] = [n for n in dirs if n not in self.cfg['task_skip'] and not n.startswith('.')]
                 for n in list(dirs):
                     if NAME.search(n):
                         if self.inspect('basetemp', dict(path=Path(d) / n)):
