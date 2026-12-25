@@ -1249,6 +1249,39 @@ class CleanupTests(unittest.TestCase):
         self.c.activity()
         self.assertEqual(self.c.reason('worktree', item), 'recent_session_or_foreman')
 
+    def test_agy_path_with_spaces_or_chinese_protects_worktree_and_task(self):
+        repo, _, _ = self.repo()
+        for n, name in enumerate(('my work (v2), a=b', '工作 树', "it's")):
+            p = self.home / 'code/data/worktrees' / name
+            self.git(repo, 'worktree', 'add', '-b', 'b%d' % n, p, 'main')
+            item = next(i for i in self.c.worktrees(repo) if i['path'].name == name)
+            task = self.task('任务 %d (旧), x' % n)
+            self.age(task, 40)
+            home = str(self.home)
+            for transcript in ('transcript_full.jsonl', 'transcript.jsonl'):
+                for form in (str, lambda s: s.replace(home, '~'), lambda s: s.replace(home, '$HOME'), lambda s: s.replace(home, '${HOME}')):
+                    with self.subTest(name=name, transcript=transcript, form=form(home)):
+                        self.agy([]).unlink()
+                        self.agy([], 'transcript.jsonl').unlink()
+                        wrap = json.dumps if transcript == 'transcript.jsonl' else str
+                        self.c.activity()
+                        self.assertIsNone(self.c.reason('worktree', item))
+                        self.c.task_usage()
+                        self.assertIsNone(self.c.reason('task_dir', dict(path=task)))
+                        self.agy([self.call(Path=wrap(form(str(p / 'src/a b.py')))),
+                                  self.call(20, Path=wrap(form(str(task / 'readme.md'))))], transcript)
+                        self.c.activity()
+                        self.assertEqual(self.c.reason('worktree', item), 'recent_session_or_foreman')
+                        self.c.task_usage()
+                        self.assertEqual(self.c.reason('task_dir', dict(path=task)), 'used_by_agent')
+
+    def test_agy_relative_path_with_spaces_protects_task(self):
+        task = self.task('任务 A')
+        self.age(task, 40)
+        self.agy([self.call(20, Path='data/任务 A/readme.md')])
+        self.c.task_usage()
+        self.assertEqual(self.c.reason('task_dir', dict(path=task)), 'used_by_agent')
+
     def test_agy_unreadable_store_fails_closed(self):
         logs = self.agy([]).parent
         logs.chmod(0)

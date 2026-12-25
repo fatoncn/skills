@@ -113,9 +113,31 @@ def text_paths(text, home):
     return {os.path.realpath(str(home) + n[1:] if n.startswith('~') else n) for n in names}
 
 
+def whole_path(value, home):
+    """The one path a Path argument holds, resolved, spaces and punctuation included; None when it is relative"""
+    value = value.encode('utf-8', 'replace').decode().replace('\0', ' ')
+    for name in ('${HOME}', '$HOME', '~'):
+        if value == name or value.startswith(name + '/'):
+            value = str(home) + value[len(name):]
+            break
+    return os.path.realpath(value) if value.startswith('/') else None
+
+
+def unquote(value):
+    """A Path argument as the short transcript writes it: a JSON string inside the JSON string, possibly cut off"""
+    if not value.startswith('"'):
+        return value
+    try:
+        inner = json.loads(value)
+        return inner if isinstance(inner, str) else value
+    except ValueError:
+        return unescape(value[1:-1] if value.endswith('"') and len(value) > 1 else value[1:])
+
+
 def agy_inputs(home, cut):
-    """Path and CommandLine of the tool calls Orca's Antigravity sessions made since cut. Messages and tool output are
-    not used: one `ls` names every folder. A line that cannot be read or dated counts as recent, a broken one whole."""
+    """What the tool calls of Orca's Antigravity sessions named since cut, as (value, is_path, resolved absolute paths).
+    A Path argument is one path; a CommandLine is text to search. Messages and tool output are not used: one `ls` names
+    every folder. A line that cannot be read or dated counts as recent, a broken one is searched whole."""
     top = Path(home) / 'Library/Application Support/orca/agy-sessions'
 
     def fail(e):
@@ -139,13 +161,21 @@ def agy_inputs(home, cut):
                         when = stamp(when) if isinstance(when, str) else None
                         if when is not None and when < cut:
                             continue
-                        values = [c['args'].get(k) for c in row.get('tool_calls') or [] for k in ('Path', 'CommandLine')]
+                        values = [(k, c['args'].get(k)) for c in row.get('tool_calls') or [] for k in ('Path', 'CommandLine')]
                     except (ValueError, TypeError, KeyError, AttributeError):
-                        yield unescape(line)
+                        text = unescape(line)
+                        yield text, False, text_paths(text, home)
                         continue
-                    for v in values:
-                        if isinstance(v, str):
-                            yield unescape(v) if v.startswith('"') else v  # the short transcript quotes values twice
+                    for k, v in values:
+                        if not isinstance(v, str):
+                            continue
+                        if k == 'Path':
+                            v = unquote(v)
+                            path = whole_path(v, home)
+                            yield v, True, {path} if path else set()
+                        else:
+                            v = unescape(v) if v.startswith('"') else v  # the short transcript quotes values twice
+                            yield v, False, text_paths(v, home)
     except OSError as e:
         raise CheckFailed('agy_sessions_unavailable: ' + type(e).__name__)
 
@@ -200,8 +230,8 @@ class Usage:
                             if times and None not in times and max(times) < cut:
                                 continue
                             found.update(re.findall(r'"cwd"\s*:\s*"((?:[^"\\]|\\.)*)"', line))
-        for text in agy_inputs(self.home, cut):
-            found.update(text_paths(text, self.home))
+        for _, _, paths in agy_inputs(self.home, cut):
+            found.update(paths)
         return {str(real(c)) for c in found}
 
     @staticmethod

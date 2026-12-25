@@ -28,7 +28,7 @@ import time
 
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parent / 'scripts')]
-from worktree_check import CheckFailed, absent, agy_inputs, present, text_paths  # noqa: E402
+from worktree_check import CheckFailed, absent, agy_inputs, present  # noqa: E402
 
 # Defaults. A --config file overrides them by the same names; daily-cleanup.md explains each one.
 CONFIG = dict(
@@ -319,8 +319,8 @@ class Cleaner:
                             if times and None not in times and max(times) < cut:
                                 continue
                             sessions.extend(self.raw_paths(line, 'cwd'))
-        for text in agy_inputs(self.home, cut):
-            sessions.extend(Path(p) for p in text_paths(text, self.home))
+        for _, _, paths in agy_inputs(self.home, cut):
+            sessions.extend(Path(p) for p in paths)
         root = self.home / '.foreman/projects'
         if absent(root):  # not everyone uses Foreman; anything else that is wrong with it still fails closed
             self.sessions, self.foreman = sessions, tickets
@@ -679,9 +679,12 @@ class Cleaner:
                                 add_text(text)
                             if calls:
                                 add_cwd(here)
-        for text in agy_inputs(self.home, cut):
-            add_text(text)
-            for path in text_paths(text, self.home):
+        for value, is_path, paths in agy_inputs(self.home, cut):
+            if is_path:  # one path, so nothing after data_dir's name is cut at a space or a bracket
+                refs.update(rest for rest in re.findall(r'(?:^|/)' + re.escape(folder) + r'(.+)', os.path.normpath(value)))
+            else:
+                add_text(value)
+            for path in paths:
                 add_cwd(path)
         antigravity = self.home / '.gemini/antigravity'
         if antigravity.is_dir():

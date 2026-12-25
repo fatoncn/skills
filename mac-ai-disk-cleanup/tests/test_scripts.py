@@ -213,6 +213,21 @@ class LiveUsage(Base):
         self.assertTrue(u.agent('/x/new') and u.agent('/x/wt'))
         self.assertFalse(u.agent('/x/old') or u.agent('/x/output'))
 
+    def test_orca_agy_path_is_one_path_whatever_it_contains(self):
+        logs = self.tmp / 'Library/Application Support/orca/agy-sessions/a/brain/b/.system_generated/logs'
+        logs.mkdir(parents=True)
+        now = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+        u = NoUsage()
+        u.home = self.tmp
+        for folder in ('/x/my work (v2), a=b', '/x/工作 树'):
+            for name, wrap in (('transcript.jsonl', json.dumps), ('transcript_full.jsonl', str)):
+                with self.subTest(folder=folder, name=name):
+                    (logs / name).write_text(json.dumps(dict(created_at=now, tool_calls=[dict(args=dict(Path=wrap(folder + '/a b.py')))])))
+                    u.agent_cwds = u.agents(48)
+                    self.assertTrue(u.agent(folder))
+                    self.assertFalse(u.agent('/x/my') or u.agent('/x/工作'))
+            (logs / 'transcript_full.jsonl').unlink()
+
 
 if __name__ == '__main__':
     unittest.main()
