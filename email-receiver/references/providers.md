@@ -139,12 +139,11 @@ jmap.auth.bearer.token.command = ["security", "find-generic-password", "-s", "hi
 
 复制后改这几处：
 
-1. 表头换成自己的别名。
-2. `scopes` 收窄成只读，原样照抄会带上发信和日历、联系人权限：
+1. `scopes` 收窄成只读，原样照抄会带上发信和日历、联系人权限：
    - Google：`["https://www.googleapis.com/auth/gmail.readonly"]`
    - Microsoft Graph：`["offline_access", "https://graph.microsoft.com/User.Read", "https://graph.microsoft.com/Mail.Read"]`
    - Microsoft IMAP：`["offline_access", "https://outlook.office.com/IMAP.AccessAsUser.All"]`，这个权限能改信，但不能发信
-3. 令牌存进钥匙串，每个别名各用各的条目（下面省略了照抄的 `client-id`、`endpoints` 等）：
+2. 令牌存进钥匙串，每个别名各用各的条目（省略了照抄的 `client-id`、`endpoints` 等，其他别名同理）：
 
    ```toml
    [accounts.google-work]
@@ -154,14 +153,10 @@ jmap.auth.bearer.token.command = ["security", "find-generic-password", "-s", "hi
    [accounts.msgraph-outlook]
    storage.read.command = "security find-generic-password -s ortie-msgraph-outlook -a alice@example.com -w"
    storage.write.command = "security add-generic-password -U -s ortie-msgraph-outlook -a alice@example.com -w \"$(cat)\""
-
-   [accounts.msimap-outlook]
-   storage.read.command = "security find-generic-password -s ortie-msimap-outlook -a alice@example.com -w"
-   storage.write.command = "security add-generic-password -U -s ortie-msimap-outlook -a alice@example.com -w \"$(cat)\""
    ```
 
    `-w "$(cat)"` 会在登录和每次刷新写回的瞬间，把令牌放进本机进程参数，`ps` 能短暂看到。只适合个人单用户的 Mac，多人共用的机器不要用，改用专用密码、只读 API token，或能从 stdin 直接写系统 Keychain API 的工具。
-4. 仅 Google：上游模板里有 `client-secret.raw`，删掉它，把值按 [SKILL.md](../SKILL.md)「首次配置」的办法交互录入钥匙串（`-s ortie-client-<ortie别名>`，`-w` 不带值），再改成读命令，这样 ortie 配置里也没有 `.raw`：
+3. 仅 Google：上游模板里有 `client-secret.raw`，删掉它，把值按 [SKILL.md](../SKILL.md)「首次配置」的办法交互录入钥匙串（`-s ortie-client-<ortie别名>`，`-w` 不带值），再改成读命令，这样 ortie 配置里也没有 `.raw`：
 
    ```toml
    client-secret.command = "security find-generic-password -s ortie-client-google-work -a alice@example.com -w"
