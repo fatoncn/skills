@@ -34,6 +34,8 @@ from worktree_check import CheckFailed, absent, agy_inputs, present  # noqa: E40
 CONFIG = dict(
     # Every folder that holds checkouts, so borrowed node_modules are noticed
     worktree_roots=['~/code'],
+    # Worktrees in here belong to a tool that removes them itself. They are left alone, but what they borrow is noticed.
+    managed_worktree_roots=['~/orca/workspaces'],
     worktree_idle_hours=48,
     cache_idle_days=7,
     derived_data_idle_days=14,
@@ -67,8 +69,8 @@ CONFIG = dict(
     space_extra_roots=[],
     log_dir='~/Library/Logs/disk-daily-cleanup',
 )
-PATHS = ('worktree_roots', 'space_extra_roots', 'data_dir', 'notes_archive_dir', 'docker_bin', 'docker_socket',
-         'colima_bin', 'colima_disk', 'log_dir')
+PATHS = ('worktree_roots', 'managed_worktree_roots', 'space_extra_roots', 'data_dir', 'notes_archive_dir', 'docker_bin',
+         'docker_socket', 'colima_bin', 'colima_disk', 'log_dir')
 NAMES = ('dep_dirs', 'task_skip', 'empty_ignored_dirs')
 REGEXES = ('garbage_extra', 'ignored_extra', 'generated_extra', 'basetemp_extra_patterns')
 ZERO_OK = ('task_min_kib', 'low_space_gib')
@@ -191,6 +193,7 @@ class Cleaner:
         self.now = time.time() if now is None else now
         self.cfg = make_config(config, self.home)
         self.roots = [Path(p) for p in self.cfg['worktree_roots']]
+        self.managed_roots = [Path(p) for p in self.cfg['managed_worktree_roots']]
         self.data = Path(self.cfg['data_dir']).resolve() if self.cfg['data_dir'] else None
         self.dep_dirs = tuple(self.cfg['dep_dirs'])
         # Borrowed folders are looked for under the default names too, even when they are not to be removed
@@ -437,8 +440,14 @@ class Cleaner:
     def garbage(self, name):
         return bool(GARBAGE.search(name)) or any(re.search(x, name) for x in self.cfg['garbage_extra'])
 
+    def managed(self, path):
+        path = str(Path(path).resolve()).casefold()  # the disk ignores case
+        return any(inside(path, str(root.resolve()).casefold()) for root in self.managed_roots)
+
     def worktree_reason(self, item):
         p = item['path']
+        if self.managed(p):
+            return 'managed_worktree'
         if not p.is_dir() or p.is_symlink():
             return 'missing_or_symlink'
         gd = Path(self.git(p, 'rev-parse', '--absolute-git-dir'))
@@ -594,7 +603,7 @@ class Cleaner:
     def dep_usage(self):
         """Dependency folders that are symlinks (another checkout borrows them) and what launchd jobs run."""
         links = []
-        for root in present(self.roots):
+        for root in dict.fromkeys(present(self.roots + self.managed_roots)):
             for d, dirs, files in self.walk(root, 'build_cache'):
                 keep = []
                 for name in dirs:
@@ -923,7 +932,7 @@ class Cleaner:
                         continue
                     seen.add(common)
                     for item in self.worktrees(repo):
-                        if not self.inspect('worktree', item):
+                        if not self.inspect('worktree', item) and not self.managed(item['path']):
                             self.inspect_build_caches(item)
                 except (CheckFailed, OSError, ValueError) as e:
                     detail = str(e) if isinstance(e, CheckFailed) else type(e).__name__

@@ -1166,6 +1166,37 @@ class CleanupTests(unittest.TestCase):
             with self.assertRaises(m.CheckFailed):
                 call()
 
+    def test_managed_worktree_is_left_alone_but_what_it_borrows_is_kept(self):
+        repo, p, item = self.repo()
+        managed = self.home / 'orca/workspaces/repo/feature'
+        self.git(repo, 'worktree', 'add', '-b', 'managed', managed, 'main')
+        (managed / 'node_modules').mkdir()
+        (managed / 'app/.next').mkdir(parents=True)
+        self.c.now = time.time() + 10 * 86400
+        self.c.run = lambda args: str(self.home / 'temp') if args[0] == '/usr/bin/getconf' else m.command(args)
+
+        def scan():
+            self.c.candidates, self.c.events = [], []
+            self.c.scan()
+            return ([i['path'] for c, i in self.c.candidates],
+                    {e['path']: e.get('reason') for e in self.c.events if e['operation'] == 'inspect'})
+        found, seen = scan()
+        self.assertEqual(found, [p])
+        self.assertEqual({k: v for k, v in seen.items() if k.startswith(str(managed))}, {str(managed): 'managed_worktree'})
+        (managed / 'node_modules').rmdir()
+        (p / 'node_modules').mkdir()
+        (managed / 'node_modules').symlink_to(p / 'node_modules')
+        found, seen = scan()
+        self.assertEqual((found, seen[str(p)]), ([], 'dependencies_borrowed'))
+        self.c.managed_roots = []
+        self.assertIsNone(self.c.reason('worktree', dict(item, path=managed)))
+
+    def test_managed_roots_config(self):
+        self.assertEqual(m.make_config({}, self.home)['managed_worktree_roots'], [str(self.home / 'orca/workspaces')])
+        self.assertEqual(m.make_config(dict(managed_worktree_roots=[]), self.home)['managed_worktree_roots'], [])
+        with self.assertRaises(m.ConfigError):
+            m.make_config(dict(managed_worktree_roots=['orca']), self.home)
+
     def test_missing_foreman_is_skipped(self):
         root = self.home / '.foreman/projects'
         root.rmdir()

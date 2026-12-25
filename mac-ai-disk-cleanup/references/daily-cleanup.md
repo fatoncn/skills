@@ -29,7 +29,7 @@
 
    ```json
    {
-     "worktree_roots": ["~/code", "~/orca/workspaces"],
+     "worktree_roots": ["~/code", "~/work"],
      "generated_extra": ["src/generated/"],
      "low_space_gib": 80
    }
@@ -61,6 +61,7 @@
 | 键 | 默认 | 说明 |
 | --- | --- | --- |
 | `worktree_roots` | `["~/code"]` | 所有放代码的目录。漏掉的目录如果借用了别处的依赖，脚本不会知道 |
+| `managed_worktree_roots` | `["~/orca/workspaces"]` | 由别的工具负责删除的 worktree 放在哪。这里面的 worktree 整树和缓存都不碰，由工具自己的规则清理（Orca 是 `orca workspace cleanup rules`）；但会查它们有没有借用别处的依赖。没有这类工具时填 `[]` |
 | `worktree_idle_hours` | `48` | worktree 多久没有 git 活动和 agent 会话才算闲置 |
 | `base_branches` | `main`、`master`、`staging`、`dev`、`development` | 合进 `origin` 的这些分支才算已合并 |
 | `cache_idle_days` | `7` | 构建产物和依赖的闲置天数 |
