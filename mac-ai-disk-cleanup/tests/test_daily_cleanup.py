@@ -1286,6 +1286,63 @@ class CleanupTests(unittest.TestCase):
                     for n in names:
                         (top / n).rmdir()
 
+    def scan_kinds(self):
+        self.c.run = lambda args: str(self.home / 'temp') if args[0] == '/usr/bin/getconf' else m.command(args)
+        self.c.candidates, self.c.events = [], []
+        self.c.scan()
+        return ({c for c, i in self.c.candidates if c in ('worktree', 'task_dir')},
+                {e['component']: (e['level'], e['detail']) for e in self.c.events if e['operation'] == 'scan' and 'detail' in e})
+
+    def test_one_session_store_is_enough_and_none_stops_with_a_warning(self):
+        repo, p, item = self.repo()
+        self.age(self.task('old-task'), 40)
+        stores = [self.home / '.claude/projects', self.home / '.codex/sessions', self.home / wc.AGY_SESSIONS]
+        for only in stores:
+            with self.subTest(only=only.name):
+                for s in stores:
+                    if s.exists():
+                        s.rmdir()
+                only.mkdir(parents=True, exist_ok=True)
+                self.assertEqual(self.scan_kinds(), ({'worktree', 'task_dir'}, {}))
+        only.rmdir()
+        why = ('warning', 'no_session_directory')
+        self.assertEqual(self.scan_kinds(), (set(), dict(worktree=why, build_cache=why, task_dir=why)))
+        for call in (self.c.activity, self.c.task_usage):
+            self.assertRaisesRegex(m.CheckFailed, 'no_session_directory', call)
+
+    def test_unusable_session_store_stops_even_when_others_work(self):
+        self.repo()
+        self.age(self.task('old-task'), 40)
+        why = ('warning', 'session_directory_unavailable')
+        stopped = (set(), dict(worktree=why, build_cache=why, task_dir=why))
+        for store in ('.claude/projects', '.codex/sessions', wc.AGY_SESSIONS):
+            s = self.home / store
+            s.mkdir(parents=True, exist_ok=True)
+            with self.subTest(store=store):
+                self.assertEqual(self.scan_kinds()[1], {})
+                (s / 'closed').mkdir()
+                (s / 'closed').chmod(0)
+                self.assertEqual(self.scan_kinds(), stopped)
+                (s / 'closed').rmdir()
+                s.chmod(0)
+                self.assertEqual(self.scan_kinds(), stopped)
+                s.rmdir()
+                s.symlink_to(self.home / 'nowhere')
+                self.assertEqual(self.scan_kinds(), stopped)
+                s.unlink()
+                s.write_text('a file')
+                self.assertEqual(self.scan_kinds(), stopped)
+                s.unlink()
+                s.mkdir()
+        archived = self.home / '.codex/archived_sessions'
+        archived.symlink_to(self.home / 'nowhere')
+        self.assertEqual(self.scan_kinds(), ({'worktree'}, dict(task_dir=why)))
+
+    def test_unreadable_session_file_stops(self):
+        f = self.recent_session_file('{}')
+        f.chmod(0)
+        self.assertRaisesRegex(m.CheckFailed, 'session_directory_unavailable', self.c.activity)
+
     def test_missing_foreman_is_skipped(self):
         root = self.home / '.foreman/projects'
         root.rmdir()
@@ -1406,7 +1463,7 @@ class CleanupTests(unittest.TestCase):
         logs = self.agy([]).parent
         logs.chmod(0)
         self.addCleanup(logs.chmod, 0o700)
-        with self.assertRaisesRegex(m.CheckFailed, 'agy_sessions_unavailable'):
+        with self.assertRaisesRegex(m.CheckFailed, 'session_directory_unavailable'):
             self.c.activity()
 
     def test_agy_session_protects_a_task_folder_for_30_days(self):

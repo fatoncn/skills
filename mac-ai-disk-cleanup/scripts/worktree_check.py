@@ -37,6 +37,7 @@ REGENERABLE = re.compile(
 NOISE = re.compile(r'(^|/)\.DS_Store$|\.watchman-cookie')
 BASES = ('main', 'master', 'develop', 'development', 'dev', 'staging')
 IGNORED_PROCESSES = ('watchman',)  # watches every checkout; holding a folder open doesn't mean someone works there
+AGY_SESSIONS = 'Library/Application Support/orca/agy-sessions'
 KEEP = {'in_use', 'agent_active', 'recent_git', 'recent_edit', 'locked', 'main_or_nested', 'check_failed', 'launch_agent'}
 
 
@@ -82,6 +83,17 @@ def walk_error(e):
     """onerror for os.walk, which otherwise skips what it cannot read. A folder deleted meanwhile holds nothing."""
     if not isinstance(e, FileNotFoundError):
         raise CheckFailed('directory_unreadable: %s' % e.filename)
+
+
+def session_root(root):
+    """False when a tool keeps no sessions here, because it is not installed. Anything there but unusable raises."""
+    try:
+        if absent(root):
+            return False
+        os.scandir(str(root)).close()
+    except OSError as e:
+        raise CheckFailed('session_directory_unavailable') from e
+    return True
 
 
 def present(roots):
@@ -144,12 +156,12 @@ def agy_inputs(home, cut):
     """What the tool calls of Orca's Antigravity sessions named since cut, as (value, is_path, resolved absolute paths).
     A Path argument is one path; a CommandLine is text to search. Messages and tool output are not used: one `ls` names
     every folder. A line that cannot be read or dated counts as recent, a broken one is searched whole."""
-    top = Path(home) / 'Library/Application Support/orca/agy-sessions'
+    top = Path(home) / AGY_SESSIONS
 
     def fail(e):
         raise e
     try:
-        if absent(top):
+        if not session_root(top):
             return
         for d, dirs, names in os.walk(str(top), onerror=fail):
             if not d.endswith('/.system_generated/logs'):
@@ -183,7 +195,7 @@ def agy_inputs(home, cut):
                             v = unescape(v) if v.startswith('"') else v  # the short transcript quotes values twice
                             yield v, False, text_paths(v, home)
     except OSError as e:
-        raise CheckFailed('agy_sessions_unavailable: ' + type(e).__name__)
+        raise CheckFailed('session_directory_unavailable') from e
 
 
 class Usage:
@@ -223,7 +235,7 @@ class Usage:
         session file is written today but still names folders it left weeks ago."""
         cut, found = time.time() - hours * 3600, set()
         for root in (self.home / '.claude/projects', self.home / '.codex/sessions'):
-            for d, _, names in os.walk(root, onerror=walk_error):
+            for d, _, names in os.walk(root, onerror=walk_error) if session_root(root) else ():
                 for n in names:
                     f = os.path.join(d, n)
                     if not n.endswith('.jsonl') or os.stat(f).st_mtime < cut:

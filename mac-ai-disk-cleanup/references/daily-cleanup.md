@@ -52,7 +52,7 @@
 7. 用户同意后加 `--run` 手动真跑一次，核对结果。
 8. 装成 LaunchAgent，再用 `launchctl kickstart` 触发一次，确认在 launchd 环境里也正常。
 
-`~/.claude/projects` 和 `~/.codex/sessions` 缺一个，worktree 和构建缓存就都不清，因为没法确认是不是还在用。确实不用其中一个工具的，建一个空目录即可。`~/.foreman/projects` 和 Orca 的 `agy-sessions` 没有就跳过，有但读不了则同样不清。
+判断"还在不在用"要读三处会话记录：`~/.claude/projects`、`~/.codex/sessions`、Orca 的 `agy-sessions`。没装的工具自动跳过；三处都没有，或某一处存在但读不了，worktree、构建缓存和任务目录就都不清，日志里记一条 `warning`，原因在 `detail`。`~/.foreman/projects` 没有就跳过，有但读不了时 worktree 和构建缓存不清。
 
 ## 配置项
 

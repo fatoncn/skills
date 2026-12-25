@@ -28,7 +28,7 @@ import time
 
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parent / 'scripts')]
-from worktree_check import CheckFailed, absent, agy_inputs, present  # noqa: E402
+from worktree_check import AGY_SESSIONS, CheckFailed, absent, agy_inputs, present, session_root  # noqa: E402
 
 # Defaults. A --config file overrides them by the same names; daily-cleanup.md explains each one.
 CONFIG = dict(
@@ -303,31 +303,42 @@ class Cleaner:
             raise CheckFailed('directory_unreadable') from e
         return os.walk(root, followlinks=False, onerror=fail)
 
+    def session_streams(self, cut, *extra):
+        """Every Claude Code and Codex session file written since cut, open. A tool that is not installed is skipped,
+        but one of the three main stores must be there: with none, nothing shows what is in use."""
+        main = [self.home / '.claude/projects', self.home / '.codex/sessions']
+        if not any([session_root(r) for r in main + [self.home / AGY_SESSIONS]]):
+            raise CheckFailed('no_session_directory')
+        for root in main + [self.home / x for x in extra]:
+            if not session_root(root):
+                continue
+            try:
+                for directory, dirs, files in self.walk(root):
+                    for name in files:
+                        file = Path(directory) / name
+                        if not name.endswith('.jsonl') or file.stat().st_mtime < cut:
+                            continue
+                        stream = file.open(errors='replace')
+                        with stream:
+                            yield stream
+            except (CheckFailed, OSError) as e:
+                raise CheckFailed('session_directory_unavailable') from e
+
     def activity(self):
         sessions, tickets = [], []
         cut = self.now - self.cfg['worktree_idle_hours'] * 3600
-        for root in (self.home / '.claude/projects', self.home / '.codex/sessions'):
-            if not root.is_dir():
-                raise CheckFailed('session_directory_unavailable')
-            for directory, dirs, files in self.walk(root):
-                for name in files:
-                    if not name.endswith('.jsonl'):
-                        continue
-                    file = Path(directory) / name
-                    if file.stat().st_mtime < cut:
-                        continue
-                    with file.open() as stream:
-                        for line in stream:
-                            if '"cwd"' not in line:
-                                continue
-                            # Long-lived sessions keep old cwds in a file touched today; a line with
-                            # a readable timestamp older than that no longer marks its cwd as in use.
-                            # Use the newest timestamp on the line (nested messages may carry older
-                            # ones); any unreadable timestamp keeps the line counting as recent.
-                            times = [self.line_time(s) for s in re.findall(r'"timestamp"\s*:\s*"([^"]+)"', line)]
-                            if times and None not in times and max(times) < cut:
-                                continue
-                            sessions.extend(self.raw_paths(line, 'cwd'))
+        for stream in self.session_streams(cut):
+            for line in stream:
+                if '"cwd"' not in line:
+                    continue
+                # Long-lived sessions keep old cwds in a file touched today; a line with
+                # a readable timestamp older than that no longer marks its cwd as in use.
+                # Use the newest timestamp on the line (nested messages may carry older
+                # ones); any unreadable timestamp keeps the line counting as recent.
+                times = [self.line_time(s) for s in re.findall(r'"timestamp"\s*:\s*"([^"]+)"', line)]
+                if times and None not in times and max(times) < cut:
+                    continue
+                sessions.extend(self.raw_paths(line, 'cwd'))
         for _, _, paths in agy_inputs(self.home, cut):
             sessions.extend(Path(p) for p in paths)
         root = self.home / '.foreman/projects'
@@ -658,51 +669,41 @@ class Cleaner:
                 cwd = os.path.normpath(os.path.expanduser(cwd))
                 refs.update(cwd[len(p):] for p in parents if cwd.startswith(p))
 
-        for root in (self.home / '.claude/projects', self.home / '.codex/sessions', self.home / '.codex/archived_sessions'):
-            if not root.is_dir():
-                if root.name == 'archived_sessions':
+        for stream in self.session_streams(cut, '.codex/archived_sessions'):
+            cwd = None
+            for line in stream:
+                # JSON may escape a name that is not ASCII
+                if folder not in line and '\\u' not in line and '"turn_context"' not in line and not any(t in line for t in CALL_TYPES):
                     continue
-                raise CheckFailed('session_directory_unavailable')
-            for directory, dirs, files in self.walk(root):
-                for name in files:
-                    file = Path(directory) / name
-                    if not name.endswith('.jsonl') or file.is_symlink() or file.stat().st_mtime < cut:
-                        continue
-                    cwd = None
-                    with file.open(errors='replace') as stream:
-                        for line in stream:
-                            # JSON may escape a name that is not ASCII
-                            if folder not in line and '\\u' not in line and '"turn_context"' not in line and not any(t in line for t in CALL_TYPES):
-                                continue
-                            try:
-                                o = json.loads(line)
-                            except ValueError:
-                                add_text(line)  # unreadable line: every path in it counts as used
-                                continue
-                            if not isinstance(o, dict):
-                                continue
-                            payload = o.get('payload') if isinstance(o.get('payload'), dict) else {}
-                            if o.get('type') == 'turn_context':
-                                cwd = payload.get('cwd')
-                                continue
-                            stamp = o.get('timestamp')
-                            when = self.line_time(stamp) if isinstance(stamp, str) else None
-                            if when is not None and when < cut:
-                                continue
-                            message = o.get('message') if isinstance(o.get('message'), dict) else {}
-                            calls, here = [], None
-                            if o.get('type') == 'assistant' and isinstance(message.get('content'), list):
-                                calls = [json.dumps(c.get('input'), ensure_ascii=False) for c in message['content']
-                                         if isinstance(c, dict) and c.get('type') == 'tool_use']
-                                here = o.get('cwd')
-                            elif o.get('type') == 'response_item' and payload.get('type') in CALL_TYPES:
-                                calls = [json.dumps([payload.get('arguments'), payload.get('input'), payload.get('action')],
-                                                    ensure_ascii=False)]
-                                here = cwd
-                            for text in calls:
-                                add_text(text)
-                            if calls:
-                                add_cwd(here)
+                try:
+                    o = json.loads(line)
+                except ValueError:
+                    add_text(line)  # unreadable line: every path in it counts as used
+                    continue
+                if not isinstance(o, dict):
+                    continue
+                payload = o.get('payload') if isinstance(o.get('payload'), dict) else {}
+                if o.get('type') == 'turn_context':
+                    cwd = payload.get('cwd')
+                    continue
+                stamp = o.get('timestamp')
+                when = self.line_time(stamp) if isinstance(stamp, str) else None
+                if when is not None and when < cut:
+                    continue
+                message = o.get('message') if isinstance(o.get('message'), dict) else {}
+                calls, here = [], None
+                if o.get('type') == 'assistant' and isinstance(message.get('content'), list):
+                    calls = [json.dumps(c.get('input'), ensure_ascii=False) for c in message['content']
+                             if isinstance(c, dict) and c.get('type') == 'tool_use']
+                    here = o.get('cwd')
+                elif o.get('type') == 'response_item' and payload.get('type') in CALL_TYPES:
+                    calls = [json.dumps([payload.get('arguments'), payload.get('input'), payload.get('action')],
+                                        ensure_ascii=False)]
+                    here = cwd
+                for text in calls:
+                    add_text(text)
+                if calls:
+                    add_cwd(here)
         for value, is_path, paths in agy_inputs(self.home, cut):
             if is_path:  # one path, so nothing after data_dir's name is cut at a space or a bracket
                 refs.update(rest for rest in re.findall(r'(?:^|/)' + re.escape(folder) + r'(.+)', os.path.normpath(value)))
@@ -929,13 +930,14 @@ class Cleaner:
             return True
         return False
 
-    def abandon(self, component, reason):
+    def abandon(self, component, reason, error):
+        detail = str(error) if isinstance(error, CheckFailed) else type(error).__name__
         for c, item in self.candidates:
             if c == component:
                 self.counts[c]['candidate'] -= 1
                 self.event(c, 'recheck', 'skipped', path=str(item['path']), reason=reason)
         self.candidates = [(c, item) for c, item in self.candidates if c != component]
-        self.event(component, 'scan', 'skipped', reason=reason)
+        self.event(component, 'scan', 'skipped', 'warning', reason=reason, detail=detail)
 
     def scan(self):
         try:
@@ -954,10 +956,9 @@ class Cleaner:
                 except (CheckFailed, OSError, ValueError) as e:
                     detail = str(e) if isinstance(e, CheckFailed) else type(e).__name__
                     self.event('worktree', 'scan', 'skipped', repo=str(repo), reason='repository_check_failed', detail=detail)
-        except (CheckFailed, OSError, ValueError, TypeError):
-            self.abandon('worktree', 'activity_or_discovery_check_failed')
-            if any(c == 'build_cache' for c, item in self.candidates):
-                self.abandon('build_cache', 'activity_or_discovery_check_failed')
+        except (CheckFailed, OSError, ValueError, TypeError) as e:
+            for c in ('worktree', 'build_cache'):
+                self.abandon(c, 'activity_or_discovery_check_failed', e)
         try:
             temp = Path(self.run(['/usr/bin/getconf', 'DARWIN_USER_TEMP_DIR']).strip())
             if not temp.is_absolute():
@@ -969,8 +970,8 @@ class Cleaner:
             for p in pytest_root.glob('pytest-*'):
                 if re.fullmatch(r'pytest-\d+', p.name):
                     self.inspect('pytest_tmpdir', dict(path=p))
-        except (CheckFailed, OSError):
-            self.abandon('pytest_tmpdir', 'temp_check_failed')
+        except (CheckFailed, OSError) as e:
+            self.abandon('pytest_tmpdir', 'temp_check_failed', e)
         if not self.data:
             for c in ('basetemp', 'task_dir'):
                 self.event(c, 'scan', 'skipped', reason='disabled')
@@ -983,21 +984,21 @@ class Cleaner:
                     if NAME.search(n):
                         if self.inspect('basetemp', dict(path=Path(d) / n)):
                             dirs.remove(n)
-        except (CheckFailed, OSError):
-            self.abandon('basetemp', 'directory_check_failed')
+        except (CheckFailed, OSError) as e:
+            self.abandon('basetemp', 'directory_check_failed', e)
         try:
             for p in (self.home / 'Library/Developer/Xcode/DerivedData').iterdir():
                 if re.fullmatch(r'.+-[A-Za-z0-9]+', p.name) and (p / 'info.plist').is_file():
                     self.inspect('derived_data', dict(path=p))
         except FileNotFoundError:
             pass
-        except OSError:
-            self.abandon('derived_data', 'directory_check_failed')
+        except OSError as e:
+            self.abandon('derived_data', 'directory_check_failed', e)
         try:
             if self.data:
                 self.scan_task_dirs()
-        except (CheckFailed, OSError, ValueError, TypeError):
-            self.abandon('task_dir', 'usage_or_discovery_check_failed')
+        except (CheckFailed, OSError, ValueError, TypeError) as e:
+            self.abandon('task_dir', 'usage_or_discovery_check_failed', e)
 
     def prune(self, repo, common, trashed):
         try:
@@ -1080,10 +1081,10 @@ class Cleaner:
         if not dry_run and any(c in uses_activity for c, item in self.candidates):
             try:
                 self.activity()
-            except (CheckFailed, OSError, ValueError, TypeError):
+            except (CheckFailed, OSError, ValueError, TypeError) as e:
                 for comp in uses_activity:
                     if any(c == comp for c, item in self.candidates):
-                        self.abandon(comp, 'activity_or_discovery_check_failed')
+                        self.abandon(comp, 'activity_or_discovery_check_failed', e)
         groups = {}
         failures, moved, size = 0, 0, 0
         for c, item in self.candidates:
