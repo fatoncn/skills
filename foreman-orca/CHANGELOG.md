@@ -1,5 +1,9 @@
 # foreman-orca 版本记录
 
+## 1.0.12 — 2026-12-25
+
+- 贴到 PR 或 issue 的截图要控制显示宽度：手机 250、两三张并排，电脑 600，每组上面一行说明。写在验收者契约和 PR 描述模板两处，因为实现者也会贴。交付目录里的原图不变。
+
 ## 1.0.11 — 2026-12-24
 
 - 角色表重排：`implement` 和 `trim` 的顺序是 Claude、反重力、Codex；`mechanical`、`research`、`accept` 的顺序是 Codex、Claude、反重力；`review` 的顺序是 Codex、反重力、Claude，让复审尽量不和实现用同一个模型。此前 `research`、`review`、`accept` 没有回退，Claude 只在用户点名时才用。
