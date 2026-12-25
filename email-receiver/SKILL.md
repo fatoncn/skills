@@ -51,7 +51,7 @@ himalaya envelope search -a work -s 20 --sort newest-first --json 'from:alice da
 - **Microsoft Graph**：不支持 `is:*` 和 `date:3d`。日期写成具体某天，未读看结果里的 `flags`。
 - **Gmail API**：`--sort` 只排当前页，日期按收到时间算。
 
-中文搜索在部分 IMAP 服务器上不可靠。没搜到时，换成发件人加日期缩小范围，再在信封里找，不要直接说「没有」。
+**搜不到不等于没有。** 部分国内 IMAP（如 163、QQ）的服务端搜索会漏信，中文词、`from:`、`subject:` 都可能漏。预期有信却搜不到时，去掉所有文本条件，只按日期搜（如 `date:7d`），或用 `envelope list -s 50` 翻页列信封，自己核对发件人和主题；没翻完就说明查到了哪里。
 
 ### 3. 按 ID 读一封
 
