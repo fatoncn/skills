@@ -160,6 +160,13 @@ jmap.auth.bearer.token.command = ["security", "find-generic-password", "-s", "hi
    storage.write.command = "security add-generic-password -U -s ortie-msimap-outlook -a alice@example.com -w \"$(cat)\""
    ```
 
+   `-w "$(cat)"` 会在登录和每次刷新写回的瞬间，把令牌放进本机进程参数，`ps` 能短暂看到。只适合个人单用户的 Mac，多人共用的机器不要用，改用专用密码、只读 API token，或能从 stdin 直接写系统 Keychain API 的工具。
+4. 仅 Google：上游模板里有 `client-secret.raw`，删掉它，把值按 [SKILL.md](../SKILL.md)「首次配置」的办法交互录入钥匙串（`-s ortie-client-<ortie别名>`，`-w` 不带值），再改成读命令，这样 ortie 配置里也没有 `.raw`：
+
+   ```toml
+   client-secret.command = "security find-generic-password -s ortie-client-google-work -a alice@example.com -w"
+   ```
+
 最后由用户在自己的终端逐个别名运行 `ortie auth get -a <ortie别名>` 完成登录，再用 `ortie token inspect -a <ortie别名>` 核对实际授予的 scope 是否只读、有没有 refresh token（不会打印令牌）。有 refresh token 时，过期会自动刷新。
 
 ## 多台 Mac 同步
