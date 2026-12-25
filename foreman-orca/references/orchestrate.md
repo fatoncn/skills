@@ -15,7 +15,7 @@
 | `research` | 只读调研：排查、核事实、找锚点、复现，交事实清单不下判断 | codex / `gpt-6.3-astra` / medium | claude / `claude-opus-5-6` / high，再 antigravity / `gemini-4-neon` / high |
 | `review` | 对抗性复审：挑破坏项目约定、仓库约定、最佳实践的地方，并核 review 机器人的意见；只提意见 | codex / `gpt-6.3-astra` / high | antigravity / `gemini-4-neon` / high，再 claude / `claude-opus-5-6` / xhigh |
 | `trim` | 减法复审：看做法是不是比需求重了，指出能删、能做轻的；只提意见 | claude / `claude-opus-5-6` / high | antigravity / `gemini-4-neon` / high，再 codex / `gpt-6.3-astra` / high |
-| `accept` | 验收：把产品真跑起来对清单看，交证据，只报不修 | codex / `gpt-6.2-sol` / high | claude / `claude-sonnet-5-6` / high，再 antigravity / `gemini-4-neon` / high |
+| `accept` | 验收：把产品真跑起来对清单看，交证据，只报不修 | antigravity / `gemini-4-neon` / high | codex / `gpt-6.2-sol` / high，再 claude / `claude-sonnet-5-6` / high |
 
 - **按表派。** `worker-start` 的 `--agent`、`--model`、`--effort` 按表填。Orca 原生默认用你自己所在的 agent，并且用户点名才加 `--model`；这张表就是用户点名的默认值（按本 skill）。用户点名了某个 agent 但没说模型和档位时，用表里这个角色下它的那一档。点名的型号表里没有也照派：先用 `orca agent models --agent <id>` 查到型号 ID，再填进 `--model`，没说推理档的用这个角色的默认档；查不到就告诉用户现在有哪些可选，不自己换成相近的。
 - **本机可以覆盖这张表和角色契约。** 派活前先读 `~/.config/foreman-orca/roles.md`：它写了的角色以它为准，没写的用本表，它里面的补充规则（比如某个 agent 失败后回退到谁）也照做。`~/.config/foreman-orca/roles/` 下有同名的角色契约时，用本机那份。这份配置在 [首次使用](setup.md) 时建立并由用户确认；没有它或没有确认记录时先去做首次使用，不派活。优先级从高到低：用户当次点名、项目规则、本机配置、本表。
