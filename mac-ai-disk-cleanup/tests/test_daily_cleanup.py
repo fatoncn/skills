@@ -1197,6 +1197,67 @@ class CleanupTests(unittest.TestCase):
         with self.assertRaises(m.ConfigError):
             m.make_config(dict(managed_worktree_roots=['orca']), self.home)
 
+    def test_unreadable_folder_in_a_code_root_stops_worktree_and_cache_cleanup(self):
+        p, item = self.deps_fixture()
+        closed = self.home / 'code/other/closed'
+        closed.mkdir(parents=True)
+        self.c.run = lambda args: str(self.home / 'temp') if args[0] == '/usr/bin/getconf' else m.command(args)
+        self.c.scan()
+        self.assertEqual({c for c, i in self.c.candidates}, {'build_cache'})
+        self.c.candidates = []
+        closed.chmod(0)
+        self.addCleanup(closed.chmod, 0o700)
+        with self.assertRaisesRegex(m.CheckFailed, 'directory_unreadable'):
+            self.c.dep_usage()
+        self.c.scan()
+        self.assertEqual([i for c, i in self.c.candidates if c in ('worktree', 'build_cache')], [])
+
+    def test_folder_deleted_while_walking_is_not_an_error(self):
+        root = self.home / 'code'
+        (root / 'a').mkdir(parents=True, exist_ok=True)
+        for d, dirs, files in self.c.walk(root):
+            if Path(d) == root:
+                (root / 'a').rmdir()
+        with self.assertRaises(m.CheckFailed):
+            list(self.c.walk(root / 'a'))
+
+    def test_plain_build_cache_has_the_same_protection_as_dependencies(self):
+        p, item, cache = self.cache_fixture('ios/build')
+        self.assertIsNone(self.c.reason('build_cache', cache))
+        links, self.c.dep_links = self.c.dep_links, None
+        self.assertEqual(self.c.reason('build_cache', cache), 'dependency_links_unknown')
+        self.c.dep_links = [(self.home / 'code/other/node_modules', p / 'node_modules')]
+        self.assertEqual(self.c.reason('build_cache', cache), 'dependencies_borrowed')
+        self.c.dep_links, self.c.launch_jobs = links, str(p / 'run.sh')
+        self.assertEqual(self.c.reason('build_cache', cache), 'launch_agent_reference')
+        self.c.launch_jobs = ''
+        run = self.c.run
+        self.c.run = lambda args: 'ios/build/x' if 'ls-files' in args else run(args)
+        self.assertEqual(self.c.reason('build_cache', cache), 'tracked_files')
+
+    def test_folder_taken_out_of_dep_dirs_is_not_removed_as_build_cache(self):
+        self.assertIn('app/.next', m.make_config({}, self.home)['build_caches'])
+        cfg = m.make_config(dict(CONFIG, dep_dirs=[]), self.home)
+        self.assertEqual([c for c in cfg['build_caches'] if c.endswith('.next')], [])
+        self.assertIn('ios/build', cfg['build_caches'])
+        self.assertEqual(m.make_config(cfg, self.home), cfg)
+        self.assertEqual(m.make_config(dict(dep_dirs=[], build_caches=['.next']), self.home)['build_caches'], ['.next'])
+        p, item, cache = self.cache_fixture()
+        c = m.Cleaner(home=self.home, now=self.c.now, log=self.log, config=dict(CONFIG, dep_dirs=[]))
+        c.activity()
+        c.dep_usage()
+        c.inspect_build_caches(item)
+        self.assertEqual(c.candidates, [])
+        # Asked for by name it goes, unless another checkout borrows it
+        c = m.Cleaner(home=self.home, now=self.c.now, log=self.log, config=dict(CONFIG, dep_dirs=[], build_caches=['app/.next']))
+        c.activity()
+        c.dep_usage()
+        self.assertIsNone(c.reason('build_cache', cache))
+        (self.home / 'code/other').mkdir()
+        (self.home / 'code/other/.next').symlink_to(cache['path'])
+        c.dep_usage()
+        self.assertEqual(c.reason('build_cache', cache), 'dependencies_borrowed')
+
     def test_missing_foreman_is_skipped(self):
         root = self.home / '.foreman/projects'
         root.rmdir()

@@ -183,6 +183,18 @@ class Worktrees(Base):
         self.addCleanup(gone.chmod, 0o700)
         self.assertRaises(wc.CheckFailed, wc.find_worktrees, [gone])
 
+    def test_unreadable_folder_is_not_taken_for_no_links_or_no_sessions(self):
+        for closed, call in ((self.root / 'other/closed', lambda: wc.Usage.dependency_links([self.root])),
+                             (self.tmp / '.claude/projects/closed', lambda: usage.agents(48))):
+            with self.subTest(closed=closed):
+                usage = NoUsage()
+                usage.home = self.tmp
+                closed.mkdir(parents=True)
+                call()
+                closed.chmod(0)
+                self.addCleanup(closed.chmod, 0o700)
+                self.assertRaises(wc.CheckFailed, call)
+
 
 class LiveUsage(Base):
     def test_sees_an_open_file_and_recent_agent_lines_only(self):

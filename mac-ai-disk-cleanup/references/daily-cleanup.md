@@ -65,7 +65,7 @@
 | `worktree_idle_hours` | `48` | worktree 多久没有 git 活动和 agent 会话才算闲置 |
 | `base_branches` | `main`、`master`、`staging`、`dev`、`development` | 合进 `origin` 的这些分支才算已合并 |
 | `cache_idle_days` | `7` | 构建产物和依赖的闲置天数 |
-| `build_caches` | `.next`、`.expo`、`android/app/build`、`ios/build` 等 | 构建产物，相对 worktree 的路径 |
+| `build_caches` | `.next`、`.expo`、`android/app/build`、`ios/build` 等 | 构建产物，相对 worktree 的路径。没写这一项时，从 `dep_dirs` 去掉的目录名（如 `.next`）也不会从这里清 |
 | `dep_dirs` | `node_modules`、`Pods`、`.next` | 可重装的目录名，任意深度，一个 worktree 要么全清要么不清 |
 | `derived_data_idle_days` | `14` | DerivedData 的闲置天数 |
 | `garbage_extra` | `[]` | 正则，匹配到的**未跟踪**文件不再保护 |

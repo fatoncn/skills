@@ -78,6 +78,12 @@ def absent(path):
     return False
 
 
+def walk_error(e):
+    """onerror for os.walk, which otherwise skips what it cannot read. A folder deleted meanwhile holds nothing."""
+    if not isinstance(e, FileNotFoundError):
+        raise CheckFailed('directory_unreadable: %s' % e.filename)
+
+
 def present(roots):
     """The roots that exist, resolved. A missing one is skipped; one that is there but unusable raises CheckFailed."""
     found = []
@@ -217,7 +223,7 @@ class Usage:
         session file is written today but still names folders it left weeks ago."""
         cut, found = time.time() - hours * 3600, set()
         for root in (self.home / '.claude/projects', self.home / '.codex/sessions'):
-            for d, _, names in os.walk(root):
+            for d, _, names in os.walk(root, onerror=walk_error):
                 for n in names:
                     f = os.path.join(d, n)
                     if not n.endswith('.jsonl') or os.stat(f).st_mtime < cut:
@@ -239,7 +245,7 @@ class Usage:
         """Dependency folders that are symlinks: some checkouts borrow another one's node_modules"""
         def under(top):
             links = []
-            for d, dirs, _ in os.walk(top):
+            for d, dirs, _ in os.walk(top, onerror=walk_error):
                 links += [(os.path.join(d, x), os.path.realpath(os.path.join(d, x))) for x in dirs
                           if x in DEP_DIRS and os.path.islink(os.path.join(d, x))]
                 dirs[:] = [x for x in dirs if x not in DEP_DIRS + ('.git', '.venv')]
@@ -371,7 +377,7 @@ def reasons(path, usage, days=7, regenerable=()):
 
 
 def walk_source(path):
-    for d, dirs, names in os.walk(path):
+    for d, dirs, names in os.walk(path, onerror=walk_error):
         yield d, list(dirs), names
         dirs[:] = [x for x in dirs if x not in DEP_DIRS + ('.git', '.venv')]
 

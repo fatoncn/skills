@@ -104,6 +104,10 @@ def make_config(overrides=None, home=None):
     if unknown:
         raise ConfigError('unknown config keys: ' + ', '.join(unknown))
     cfg = dict(CONFIG, **overrides)
+    if 'build_caches' not in overrides and isinstance(cfg['dep_dirs'], list):
+        # A folder taken out of dep_dirs must not come back through the other list
+        kept = set(CONFIG['dep_dirs']) - set(map(str, cfg['dep_dirs']))
+        cfg['build_caches'] = [c for c in CONFIG['build_caches'] if Path(c).name not in kept]
 
     def text(v):
         return isinstance(v, str) and bool(v.strip()) and '\0' not in v
@@ -294,6 +298,8 @@ class Cleaner:
                 self.event(discovery_component, 'discover', 'skipped', 'warning',
                            path=str(e.filename or root), reason='directory_unreadable')
                 return
+            if isinstance(e, FileNotFoundError) and str(e.filename) != str(root):
+                return  # deleted while walking, so it holds nothing any more
             raise CheckFailed('directory_unreadable') from e
         return os.walk(root, followlinks=False, onerror=fail)
 
@@ -577,6 +583,14 @@ class Cleaner:
             return 'recent_session_or_foreman'
         if self.busy(wt):
             return 'process_reference'
+        if self.dep_links is None:
+            return 'dependency_links_unknown'
+        if self.borrowed(wt):
+            return 'dependencies_borrowed'
+        if str(wt) in self.launch_jobs:
+            return 'launch_agent_reference'
+        if self.git(wt, 'ls-files', '--', str(p.relative_to(wt))):
+            return 'tracked_files'
         return self.dep_reason(wt, cut) if p.name in self.dep_dirs else None
 
     def dep_reason(self, wt, cut):
@@ -589,12 +603,6 @@ class Cleaner:
                     return 'recent_file_change'
             except FileNotFoundError:
                 continue
-        if self.dep_links is None:
-            return 'dependency_links_unknown'
-        if self.borrowed(wt):
-            return 'dependencies_borrowed'
-        if str(wt) in self.launch_jobs:
-            return 'launch_agent_reference'
         for d in deps:
             if self.git(wt, 'ls-files', '--', str(d.relative_to(wt))):
                 return 'tracked_dependency_files'
@@ -604,7 +612,7 @@ class Cleaner:
         """Dependency folders that are symlinks (another checkout borrows them) and what launchd jobs run."""
         links = []
         for root in dict.fromkeys(present(self.roots + self.managed_roots)):
-            for d, dirs, files in self.walk(root, 'build_cache'):
+            for d, dirs, files in self.walk(root):
                 keep = []
                 for name in dirs:
                     q = Path(d) / name
