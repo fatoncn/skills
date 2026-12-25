@@ -69,6 +69,87 @@ def real(path):
     return Path(os.path.realpath(os.path.expanduser(str(path))))
 
 
+def absent(path):
+    """True only when nothing at all is there. A broken symlink or an unreadable parent is not absence."""
+    try:
+        os.lstat(str(path))
+    except FileNotFoundError:
+        return True
+    return False
+
+
+def present(roots):
+    """The roots that exist, resolved. A missing one is skipped; one that is there but unusable raises CheckFailed."""
+    found = []
+    for root in roots:
+        root = os.path.expanduser(str(root))
+        try:
+            if absent(root):
+                continue
+            os.scandir(root).close()
+        except OSError as e:
+            raise CheckFailed('root unavailable: %s (%s)' % (root, type(e).__name__))
+        found.append(real(root))
+    return found
+
+
+def unescape(raw):
+    """Undo JSON string escapes in text that is not valid JSON as a whole"""
+    def one(m):
+        try:
+            return json.loads('"%s"' % m.group())
+        except ValueError:
+            return m.group()
+    return re.sub(r'(?:\\u[0-9a-fA-F]{4})+|\\.', one, raw)
+
+
+def text_paths(text, home):
+    """Absolute and ~/ paths named in a command line, resolved. May return extra ones; those only protect more."""
+    text = text.encode('utf-8', 'replace').decode().replace('\0', ' ')
+    text = text.replace('${HOME}', '~').replace('$HOME', '~')
+    names = {m.group(2) for m in re.finditer(r'(["\'])(~?/.*?)(?=\1)', text)}  # quoted, may hold spaces
+    names |= {re.sub(r'\\(.)', r'\1', n)
+              for n in re.findall(r'~?/(?:\\.|[^\s"\'\\`<>|;&(){}*?:,=\[\]])*', text)}
+    return {os.path.realpath(str(home) + n[1:] if n.startswith('~') else n) for n in names}
+
+
+def agy_inputs(home, cut):
+    """Path and CommandLine of the tool calls Orca's Antigravity sessions made since cut. Messages and tool output are
+    not used: one `ls` names every folder. A line that cannot be read or dated counts as recent, a broken one whole."""
+    top = Path(home) / 'Library/Application Support/orca/agy-sessions'
+
+    def fail(e):
+        raise e
+    try:
+        if absent(top):
+            return
+        for d, dirs, names in os.walk(str(top), onerror=fail):
+            if not d.endswith('/.system_generated/logs'):
+                continue
+            dirs[:] = []
+            logs = [os.path.join(d, n) for n in ('transcript_full.jsonl', 'transcript.jsonl') if n in names]
+            log = next((f for f in logs if not os.path.islink(f)), None)
+            if log is None or os.stat(log).st_mtime < cut:
+                continue
+            with open(log, errors='replace') as stream:
+                for line in stream:
+                    try:
+                        row = json.loads(line)
+                        when = row.get('created_at')
+                        when = stamp(when) if isinstance(when, str) else None
+                        if when is not None and when < cut:
+                            continue
+                        values = [c['args'].get(k) for c in row.get('tool_calls') or [] for k in ('Path', 'CommandLine')]
+                    except (ValueError, TypeError, KeyError, AttributeError):
+                        yield unescape(line)
+                        continue
+                    for v in values:
+                        if isinstance(v, str):
+                            yield unescape(v) if v.startswith('"') else v  # the short transcript quotes values twice
+    except OSError as e:
+        raise CheckFailed('agy_sessions_unavailable: ' + type(e).__name__)
+
+
 class Usage:
     """What is in use right now. Collect once, then ask about any path. Raises CheckFailed when it can't tell."""
 
@@ -102,7 +183,7 @@ class Usage:
         return paths, [c for c in run(['ps', '-axww', '-o', 'command=']).splitlines() if 'worktree_check' not in c]
 
     def agents(self, hours):
-        """Working folders of Claude Code and Codex calls in the last hours, by the time on the line: a long-lived
+        """Folders Claude Code, Codex and Orca's Antigravity sessions worked in during the last hours, by the time on the line: a long-lived
         session file is written today but still names folders it left weeks ago."""
         cut, found = time.time() - hours * 3600, set()
         for root in (self.home / '.claude/projects', self.home / '.codex/sessions'):
@@ -119,6 +200,8 @@ class Usage:
                             if times and None not in times and max(times) < cut:
                                 continue
                             found.update(re.findall(r'"cwd"\s*:\s*"((?:[^"\\]|\\.)*)"', line))
+        for text in agy_inputs(self.home, cut):
+            found.update(text_paths(text, self.home))
         return {str(real(c)) for c in found}
 
     @staticmethod
@@ -133,7 +216,7 @@ class Usage:
             return links
 
         links, tops = [], []
-        for root in roots:
+        for root in present(roots):
             for e in os.scandir(root):
                 if e.is_symlink() and e.name in DEP_DIRS:
                     links.append((e.path, os.path.realpath(e.path)))
@@ -167,7 +250,7 @@ def stamp(value):
 def find_worktrees(roots):
     """Linked worktrees of every repository under the roots; main checkouts are never listed"""
     seen, found = set(), {}
-    for root in roots:
+    for root in present(roots):
         for d, dirs, names in os.walk(root):
             if '.git' not in dirs and '.git' not in names:
                 dirs[:] = [x for x in dirs if x not in DEP_DIRS + ('.venv', '__pycache__')]
@@ -282,7 +365,7 @@ def removable_deps(path, why, days=7):
 
 
 def check(roots, days=7, usage=None, regenerable=()):
-    roots = [real(r) for r in roots]
+    roots = present(roots)
     usage = usage or Usage(roots)
 
     def one(item):
@@ -303,6 +386,9 @@ def main():
     ap.add_argument('--json', action='store_true')
     ap.add_argument('--regenerable', action='append', default=[], metavar='REGEX')
     a = ap.parse_args()
+    for root in a.roots:
+        if not os.path.lexists(os.path.expanduser(root)):
+            print('skipped, does not exist: %s' % root, file=sys.stderr)
     try:
         rows = check(a.roots, a.days, regenerable=a.regenerable)
     except CheckFailed as e:
