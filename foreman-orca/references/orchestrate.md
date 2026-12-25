@@ -11,7 +11,7 @@
 | 角色 | 干什么 | 默认 agent / 模型 / 推理档 | 用不了时依次回退到 |
 |---|---|---|---|
 | `implement` | 实现、补测试、接线等写码活；不做真机或浏览器验收 | claude / `claude-opus-5-6` / medium | antigravity / `gemini-4-neon` / high，再 codex / `gpt-6.3-astra` / medium |
-| `mechanical` | 轻活：按既定契约接线、补测试、改文案、批量重命名，不做设计取舍 | codex / `gpt-6.1-terra` / medium | claude / `claude-sonnet-5-6` / low，再 antigravity / `gemini-4-neon` / medium |
+| `mechanical` | 轻活：按既定契约接线、补测试、改文案、批量重命名，不做设计取舍 | antigravity / `gemini-4-neon` / medium | codex / `gpt-6.1-terra` / medium，再 claude / `claude-sonnet-5-6` / low |
 | `research` | 只读调研：排查、核事实、找锚点、复现，交事实清单不下判断 | codex / `gpt-6.3-astra` / medium | claude / `claude-opus-5-6` / high，再 antigravity / `gemini-4-neon` / high |
 | `review` | 对抗性复审：挑破坏项目约定、仓库约定、最佳实践的地方，并核 review 机器人的意见；只提意见 | codex / `gpt-6.3-astra` / high | antigravity / `gemini-4-neon` / high，再 claude / `claude-opus-5-6` / xhigh |
 | `trim` | 减法复审：看做法是不是比需求重了，指出能删、能做轻的；只提意见 | claude / `claude-opus-5-6` / high | antigravity / `gemini-4-neon` / high，再 codex / `gpt-6.3-astra` / high |
