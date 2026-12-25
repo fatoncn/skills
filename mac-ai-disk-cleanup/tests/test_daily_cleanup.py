@@ -1108,7 +1108,9 @@ class CleanupTests(unittest.TestCase):
             before = log.read_text()
             self.assertEqual(self.cli('--run')[:2], (0, ''))
             self.assertEqual(log.read_text(), before)
-            self.assertEqual(self.cli()[0], 0)  # a dry run does not need the lock
+            code, out, _ = self.cli()
+            self.assertEqual(code, 0)  # a dry run does not need the lock
+            Path(json.loads(out)['log']).unlink()
 
     def test_cli_bad_config_stops_before_anything(self):
         code, out, notices = self.cli('--run', typo=1)
