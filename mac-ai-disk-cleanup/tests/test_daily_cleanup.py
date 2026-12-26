@@ -1639,6 +1639,11 @@ class CleanupTests(unittest.TestCase):
         self.assertEqual((Path(json.loads(out)['log']).parent, notices), (usual, []))
         self.assertFalse((self.home / 'code/tasks').exists())
 
+    def test_failed_command_keeps_its_output(self):
+        with self.assertRaises(m.CheckFailed) as failed:
+            m.command(['/bin/sh', '-c', 'echo out; echo why >&2; exit 3'])
+        self.assertEqual((str(failed.exception), failed.exception.output), ('command_failed:/bin/sh', 'why'))
+
 
 class RepairTests(unittest.TestCase):
     """Default config, --repair and run.sh, in a temporary home. No command reaches the real launchctl or osascript."""
@@ -1664,7 +1669,9 @@ class RepairTests(unittest.TestCase):
         self.assertIn(args[0], ('/usr/bin/plutil', '/bin/launchctl'))
         if self.fail.get(args[1], 0) > 0:
             self.fail[args[1]] -= 1
-            raise m.CheckFailed('command_failed:' + args[0])
+            error = m.CheckFailed('command_failed:' + args[0])
+            error.output = 'why it failed'
+            raise error
         if args[0] == '/usr/bin/plutil':
             subprocess.run(args, check=True, stdout=subprocess.DEVNULL)  # only reads the temporary file
         return ''
@@ -1701,8 +1708,8 @@ class RepairTests(unittest.TestCase):
         return self.agents / name
 
     def tree(self):
-        return {str(p): (os.lstat(p).st_mtime_ns, os.lstat(p).st_mode, None if p.is_dir() else p.read_bytes())
-                for p in self.home.rglob('*')}
+        return {str(p): (os.lstat(p).st_mtime_ns, os.lstat(p).st_mode, None if p.is_dir() else os.readlink(p) if p.is_symlink() else p.read_bytes())
+                for p in self.home.rglob('*') if p.exists() or p.is_symlink()}
 
     def cli(self, *args):
         out, err = io.StringIO(), io.StringIO()
@@ -1936,13 +1943,26 @@ class RepairTests(unittest.TestCase):
     def test_failed_lint_or_bootstrap(self):
         path = self.job('a.plist', 'a', '/x/disk-daily-cleanup.py')
         before = path.read_bytes()
-        self.fail = {'-lint': 1}
+        self.checkout('new/repo')
+        self.write_config(worktree_roots=['~/gone'])
+        self.runner.write_text('old')
+        self.fail, tree = {'-lint': 1}, self.tree()
         self.assertEqual(self.cli('--run'), (1, None))
-        self.assertEqual((path.read_bytes(), list(self.agents.iterdir()), len(self.calls)), (before, [path], 1))
+        self.assertIn('-lint', self.err)
+        self.assertIn('why it failed', self.err)
+        self.assertEqual((self.tree(), len(self.calls)), (tree, 1))
         self.fail = {'bootstrap': 2}  # the old job needs a moment to go away
         self.assertEqual(self.cli('--run')[0], 0)
-        self.fail = {'bootstrap': 9}
+        path.write_bytes(before)
+        for failures, end in ((5, 'in place and loaded'), (10, 'in place but not loaded')):
+            self.fail, self.calls = {'bootstrap': failures}, []
+            self.assertEqual(self.cli('--run'), (1, None))
+            self.assertRegex(self.err, 'launchctl bootstrap .*why it failed.*' + end)
+            self.assertEqual((path.read_bytes(), len([c for c in self.calls if 'bootstrap' in c])), (before, min(failures + 1, 10)))
+        path.unlink()  # nothing to go back to
+        self.fail = {'bootstrap': 5}
         self.assertEqual(self.cli('--run'), (1, None))
+        self.assertTrue((self.agents / 'local.mac-ai-disk-cleanup.plist').exists())
 
     def test_pinned_copy_of_the_script_is_not_replaced(self):
         self.config.parent.mkdir(parents=True)
@@ -2109,6 +2129,25 @@ class RepairTests(unittest.TestCase):
         self.addCleanup(archived.chmod, 0o700)
         self.assertEqual(self.cli(), (1, None))
         self.assertIn('session_directory_unavailable', self.err)
+
+    def test_broken_symlinks_are_not_written_through(self):
+        outside = self.home / 'outside'
+        self.config.parent.mkdir(parents=True)
+        self.agents.mkdir(parents=True)
+        for link in (self.config, self.agents / 'local.mac-ai-disk-cleanup.plist'):
+            with self.subTest(link=link.name):
+                link.symlink_to(outside)
+                before = self.tree()
+                self.assertEqual(self.cli('--run'), (2, None))
+                self.assertEqual((self.tree(), self.calls), (before, []))
+                link.unlink()
+        self.runner.symlink_to(outside)
+        self.assertEqual(self.cli('--run')[0], 0)
+        self.assertFalse(outside.exists() or self.runner.is_symlink())
+        parent = self.home / 'settings'
+        parent.symlink_to(outside)
+        self.assertEqual(self.cli('--run', '--config', str(parent / 'mine.json')), (1, None))
+        self.assertFalse(outside.exists())
 
 
 if __name__ == '__main__':

@@ -247,7 +247,9 @@ def command(args, timeout=90):
     except (OSError, subprocess.TimeoutExpired) as e:
         raise CheckFailed('command_unavailable:' + label) from e
     if p.returncode:
-        raise CheckFailed('command_failed:' + label)
+        error = CheckFailed('command_failed:' + label)
+        error.output = (p.stderr or p.stdout).strip()[-300:]  # plutil explains itself on stdout
+        raise error
     # Git's prune diagnostics are written to stderr even on success. Only this
     # strictly parsed command consumes both streams; other checks use stdout.
     if 'worktree' in args and 'prune' in args and '--dry-run' in args:
@@ -1351,26 +1353,37 @@ def find_job(home, label, warnings):
     if not isinstance(label, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*', label):
         raise ConfigError('not a usable LaunchAgent label: %r' % (label,))
     if path not in ours and not absent(path):
-        raise ConfigError('%s belongs to another job, use a different --label' % path)
+        raise ConfigError('%s belongs to another job or is a broken symlink. Remove it or use a different --label' % path)
     warnings += ['another LaunchAgent also runs the cleanup: %s' % f for f in ours if f != path]
     return path, label, jobs.get(path, {})
 
 
-def write_file(path, data, mode, check=None):
+def write_file(path, data, mode):
     """Replace a file in one step, through a symlink if it is one"""
-    path = Path(os.path.realpath(str(path)))
+    if path.is_symlink():
+        path = path.resolve()
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, temp = tempfile.mkstemp(prefix='.' + path.name, dir=str(path.parent))
     try:
         with os.fdopen(fd, 'wb') as f:
             f.write(data)
         os.chmod(temp, mode)
-        if check:
-            check(temp)
         os.replace(temp, str(path))
     except BaseException:
         os.unlink(temp)
         raise
+
+
+def step(*args, tries=1):
+    """A command of --repair, whose error is for a person to read. launchctl bootout can return before the old job is
+    really gone, so a bootstrap needs more than one try."""
+    for left in reversed(range(tries)):
+        try:
+            return command(args)
+        except CheckFailed as e:
+            if not left:
+                raise CheckFailed('%s: %s' % (' '.join(map(str, args)), getattr(e, 'output', '') or e)) from e
+            time.sleep(1)
 
 
 def repair(config=None, label=None, apply=False):
@@ -1438,6 +1451,20 @@ def repair(config=None, label=None, apply=False):
     if pinned:
         warnings.append('%s is a copy, not a link. It stays and is what runs every day' % link)
     if apply:
+        plist = plistlib.dumps(dict(
+            Label=label,
+            # Always named: a job that lost its config must stop, not go on with the defaults
+            ProgramArguments=['/bin/sh', str(runner), '--run', '--config', str(config_path)],
+            EnvironmentVariables=dict(HOME=str(home), PATH=JOB_PATH),
+            StartCalendarInterval=job.get('StartCalendarInterval') or dict(Hour=4, Minute=0),
+            RunAtLoad=False,
+            StandardOutPath=str(logs / 'launchd.stdout.log'),
+            StandardErrorPath=str(logs / 'launchd.stderr.log'),
+        ))
+        with tempfile.NamedTemporaryFile(suffix='.plist') as temp:  # checked before anything is changed
+            temp.write(plist)
+            temp.flush()
+            step('/usr/bin/plutil', '-lint', temp.name)
         logs.mkdir(parents=True, exist_ok=True)
         folder.mkdir(parents=True, exist_ok=True)
         folder.chmod(0o700)
@@ -1448,34 +1475,32 @@ def repair(config=None, label=None, apply=False):
         places = ['"$HOME/%s"' % p for p in SCRIPT_PLACES] + ['"$link"']
         if str(script) not in [str(home / p) for p in SCRIPT_PLACES]:
             places.append(shlex.quote(str(script)))
+        if runner.is_symlink():
+            runner.unlink()  # ours to write, never what it points to
         write_file(runner, RUNNER.replace('@PLACES@', ' \\\n    '.join(places)).encode(), 0o700)
         if not pinned:
             if link.is_symlink():
                 link.unlink()
             link.symlink_to(script)
-        write_file(plist_path, plistlib.dumps(dict(
-            Label=label,
-            # Always named: a job that lost its config must stop, not go on with the defaults
-            ProgramArguments=['/bin/sh', str(runner), '--run', '--config', str(config_path)],
-            EnvironmentVariables=dict(HOME=str(home), PATH=JOB_PATH),
-            StartCalendarInterval=job.get('StartCalendarInterval') or dict(Hour=4, Minute=0),
-            RunAtLoad=False,
-            StandardOutPath=str(logs / 'launchd.stdout.log'),
-            StandardErrorPath=str(logs / 'launchd.stderr.log'),
-        )), 0o644, check=lambda temp: command(['/usr/bin/plutil', '-lint', temp]))
+        previous = plist_path.read_bytes() if plist_path.exists() else None
+        write_file(plist_path, plist, 0o644)
         domain = 'gui/%d' % os.getuid()
+        load = ('/bin/launchctl', 'bootstrap', domain, plist_path)
         try:
             command(['/bin/launchctl', 'bootout', domain + '/' + label])
         except CheckFailed:
             pass  # it was not loaded
-        for attempt in range(5):
+        try:
+            step(*load, tries=5)
+        except CheckFailed as e:
+            if previous is None:
+                raise
+            write_file(plist_path, previous, 0o644)
             try:
-                command(['/bin/launchctl', 'bootstrap', domain, plist_path])
-                break
-            except CheckFailed:  # bootout can return before the old job is really gone
-                if attempt == 4:
-                    raise
-                time.sleep(1)
+                step(*load, tries=5)
+            except CheckFailed as again:
+                raise CheckFailed('%s; the previous LaunchAgent is back in place but not loaded: %s' % (e, again)) from e
+            raise CheckFailed('%s; the previous LaunchAgent is back in place and loaded' % e) from e
     print(json.dumps(dict(
         action='create_config' if creating else 'update_config' if settings != original else 'keep_config', applied=apply,
         config_path=str(config_path), worktree_roots_before=before, worktree_roots_after=after,
