@@ -1774,7 +1774,8 @@ class RepairTests(unittest.TestCase):
         logs = self.home / 'Library/Logs/disk-daily-cleanup'
         self.assertTrue(logs.is_dir())
         self.assertEqual(self.plist(), dict(
-            Label='local.mac-ai-disk-cleanup', ProgramArguments=['/bin/sh', str(self.runner), '--run'], RunAtLoad=False,
+            Label='local.mac-ai-disk-cleanup', RunAtLoad=False,
+            ProgramArguments=['/bin/sh', str(self.runner), '--run', '--config', str(self.config)],
             EnvironmentVariables=dict(HOME=str(self.home), PATH='/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin'),
             StartCalendarInterval=dict(Hour=4, Minute=0),
             StandardOutPath=str(logs / 'launchd.stdout.log'), StandardErrorPath=str(logs / 'launchd.stderr.log')))
@@ -1863,7 +1864,7 @@ class RepairTests(unittest.TestCase):
         self.assertEqual((code, plan['plist_path'], len(plan['warnings'])), (0, str(path), 1))
         new = self.plist(path.name)
         self.assertEqual((new['Label'], new['StartCalendarInterval']), ('com.example.nightly', dict(Hour=2, Minute=30)))
-        self.assertEqual(new['ProgramArguments'], ['/bin/sh', str(self.runner), '--run'])
+        self.assertEqual(new['ProgramArguments'], ['/bin/sh', str(self.runner), '--run', '--config', str(self.config)])
         self.assertEqual(len(list(self.agents.iterdir())), 3)
 
     def test_config_of_the_existing_job_is_used(self):
@@ -1885,7 +1886,7 @@ class RepairTests(unittest.TestCase):
         self.assertEqual((code, plan['config_path'], other.stat().st_mode & 0o777), (0, str(other), 0o600))
         self.assertEqual(self.plist()['ProgramArguments'][2:], ['--run', '--config', str(other)])
         self.cli('--run', '--config', str(self.config))
-        self.assertEqual(self.plist()['ProgramArguments'][2:], ['--run'])
+        self.assertEqual(self.plist()['ProgramArguments'][2:], ['--run', '--config', str(self.config)])
         self.assertEqual(self.cli('--config', ' ')[0], 2)
         other.write_text('{"typo": 1}')
         before = self.tree()
@@ -1974,6 +1975,16 @@ class RepairTests(unittest.TestCase):
         self.assertFalse(told.exists())
         shutil.rmtree(self.home / '.agents')
         self.assertEqual(len(self.run_sh()[3]), 2)
+
+    def test_job_stops_when_its_config_is_gone(self):
+        self.cli('--run')
+        args = self.plist()['ProgramArguments'][2:]
+        self.config.unlink()
+        with patch.object(m.Cleaner, 'notification') as notice, patch.object(m, 'run_logged') as run, \
+             contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(m.main(args), 2)
+        notice.assert_called_once()
+        run.assert_not_called()
 
 
 if __name__ == '__main__':

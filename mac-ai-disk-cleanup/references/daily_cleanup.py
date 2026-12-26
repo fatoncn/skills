@@ -1410,7 +1410,8 @@ def repair(config=None, label=None, apply=False):
             link.symlink_to(script)
         write_file(plist_path, plistlib.dumps(dict(
             Label=label,
-            ProgramArguments=['/bin/sh', str(runner), '--run'] + ([] if config_path == default else ['--config', str(config_path)]),
+            # Always named: a job that lost its config must stop, not go on with the defaults
+            ProgramArguments=['/bin/sh', str(runner), '--run', '--config', str(config_path)],
             EnvironmentVariables=dict(HOME=str(home), PATH=JOB_PATH),
             StartCalendarInterval=job.get('StartCalendarInterval') or dict(Hour=4, Minute=0),
             RunAtLoad=False,

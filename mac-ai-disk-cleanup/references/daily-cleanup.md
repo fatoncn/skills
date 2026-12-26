@@ -126,11 +126,11 @@
 - [ ] 候选清单独立核对过，用户同意
 - [ ] `docker`、`data_dir` 两项单独同意过，或保持关闭
 - [ ] `--repair` 的 `warnings` 是空的，或每条都知道原因
-- [ ] `launchctl print gui/$(id -u)/<label>` 能看到任务，参数是 `run.sh --run`
+- [ ] `launchctl print gui/$(id -u)/<label>` 能看到任务，参数是 `run.sh --run --config <配置文件>`
 
 ## LaunchAgent
 
-由 `--repair --run` 生成在 `~/Library/LaunchAgents/<label>.plist`，默认标签是 `local.mac-ai-disk-cleanup`。它运行 `/bin/sh ~/.config/mac-ai-disk-cleanup/run.sh --run`（写的是绝对路径），显式设好 `HOME` 和 `PATH`，因为 launchd 的 PATH 很短，也没有 shell 配置。launchd 自己的输出在 `<log_dir>` 的 `launchd.stdout.log` 和 `launchd.stderr.log`。
+由 `--repair --run` 生成在 `~/Library/LaunchAgents/<label>.plist`，默认标签是 `local.mac-ai-disk-cleanup`。它运行 `/bin/sh ~/.config/mac-ai-disk-cleanup/run.sh --run --config <配置文件>`（写的是绝对路径）。配置总是写明，文件丢了就报错停清，不会退回默认值。任务里显式设好 `HOME` 和 `PATH`，因为 launchd 的 PATH 很短，也没有 shell 配置。launchd 自己的输出在 `<log_dir>` 的 `launchd.stdout.log` 和 `launchd.stderr.log`。
 
 - 改运行时间：改 plist 里的 `StartCalendarInterval`，再跑一次 `--repair --run`，它会保留改过的时间并重新加载。
 - 脚本和配置每次从原文件读，改完立即生效，改之前先空跑。改了 `log_dir` 要再跑一次 `--repair --run`。
