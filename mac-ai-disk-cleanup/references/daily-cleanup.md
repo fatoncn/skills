@@ -32,7 +32,7 @@
    ```
 
    `discovered_roots` 是近 30 天 agent 会话用过的主检出所在的目录，和用户核对有没有漏。`warnings` 每条都要看。
-4. 写配置文件 `~/.config/mac-ai-disk-cleanup/config.json`，只写和默认不同的项。只需要 `worktree_roots` 而且预览里已经写对时，可以不写，第 8 步会生成：
+4. 写配置文件 `~/.config/mac-ai-disk-cleanup/config.json`，只写和默认不同的项。代码不在 `~/code` 时一定要先写 `worktree_roots`，否则下面的空跑看不到它们：
 
    ```json
    {
@@ -51,7 +51,7 @@
 
 6. 按 [pitfalls.md](pitfalls.md) 的「规则验证」独立核对候选，把清单和真实大小给用户看。
 7. 用户同意后加 `--run` 手动真跑一次，核对结果。
-8. 装成每日任务，默认每天 04:00。再用 `launchctl kickstart` 触发一次，确认在 launchd 环境里也正常：
+8. 装成每日任务，默认每天 04:00。再用 `launchctl kickstart` 触发一次，确认在 launchd 环境里也正常（标签以输出里的 `label` 为准）：
 
    ```bash
    /usr/bin/python3 <skill 目录>/references/daily_cleanup.py --repair --run
