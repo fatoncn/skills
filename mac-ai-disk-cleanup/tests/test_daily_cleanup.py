@@ -1870,7 +1870,7 @@ class RepairTests(unittest.TestCase):
         away = '/Volumes/no-such-disk-for-this-test/code'
         self.write_config(worktree_roots=[away, '~/gone'])
         plan = self.cli()[1]
-        self.assertEqual((plan['worktree_roots_after'], len(plan['warnings'])), ([away, '~/new'], 1))
+        self.assertEqual((plan['worktree_roots_after'], len(plan['warnings'])), ([away, '~/new'], 2))
 
     def test_existing_job_is_reused(self):
         path = self.job('com.example.old.plist', 'com.example.nightly', '/usr/bin/python3', '/old/disk-daily-cleanup.py', '--run',
@@ -2026,6 +2026,28 @@ class RepairTests(unittest.TestCase):
         plan = self.cli()[1]
         self.assertEqual((plan['action'], plan['log_dir_after']), ('keep_config', str(self.home / 'code/logs')))
         self.assertEqual(['log_dir is inside' in w for w in plan['warnings']], [True])
+
+    def test_replaced_roots_are_named_in_a_warning(self):
+        self.checkout('unrelated/repo')
+        self.write_config(worktree_roots=['~/gone'])
+        warnings = self.cli()[1]['warnings']
+        self.assertEqual(len(warnings), 1)
+        self.assertIn('~/gone; added folders found in agent sessions: ~/unrelated.', warnings[0])
+
+    def test_two_config_files_or_a_lost_one_are_warned_about(self):
+        (self.home / 'code').mkdir()
+        old = self.home / '.config/disk-daily-cleanup/config.json'
+        self.write_config(old)
+        self.write_config()
+        self.job('a.plist', 'a', '/x/disk-daily-cleanup.py', '--config', str(old))
+        for args, used in (((), old), (('--config', str(self.config)), self.config)):
+            plan = self.cli(*args)[1]
+            self.assertEqual((plan['config_path'], len(plan['warnings'])), (str(used), 1))
+            self.assertIn('Used here: %s' % used, plan['warnings'][0])
+        old.unlink()
+        plan = self.cli()[1]
+        self.assertEqual((plan['config_path'], plan['action'], len(plan['warnings'])), (str(self.config), 'keep_config', 1))
+        self.assertIn('is gone: %s' % old, plan['warnings'][0])
 
 
 if __name__ == '__main__':

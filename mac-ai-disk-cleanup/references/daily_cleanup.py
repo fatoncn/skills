@@ -1360,16 +1360,18 @@ def repair(config=None, label=None, apply=False):
     default = Path(str(home) + DEFAULT_CONFIG[1:])
     if config is not None and not config.strip():
         raise ConfigError('--config: the path is empty')
-    if config is None:
-        # The settings the job uses now may be somewhere else. Starting over with defaults would drop what they protect.
-        used = re.search(r'(?:^|\0)--config[\0=]([^\0]+)', '\0'.join(job.get('ProgramArguments', [])))
-        if used and not absent(os.path.expanduser(used.group(1))):
-            config = used.group(1)
-        elif used and absent(default):
-            warnings.append('the config file of the current LaunchAgent is gone: %s' % used.group(1))
+    # The settings the job uses now may be somewhere else. Starting over with defaults would drop what they protect.
+    used = re.search(r'(?:^|\0)--config[\0=]([^\0]+)', '\0'.join(job.get('ProgramArguments', [])))
+    used = os.path.expanduser(used.group(1)) if used else None
+    if used and absent(used):
+        warnings.append('the config file of the current LaunchAgent is gone: %s' % used)
+    elif used and config is None:
+        config = used
     config_path = Path(os.path.abspath(os.path.expanduser(config))) if config else default
     if os.path.realpath(str(config_path)) == os.path.realpath(str(default)):
         config_path = default
+    if used and not absent(used) and not absent(default) and os.path.realpath(used) != os.path.realpath(str(default)):
+        warnings.append('two config files exist, %s and %s. Used here: %s' % (used, default, config_path))
 
     creating = absent(config_path)
     settings = original = {} if creating else read_config(config_path)
@@ -1394,8 +1396,10 @@ def repair(config=None, label=None, apply=False):
             warnings.append('no code folder found to replace the missing ones, worktree_roots left as it is: ' + ', '.join(gone))
         elif gone:
             after = kept + new
-            if not new:
-                warnings.append('removed without a replacement; if it moved, add its new place to worktree_roots: ' + ', '.join(gone))
+            warnings.append(
+                'removed folders that no longer exist: %s; added folders found in agent sessions: %s. If a removed one moved, '
+                'check that its new place is among them' % (', '.join(gone), ', '.join(new)) if new else
+                'removed without a replacement; if it moved, add its new place to worktree_roots: ' + ', '.join(gone))
     if after != before:
         settings = dict(settings, worktree_roots=after)
     folders = holding(log_before, cfg)
