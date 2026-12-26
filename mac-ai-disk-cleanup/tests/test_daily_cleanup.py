@@ -2091,6 +2091,25 @@ class RepairTests(unittest.TestCase):
         self.assertEqual(self.run_sh('--run', 'a b')[:3], (0, str(self.link) + ' --run a b', ''))
         self.assertFalse(self.link.is_symlink() or self.config.with_name('.missing-skill-notified').exists())
 
+    def test_old_lines_of_a_recent_session_are_ignored(self):
+        for name in ('old', 'mixed', 'undated'):
+            (self.home / name / 'repo/.git').mkdir(parents=True)
+        stamp = lambda days: time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(time.time() - days * 86400))
+        f = self.home / '.claude/projects/long.jsonl'
+        f.parent.mkdir(parents=True)
+        f.write_text(''.join(json.dumps(dict(cwd=str(self.home / name / 'repo'), timestamp=when)) + '\n' for name, when in (
+            ('old', stamp(400)), ('mixed', stamp(400)), ('mixed', stamp(1)), ('undated', 'yesterday'))))
+        self.assertEqual(self.cli()[1]['discovered_roots'], ['~/mixed', '~/undated'])
+
+    def test_archived_codex_sessions_alone_are_enough(self):
+        self.checkout('code/a', '.codex/archived_sessions')
+        self.assertEqual(self.cli()[1]['discovered_roots'], ['~/code'])
+        archived = self.home / '.codex/archived_sessions'
+        archived.chmod(0)
+        self.addCleanup(archived.chmod, 0o700)
+        self.assertEqual(self.cli(), (1, None))
+        self.assertIn('session_directory_unavailable', self.err)
+
 
 if __name__ == '__main__':
     unittest.main()

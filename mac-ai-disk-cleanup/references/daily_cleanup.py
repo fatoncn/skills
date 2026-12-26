@@ -373,7 +373,10 @@ class Cleaner:
         main = [self.home / '.claude/projects', self.home / '.codex/sessions']
         if not any([session_root(r) for r in main + [self.home / AGY_SESSIONS]]):
             raise CheckFailed('no_session_directory')
-        for root in main + [self.home / x for x in extra]:
+        return self.open_sessions(main + [self.home / x for x in extra], cut)
+
+    def open_sessions(self, roots, cut):
+        for root in roots:
             if not session_root(root):
                 continue
             try:
@@ -395,12 +398,7 @@ class Cleaner:
             for line in stream:
                 if '"cwd"' not in line:
                     continue
-                # Long-lived sessions keep old cwds in a file touched today; a line with
-                # a readable timestamp older than that no longer marks its cwd as in use.
-                # Use the newest timestamp on the line (nested messages may carry older
-                # ones); any unreadable timestamp keeps the line counting as recent.
-                times = [self.line_time(s) for s in re.findall(r'"timestamp"\s*:\s*"([^"]+)"', line)]
-                if times and None not in times and max(times) < cut:
+                if self.old_line(line, cut):
                     continue
                 sessions.extend(self.raw_paths(line, 'cwd'))
         for _, _, paths in agy_inputs(self.home, cut):
@@ -462,6 +460,14 @@ class Cleaner:
             return datetime.datetime.fromisoformat(m.group(1) + tz).timestamp()
         except ValueError:
             return None
+
+    def old_line(self, line, cut):
+        """Long-lived sessions keep old cwds in a file touched today; a line with
+        a readable timestamp older than that no longer marks its cwd as in use.
+        Use the newest timestamp on the line (nested messages may carry older
+        ones); any unreadable timestamp keeps the line counting as recent."""
+        times = [self.line_time(s) for s in re.findall(r'"timestamp"\s*:\s*"([^"]+)"', line)]
+        return bool(times) and None not in times and max(times) < cut
 
     @staticmethod
     def raw_paths(raw, key=None):
@@ -1287,14 +1293,13 @@ def find_code_roots(cleaner, days=30):
     """Folders holding the main checkouts that agent sessions of the last days worked in. A checkout directly in the
     home folder is a root itself, so the whole home folder never becomes one."""
     home, cut, raw, paths = cleaner.home, cleaner.now - days * 86400, set(), set()
-    try:
-        for stream in cleaner.session_streams(cut, '.codex/archived_sessions'):
-            for line in stream:
-                if '"cwd"' in line:
-                    raw.update(CWD.findall(line))
-    except CheckFailed as e:
-        if str(e) != 'no_session_directory':  # a new Mac has none yet
-            raise
+    # Any of them may be missing, on a new Mac all are
+    for stream in cleaner.open_sessions([home / x for x in ('.claude/projects', '.codex/sessions', '.codex/archived_sessions')], cut):
+        for line in stream:
+            if '"cwd"' in line:
+                cwds = set(CWD.findall(line)) - raw
+                if cwds and not cleaner.old_line(line, cut):
+                    raw |= cwds
     for value in raw:
         try:
             paths.update(cleaner.raw_paths(value))
