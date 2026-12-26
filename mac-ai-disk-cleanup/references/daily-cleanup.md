@@ -25,7 +25,14 @@
    ```
 
 2. 和用户确认范围、闲置时间、运行时间。`docker` 会直接删除、没有废纸篓，`data_dir` 会移走任务目录，这两项单独问。
-3. 写配置文件，例如 `~/.config/disk-daily-cleanup/config.json`，只写和默认不同的项：
+3. 预览安装。只读，列出它找到的代码目录、准备写的配置和定时任务，什么都不改：
+
+   ```bash
+   /usr/bin/python3 <skill 目录>/references/daily_cleanup.py --repair
+   ```
+
+   `discovered_roots` 是近 30 天 agent 会话用过的主检出所在的目录，和用户核对有没有漏。`warnings` 每条都要看。
+4. 写配置文件 `~/.config/mac-ai-disk-cleanup/config.json`，只写和默认不同的项。只需要 `worktree_roots` 而且预览里已经写对时，可以不写，第 8 步会生成：
 
    ```json
    {
@@ -35,24 +42,47 @@
    }
    ```
 
-4. 把脚本链到固定位置，skill 更新后自动用上新版本：
-
-   ```bash
-   mkdir -p ~/scripts && ln -s <skill 目录>/references/daily_cleanup.py ~/scripts/disk-daily-cleanup.py
-   ```
-
-   软链指向的目录要一直在，不能是会被清理的 worktree。想固定版本就改成复制，把 `daily_cleanup.py` 和 `../scripts/worktree_check.py` 放进同一个目录。
+   脚本默认读这个位置，没有这个文件就用内置默认值；文件在但读不了或写错了会报错退出。放在别处时每次都传 `--config`。
 5. 空跑，不加 `--run` 就是空跑。它不碰正式日志和锁，日志写在系统临时目录，路径在输出的 `log` 里：
 
    ```bash
-   /usr/bin/python3 ~/scripts/disk-daily-cleanup.py --config ~/.config/disk-daily-cleanup/config.json
+   /usr/bin/python3 <skill 目录>/references/daily_cleanup.py
    ```
 
 6. 按 [pitfalls.md](pitfalls.md) 的「规则验证」独立核对候选，把清单和真实大小给用户看。
 7. 用户同意后加 `--run` 手动真跑一次，核对结果。
-8. 装成 LaunchAgent，再用 `launchctl kickstart` 触发一次，确认在 launchd 环境里也正常。
+8. 装成每日任务，默认每天 04:00。再用 `launchctl kickstart` 触发一次，确认在 launchd 环境里也正常：
+
+   ```bash
+   /usr/bin/python3 <skill 目录>/references/daily_cleanup.py --repair --run
+   ```
+
+   ```bash
+   launchctl kickstart gui/$(id -u)/local.mac-ai-disk-cleanup
+   ```
 
 判断"还在不在用"要读三处会话记录：`~/.claude/projects`、`~/.codex/sessions`、Orca 的 `agy-sessions`。没装的工具自动跳过；三处都没有，或某一处存在但读不了，worktree、构建缓存和任务目录就都不清，日志里记一条 `warning`，原因在 `detail`。`~/.foreman/projects` 没有就跳过，有但读不了时 worktree 和构建缓存不清。
+
+## 换电脑、搬目录
+
+都是同一条命令：先 `--repair` 预览，没问题再 `--repair --run`。它可以重复运行，每次做这些事：
+
+- **配置**：没有就按找到的代码目录生成一份。已有的只改 `worktree_roots`：去掉已经不存在的，补上新找到的；其余设置原样保留，目录都还在就不改文件。找不到替代的目录、或目录在没接上的外接磁盘里，会写进 `warnings`。
+- **`data_dir` 不会自动改**：里面的闲置目录会被移走，不能靠猜。它不存在时只在 `missing_data_dir` 里标出，要改由用户自己填。
+- **启动器**：写 `~/.config/mac-ai-disk-cleanup/run.sh`，并把同目录的 `daily_cleanup.py` 软链指向当前脚本。
+- **LaunchAgent**：已经有一份在跑清理的，沿用它的标签、文件名、运行时间和 `--config`，不会装出第二份。有好几份时报错，用 `--label` 指定一份。
+
+平时尽量不打扰：
+
+| 情况 | 会怎样 |
+| --- | --- |
+| skill 换了位置 | `run.sh` 依次找 `~/.agents/skills`、`~/.claude/skills`、`~/.codex/skills`、`~/skills` 和安装时的位置，找到就更新软链，照常运行 |
+| skill 整个没了 | 弹一次通知，之后不再弹；装回来自动恢复 |
+| 一部分代码目录没了 | 只记日志（`root_missing`） |
+| 代码目录全没了 | 弹一次通知；缺的还是同一组就不再弹 |
+| `data_dir` 没了 | 只记日志（`data_dir_missing`），`basetemp` 和 `task_dir` 跳过 |
+
+想固定版本，就把 `daily_cleanup.py` 和 `../scripts/worktree_check.py` 都复制到 `~/.config/mac-ai-disk-cleanup/`。那里是普通文件时，`--repair` 不会替换它，每天运行的也是它。
 
 ## 配置项
 
@@ -79,7 +109,7 @@
 | `basetemp_extra_patterns` | `[]` | 正则，`*-tmp` 目录里额外认得的子目录名，要匹配整个名字 |
 | `docker` | `false` | 只支持 Colima |
 | `docker_keep_hours` | `168` | 保留最近多久的缓存和镜像 |
-| `docker_bin`、`docker_socket`、`colima_bin`、`colima_disk`、`colima_trim_mount` | Homebrew 和 Colima 的默认位置 | 装在别处时改 |
+| `docker_bin`、`docker_socket`、`colima_bin`、`colima_disk`、`colima_trim_mount` | 自动查找；Colima 的默认位置 | 两个 `_bin` 没写时先查 `PATH`，再查 Homebrew 在 Apple 芯片和 Intel 上的目录。装在别处时改 |
 | `low_space_gib` | `50` | 低于多少弹通知，`0` 为不提醒 |
 | `space_extra_roots` | `[]` | 空间不足时额外要量的目录 |
 | `log_dir` | `~/Library/Logs/disk-daily-cleanup` | 日志、锁和空间快照 |
@@ -95,41 +125,16 @@
 - [ ] 空跑日志里没有 `error`，每条 `warning` 都知道原因
 - [ ] 候选清单独立核对过，用户同意
 - [ ] `docker`、`data_dir` 两项单独同意过，或保持关闭
-- [ ] LaunchAgent 的参数里有 `--config` 和 `--run`，路径都是绝对路径
+- [ ] `--repair` 的 `warnings` 是空的，或每条都知道原因
+- [ ] `launchctl print gui/$(id -u)/<label>` 能看到任务，参数是 `run.sh --run`
 
 ## LaunchAgent
 
-存为 `~/Library/LaunchAgents/local.disk-daily-cleanup.plist`，路径写绝对路径：
+由 `--repair --run` 生成在 `~/Library/LaunchAgents/<label>.plist`，默认标签是 `local.mac-ai-disk-cleanup`。它运行 `/bin/sh ~/.config/mac-ai-disk-cleanup/run.sh --run`（写的是绝对路径），显式设好 `HOME` 和 `PATH`，因为 launchd 的 PATH 很短，也没有 shell 配置。launchd 自己的输出在 `<log_dir>` 的 `launchd.stdout.log` 和 `launchd.stderr.log`。
 
-```xml
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-  <key>Label</key><string>local.disk-daily-cleanup</string>
-  <key>ProgramArguments</key><array>
-    <string>/usr/bin/python3</string>
-    <string>/Users/YOU/scripts/disk-daily-cleanup.py</string>
-    <string>--config</string>
-    <string>/Users/YOU/.config/disk-daily-cleanup/config.json</string>
-    <string>--run</string>
-  </array>
-  <key>EnvironmentVariables</key><dict>
-    <key>PATH</key><string>/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin</string>
-  </dict>
-  <key>StartCalendarInterval</key><dict><key>Hour</key><integer>4</integer><key>Minute</key><integer>0</integer></dict>
-  <key>StandardErrorPath</key><string>/Users/YOU/Library/Logs/disk-daily-cleanup/launchd.log</string>
-</dict></plist>
-```
-
-```bash
-launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.disk-daily-cleanup.plist
-```
-
-```bash
-launchctl kickstart gui/$(id -u)/local.disk-daily-cleanup
-```
-
-launchd 的 PATH 很短，也没有 shell 配置，所以要显式写 `PATH`。加载前先建好日志目录： `mkdir -p ~/Library/Logs/disk-daily-cleanup`。脚本和配置每次从原文件读，改完立即生效，改之前先空跑。停用：`launchctl bootout gui/$(id -u)/local.disk-daily-cleanup`。
+- 改运行时间：改 plist 里的 `StartCalendarInterval`，再跑一次 `--repair --run`，它会保留改过的时间并重新加载。
+- 脚本和配置每次从原文件读，改完立即生效，改之前先空跑。改了 `log_dir` 要再跑一次 `--repair --run`。
+- 停用：`launchctl bootout gui/$(id -u)/local.mac-ai-disk-cleanup`，再把 plist 移走，否则下次登录又会加载。
 
 ## 看日志
 

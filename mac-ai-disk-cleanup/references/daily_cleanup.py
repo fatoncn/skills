@@ -2,11 +2,14 @@
 """Conservative, local-only daily cleanup for a Mac used with AI coding agents. Read daily-cleanup.md first.
 
 usage: daily_cleanup.py [--config FILE.json] [--run | --dry-run]
+       daily_cleanup.py --repair [--label LABEL] [--config FILE.json] [--run]
 Without --run nothing is moved: it only reports what it would do, in a log in the temporary folder. Deletions go
 through the macOS Trash, which is never emptied. The one exception is Docker (off by default): prune deletes for good.
 
+--repair sets up the daily job, on a new Mac or after folders moved. Without --run it only prints what it would change.
+
 Needs worktree_check.py, in ../scripts or next to this file. A symlink to this file works; settings belong in a JSON
-file passed with --config, so this file stays unchanged.
+file, ~/.config/mac-ai-disk-cleanup/config.json unless --config names another, so this file stays unchanged.
 """
 import argparse
 import collections
@@ -31,7 +34,7 @@ HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parent / 'scripts')]
 from worktree_check import AGY_SESSIONS, CheckFailed, absent, agy_inputs, present, session_root  # noqa: E402
 
-# Defaults. A --config file overrides them by the same names; daily-cleanup.md explains each one.
+# Defaults. The config file overrides them by the same names; daily-cleanup.md explains each one.
 CONFIG = dict(
     # Every folder that holds checkouts, so borrowed node_modules are noticed
     worktree_roots=['~/code'],
@@ -60,7 +63,7 @@ CONFIG = dict(
     task_skip=['worktrees'],
     # Docker in Colima. Prune deletes for good, there is no Trash.
     docker=False,
-    docker_bin='/opt/homebrew/bin/docker',
+    docker_bin='/opt/homebrew/bin/docker',  # this and colima_bin: only when not found on PATH or in /usr/local/bin
     docker_socket='~/.colima/default/docker.sock',
     docker_keep_hours=168,
     colima_bin='/opt/homebrew/bin/colima',
@@ -78,6 +81,7 @@ REGEXES = ('garbage_extra', 'ignored_extra', 'generated_extra', 'basetemp_extra_
 SENTINELS = ('.env', 'README.md', 'src/main.py')
 ZERO_OK = ('task_min_kib', 'low_space_gib')
 
+DEFAULT_CONFIG = '~/.config/mac-ai-disk-cleanup/config.json'
 MODULE = 'disk-daily-cleanup'
 COMPONENTS = ('worktree', 'pytest_tmpdir', 'basetemp', 'derived_data', 'build_cache', 'task_dir', 'docker')
 NAME = re.compile(r'(^|[-_.])(tmp|temp|basetemp)([-_.]|$)|pytest', re.I)
@@ -90,6 +94,32 @@ GENERATED = re.compile(r'^(\.husky/_/.*|(app/)?next-env\.d\.ts|(mobile/)?expo-en
 BASETEMP_CHILD = r'node-compile-cache|tsx-\d+|.+-[A-Za-z0-9_-]{6}(-analytics)?'
 NOTES_SKIP = {'node_modules', '.venv', 'venv', 'site-packages', '.git', '.pnpm', 'Pods', '.next', '.expo', '__pycache__'}
 CALL_TYPES = ('function_call', 'custom_tool_call', 'local_shell_call')
+
+# For --repair
+CWD = re.compile(r'"cwd"\s*:\s*("(?:\\.|[^"\\])*")')
+JOB_NAMES = ('disk-daily-cleanup', 'mac-ai-disk-cleanup')  # a LaunchAgent with one of these in its arguments is ours
+JOB_PATH = '/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin'
+SCRIPT_PLACES = ('.config/mac-ai-disk-cleanup/daily_cleanup.py',) + tuple(
+    d + '/mac-ai-disk-cleanup/references/daily_cleanup.py' for d in ('.agents/skills', '.claude/skills', '.codex/skills', 'skills'))
+RUNNER = '''#!/bin/sh
+# Written by daily_cleanup.py --repair, which overwrites changes. Finds the cleanup script again after the skill moved.
+dir="$HOME/.config/mac-ai-disk-cleanup"
+link="$dir/daily_cleanup.py"
+told="$dir/.missing-skill-notified"
+for found in @PLACES@; do
+    [ -f "$found" ] || continue
+    # The link itself comes first: linking it to itself would destroy it
+    [ "$found" = "$link" ] || ln -sfn "$found" "$link" 2>/dev/null || true
+    rm -f "$told"
+    exec /usr/bin/python3 "$found" "$@"
+done
+echo "mac-ai-disk-cleanup: daily_cleanup.py not found, nothing was cleaned" >&2
+if [ ! -e "$told" ] && (: > "$told") 2>/dev/null; then
+    /usr/bin/osascript -e 'on run argv' -e 'display notification (item 1 of argv) with title "磁盘每日清理"' -e 'end run' \\
+        '找不到清理脚本，每日清理已暂停。重新安装 mac-ai-disk-cleanup 后会自动恢复；不再需要可忽略，不会重复提醒' >/dev/null 2>&1
+fi
+exit 1
+'''
 
 
 class ConfigError(Exception):
@@ -111,6 +141,11 @@ def make_config(overrides=None, home=None):
         # A folder taken out of dep_dirs must not come back through the other list
         kept = set(CONFIG['dep_dirs']) - set(map(str, cfg['dep_dirs']))
         cfg['build_caches'] = [c for c in CONFIG['build_caches'] if Path(c).name not in kept]
+    # Homebrew's folder differs between Apple silicon and Intel. Relative PATH entries would depend on the current folder.
+    search = [d for d in os.environ.get('PATH', '').split(':') if d.startswith('/')] + ['/opt/homebrew/bin', '/usr/local/bin']
+    for name in ('docker', 'colima'):
+        if name + '_bin' not in overrides:
+            cfg[name + '_bin'] = shutil.which(name, path=':'.join(search)) or CONFIG[name + '_bin']
 
     def text(v):
         return isinstance(v, str) and bool(v.strip()) and '\0' not in v
@@ -157,7 +192,7 @@ def make_config(overrides=None, home=None):
     return cfg
 
 
-def load_config(path, home=None):
+def read_config(path):
     if not str(path).strip():
         raise ConfigError('--config: the path is empty')
     try:
@@ -166,7 +201,23 @@ def load_config(path, home=None):
         raise ConfigError('cannot read %s: %s' % (path, e))
     if not isinstance(overrides, dict):
         raise ConfigError('the config must be a JSON object')
-    return make_config(overrides, home)
+    return overrides
+
+
+def load_config(path, home=None):
+    return make_config(read_config(path), home)
+
+
+def load_default_config(home=None):
+    """The config file at its usual place, or the defaults when there is none. One that is there but unusable is an error."""
+    home = Path(home or Path.home()).resolve()
+    path = str(home) + DEFAULT_CONFIG[1:]
+    try:
+        missing = absent(path)
+    except OSError as e:
+        raise ConfigError('cannot read %s: %s' % (path, e))
+    return make_config(home=home) if missing else load_config(path, home)
+
 
 def inside(path, parent):
     try:
@@ -979,11 +1030,21 @@ class Cleaner:
                     self.inspect('pytest_tmpdir', dict(path=p))
         except (CheckFailed, OSError) as e:
             self.abandon('pytest_tmpdir', 'temp_check_failed', e)
+        data = None
         if not self.data:
             for c in ('basetemp', 'task_dir'):
                 self.event(c, 'scan', 'skipped', reason='disabled')
+        else:
+            try:
+                # The path as configured: self.data is resolved, which makes a broken symlink look like a deleted folder
+                data = present([self.cfg['data_dir']])
+                for c in ('basetemp', 'task_dir') if not data else ():
+                    self.event(c, 'scan', 'skipped', 'warning', reason='data_dir_missing', path=str(self.data))
+            except CheckFailed as e:
+                for c in ('basetemp', 'task_dir'):
+                    self.abandon(c, 'directory_check_failed', e)
         try:
-            for d, dirs, files in self.walk(self.data, 'basetemp') if self.data else ():
+            for d, dirs, files in self.walk(self.data, 'basetemp') if data else ():
                 dirs[:] = [n for n in dirs if n != 'worktrees' and not (Path(d) / n).is_symlink() and n not in ('.git', 'node_modules', '.venv')]
                 if Path(d) == self.data:
                     dirs[:] = [n for n in dirs if n not in self.cfg['task_skip'] and not n.startswith('.')]
@@ -1002,7 +1063,7 @@ class Cleaner:
         except OSError as e:
             self.abandon('derived_data', 'directory_check_failed', e)
         try:
-            if self.data:
+            if data:
                 self.scan_task_dirs()
         except (CheckFailed, OSError, ValueError, TypeError) as e:
             self.abandon('task_dir', 'usage_or_discovery_check_failed', e)
@@ -1032,6 +1093,28 @@ class Cleaner:
             self.event('worktree', 'prune', 'succeeded', repo=str(repo), stale=sorted(extra))
         except (CheckFailed, OSError):
             self.event('worktree', 'prune', 'failed', 'warning', repo=str(repo))
+
+    def roots_report(self):
+        """Notify when every code folder is gone, once for the same set of folders. One that is back resets it."""
+        if not self.state_dir or not self.roots:
+            return
+        state = self.state_dir / 'missing-roots.json'
+        if not all(absent(r) for r in self.roots):
+            if not absent(state):
+                state.unlink()
+            return
+        missing = sorted(map(str, self.roots))
+        try:
+            told = json.loads(state.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            told = None
+        if told == missing:
+            return
+        # Written first: if that fails, nothing is shown, instead of the same notice every day
+        state.write_text(json.dumps(missing, ensure_ascii=False), encoding='utf-8')
+        self.event('worktree', 'roots_report', 'missing', 'warning', paths=missing)
+        self.notify('没有找到配置里的代码目录（%s）。已经删除可以忽略，不会重复提醒；如果是搬家了，运行 daily_cleanup.py --repair --run 修复'
+                    % '、'.join(Path(p).name for p in missing[:3]))
 
     def space_report(self):
         """Below low_space_gib free, notify with the biggest dirs and their growth since the last report."""
@@ -1154,10 +1237,12 @@ class Cleaner:
                 self.notify('错误：trash 全部失败；失败 %d 项' % failures)
             elif moved or failures:
                 self.notify('已移入废纸篓 %d 项，表面大小 %.2f GiB；清空废纸篓后才释放。失败 %d 项' % (moved, size / 1048576, failures))
-            try:
-                self.space_report()
-            except Exception as e:
-                self.event('space', 'report', 'failed', 'warning', reason=type(e).__name__)
+            for component, operation, report in (('worktree', 'roots_report', self.roots_report),
+                                                 ('space', 'report', self.space_report)):
+                try:
+                    report()
+                except Exception as e:
+                    self.event(component, operation, 'failed', 'warning', reason=type(e).__name__)
         for c in COMPONENTS:
             self.event(c, 'run', 'succeeded', duration_seconds=round(time.monotonic() - started, 3), dry_run=dry_run,
                        counts=dict(self.counts[c]), skip_reasons=dict(self.reasons[c]), size_basis='apparent_du_sk')
@@ -1176,16 +1261,206 @@ def run_logged(config, dry_run, log, state_dir=None):
     return code
 
 
+def covered(path, roots):
+    path = str(Path(path).resolve()).casefold()  # the disk ignores case
+    return any(inside(path, str(Path(r).resolve()).casefold()) for r in roots)
+
+
+def find_code_roots(cleaner, days=30):
+    """Folders holding the main checkouts that agent sessions of the last days worked in. A checkout directly in the
+    home folder is a root itself, so the whole home folder never becomes one."""
+    home, cut, raw, paths = cleaner.home, cleaner.now - days * 86400, set(), set()
+    try:
+        for stream in cleaner.session_streams(cut, '.codex/archived_sessions'):
+            for line in stream:
+                if '"cwd"' in line:
+                    raw.update(CWD.findall(line))
+    except CheckFailed as e:
+        if str(e) != 'no_session_directory':  # a new Mac has none yet
+            raise
+    for value in raw:
+        try:
+            paths.update(cleaner.raw_paths(value))
+        except (OSError, ValueError, RuntimeError):
+            continue  # not a possible path
+    for _, _, named in agy_inputs(home, cut):
+        paths.update(map(Path, named))
+    roots = set()
+    for p in {q for p in paths for q in (p,) + tuple(p.parents) if q != home and inside(q, home)}:
+        parts = p.relative_to(home).parts
+        if parts[0].casefold() == 'library' or any(x.startswith('.') for x in parts):
+            continue
+        if os.path.isdir(str(p / '.git')) and not cleaner.managed(p):  # a linked worktree has a .git file
+            roots.add(p if p.parent == home else p.parent)
+    found = []
+    for r in sorted(roots, key=lambda r: (len(r.parts), r)):
+        if not covered(r, found):
+            found.append(r)
+    return sorted(found)
+
+
+def find_job(home, label, warnings):
+    """(plist path, label, current content) of the LaunchAgent to write: the one that already runs the cleanup, or a new one"""
+    folder, jobs = home / 'Library/LaunchAgents', {}
+    for f in sorted(folder.glob('*.plist')) if folder.is_dir() else []:
+        try:
+            job = plistlib.loads(f.read_bytes())
+            jobs[f] = dict(job, ProgramArguments=[str(a) for a in job.get('ProgramArguments', [])])
+        except Exception:
+            warnings.append('cannot read this LaunchAgent, ignored: %s' % f)
+    ours = [f for f, job in jobs.items() if any(n in a for a in job['ProgramArguments'] for n in JOB_NAMES)]
+    if label is None and len(ours) > 1:
+        raise ConfigError('several LaunchAgents run the cleanup, pick one with --label: '
+                          + ', '.join(str(jobs[f].get('Label')) for f in ours))
+    if label is None and ours:
+        path, label = ours[0], jobs[ours[0]].get('Label')
+    else:
+        label = 'local.mac-ai-disk-cleanup' if label is None else label
+        path = next((f for f, job in jobs.items() if job.get('Label') == label), folder / (label + '.plist'))
+    if not isinstance(label, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*', label):
+        raise ConfigError('not a usable LaunchAgent label: %r' % (label,))
+    if path not in ours and not absent(path):
+        raise ConfigError('%s belongs to another job, use a different --label' % path)
+    warnings += ['another LaunchAgent also runs the cleanup: %s' % f for f in ours if f != path]
+    return path, label, jobs.get(path, {})
+
+
+def write_file(path, data, mode, check=None):
+    """Replace a file in one step, through a symlink if it is one"""
+    path = Path(os.path.realpath(str(path)))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp = tempfile.mkstemp(prefix='.' + path.name, dir=str(path.parent))
+    try:
+        with os.fdopen(fd, 'wb') as f:
+            f.write(data)
+        os.chmod(temp, mode)
+        if check:
+            check(temp)
+        os.replace(temp, str(path))
+    except BaseException:
+        os.unlink(temp)
+        raise
+
+
+def repair(config=None, label=None, apply=False):
+    """Set up or fix the config file, run.sh and the LaunchAgent. Nothing is written or started unless apply is true."""
+    home, script, warnings = Path.home().resolve(), Path(__file__).resolve(), []
+    plist_path, label, job = find_job(home, label, warnings)
+    default = Path(str(home) + DEFAULT_CONFIG[1:])
+    if config is not None and not config.strip():
+        raise ConfigError('--config: the path is empty')
+    if config is None:
+        # The settings the job uses now may be somewhere else. Starting over with defaults would drop what they protect.
+        used = re.search(r'(?:^|\0)--config[\0=]([^\0]+)', '\0'.join(job.get('ProgramArguments', [])))
+        if used and not absent(os.path.expanduser(used.group(1))):
+            config = used.group(1)
+        elif used and absent(default):
+            warnings.append('the config file of the current LaunchAgent is gone: %s' % used.group(1))
+    config_path = Path(os.path.abspath(os.path.expanduser(config))) if config else default
+    if os.path.realpath(str(config_path)) == os.path.realpath(str(default)):
+        config_path = default
+
+    creating = absent(config_path)
+    settings = {} if creating else read_config(config_path)
+    cfg = make_config(settings, home)
+    short = lambda p: '~/' + str(p.relative_to(home)) if inside(p, home) else str(p)
+    found = find_code_roots(Cleaner(home=home, config=settings))
+    before = [] if creating else settings.get('worktree_roots', CONFIG['worktree_roots'])
+    after = before
+    if creating:
+        usual = [r for r in ('~/code', '~/Developer', '~/projects') if (home / r[2:]).is_dir()]
+        after = [short(r) for r in found] or usual[:1] or CONFIG['worktree_roots']
+    else:
+        paths = dict(zip(before, cfg['worktree_roots']))
+        away = [r for r, p in paths.items() if absent(p) and p.startswith('/Volumes/') and absent(Path(*Path(p).parts[:3]))]
+        gone = [r for r, p in paths.items() if absent(p) and r not in away]
+        kept = [r for r in before if r not in gone]
+        new = [short(r) for r in found if not covered(r, [paths[k] for k in kept])]
+        if away:
+            warnings.append('kept, the disk is not connected: ' + ', '.join(away))
+        if gone and not kept + new:
+            warnings.append('no code folder found to replace the missing ones, worktree_roots left as it is: ' + ', '.join(gone))
+        elif gone:
+            after = kept + new
+            if not new:
+                warnings.append('removed without a replacement; if it moved, add its new place to worktree_roots: ' + ', '.join(gone))
+    settings = dict(settings, worktree_roots=after) if after != before else settings
+    cfg = make_config(settings, home)
+
+    folder = default.parent
+    runner, link, logs = folder / 'run.sh', folder / 'daily_cleanup.py', Path(cfg['log_dir'])
+    pinned = link.is_file() and not link.is_symlink()
+    if pinned:
+        warnings.append('%s is a copy, not a link. It stays and is what runs every day' % link)
+    if apply:
+        logs.mkdir(parents=True, exist_ok=True)
+        folder.mkdir(parents=True, exist_ok=True)
+        folder.chmod(0o700)
+        if after != before:
+            if not config_path.parent.exists():
+                config_path.parent.mkdir(parents=True, mode=0o700)
+            write_file(config_path, (json.dumps(settings, ensure_ascii=False, indent=2) + '\n').encode(), 0o600)
+        places = ['"$HOME/%s"' % p for p in SCRIPT_PLACES]
+        if str(script) not in [str(home / p) for p in SCRIPT_PLACES]:
+            places.append(shlex.quote(str(script)))
+        write_file(runner, RUNNER.replace('@PLACES@', ' \\\n    '.join(places)).encode(), 0o700)
+        if not pinned:
+            if link.is_symlink():
+                link.unlink()
+            link.symlink_to(script)
+        write_file(plist_path, plistlib.dumps(dict(
+            Label=label,
+            ProgramArguments=['/bin/sh', str(runner), '--run'] + ([] if config_path == default else ['--config', str(config_path)]),
+            EnvironmentVariables=dict(HOME=str(home), PATH=JOB_PATH),
+            StartCalendarInterval=job.get('StartCalendarInterval') or dict(Hour=4, Minute=0),
+            RunAtLoad=False,
+            StandardOutPath=str(logs / 'launchd.stdout.log'),
+            StandardErrorPath=str(logs / 'launchd.stderr.log'),
+        )), 0o644, check=lambda temp: command(['/usr/bin/plutil', '-lint', temp]))
+        domain = 'gui/%d' % os.getuid()
+        try:
+            command(['/bin/launchctl', 'bootout', domain + '/' + label])
+        except CheckFailed:
+            pass  # it was not loaded
+        for attempt in range(5):
+            try:
+                command(['/bin/launchctl', 'bootstrap', domain, plist_path])
+                break
+            except CheckFailed:  # bootout can return before the old job is really gone
+                if attempt == 4:
+                    raise
+                time.sleep(1)
+    print(json.dumps(dict(
+        action='create_config' if creating else 'update_config' if after != before else 'keep_config', applied=apply,
+        config_path=str(config_path), worktree_roots_before=before, worktree_roots_after=after,
+        discovered_roots=[short(r) for r in found],
+        missing_data_dir=cfg['data_dir'] if cfg['data_dir'] and absent(cfg['data_dir']) else None,
+        runner_path=str(runner), plist_path=str(plist_path), label=label, warnings=warnings), ensure_ascii=False, indent=2))
+    return 0
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
                                      allow_abbrev=False)
-    parser.add_argument('--config', metavar='FILE.json', help='settings that replace the defaults in CONFIG')
+    parser.add_argument('--config', metavar='FILE.json',
+                        help='settings that replace the defaults in CONFIG (default: %s if it exists)' % DEFAULT_CONFIG)
+    parser.add_argument('--repair', action='store_true',
+                        help='set up or fix the config, run.sh and the LaunchAgent; only a preview without --run')
+    parser.add_argument('--label', help='with --repair: which LaunchAgent to write')
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--run', action='store_true', help='really clean up')
     mode.add_argument('--dry-run', action='store_true', help='only report (the default)')
     args = parser.parse_args(argv)
+    if args.label is not None and not args.repair:
+        parser.error('--label only works with --repair')
+    if args.repair:
+        try:
+            return repair(args.config, args.label, args.run)
+        except (ConfigError, CheckFailed, OSError) as e:
+            print('repair failed: %s' % e, file=sys.stderr)
+            return 2 if isinstance(e, ConfigError) else 1
     try:
-        config = load_config(args.config) if args.config is not None else make_config()
+        config = load_config(args.config) if args.config is not None else load_default_config()
     except ConfigError as e:
         print('config error: %s' % e, file=sys.stderr)
         if args.run:
