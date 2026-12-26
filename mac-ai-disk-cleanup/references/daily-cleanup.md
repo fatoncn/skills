@@ -77,14 +77,14 @@
 
 | 情况 | 会怎样 |
 | --- | --- |
-| skill 换了位置 | `run.sh` 依次找 `~/.agents/skills`、`~/.claude/skills`、`~/.codex/skills`、`~/skills` 和安装时的位置，找到就更新软链，照常运行 |
+| skill 换了位置 | `run.sh` 依次找 `~/.agents/skills`、`~/.claude/skills`、`~/.codex/skills`、`~/skills`，再看软链原来指的位置和安装时的位置。找到就更新软链，照常运行；旧副本没删也会用新的 |
 | skill 整个没了 | 弹一次通知，之后不再弹；装回来自动恢复 |
 | 一部分代码目录没了 | 只记日志（`root_missing`） |
 | 代码目录全没了 | 弹一次通知；缺的还是同一组就不再弹 |
 | `log_dir` 所在的代码目录或 `data_dir` 没了 | 日志先写到默认的 `~/Library/Logs/disk-daily-cleanup`，不会把旧目录重新建出来 |
 | `data_dir` 没了 | 只记日志（`data_dir_missing`），`basetemp` 和 `task_dir` 跳过 |
 
-想固定版本，就把 `daily_cleanup.py` 和 `../scripts/worktree_check.py` 都复制到 `~/.config/mac-ai-disk-cleanup/`。那里是普通文件时，`--repair` 不会替换它，每天运行的也是它。
+想固定版本，先删掉 `~/.config/mac-ai-disk-cleanup/daily_cleanup.py` 这个自动软链（不删的话会复制进 skill 目录里的原文件），再把 `daily_cleanup.py` 和 `../scripts/worktree_check.py` 都复制到 `~/.config/mac-ai-disk-cleanup/`。那里是普通文件时，`--repair` 不会替换它，每天运行的也是它。
 
 ## 配置项
 

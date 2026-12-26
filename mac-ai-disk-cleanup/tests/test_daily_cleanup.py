@@ -1967,14 +1967,20 @@ class RepairTests(unittest.TestCase):
     def test_runner_follows_a_moved_skill(self):
         self.cli('--run')
         link = str(self.link)
-        for _ in range(2):  # the link itself is found first and must survive that
-            self.assertEqual(self.run_sh('--run', 'a b')[:3], (0, link + ' --run a b', ''))
+        for _ in range(2):
+            self.assertEqual(self.run_sh('--run', 'a b')[:3], (0, str(self.script) + ' --run a b', ''))
             self.assertEqual(os.readlink(link), str(self.script))
         self.script.unlink()
         moved = self.skill('.claude/skills')
         self.assertEqual(self.run_sh('--run')[:3], (0, str(moved) + ' --run', ''))
         self.assertEqual(os.readlink(link), str(moved))
-        self.assertEqual(self.run_sh('--run')[:2], (0, link + ' --run'))
+        elsewhere = self.skill('elsewhere')  # only the link knows this place, and it must survive being used
+        moved.unlink()
+        self.link.unlink()
+        self.link.symlink_to(elsewhere)
+        for _ in range(2):
+            self.assertEqual(self.run_sh('--run')[:2], (0, link + ' --run'))
+            self.assertEqual(os.readlink(link), str(elsewhere))
 
     def test_runner_falls_back_to_the_place_it_was_made_from(self):
         script = self.skill("odd 'place $HOME")
@@ -2069,6 +2075,21 @@ class RepairTests(unittest.TestCase):
             with self.subTest(arg=arg):
                 self.job('a.plist', 'a', '/bin/sh', arg, '--run')
                 self.assertEqual(self.cli()[1]['label'], 'a')
+
+    def test_runner_follows_the_installed_skill_while_the_old_copy_is_still_there(self):
+        self.cli('--run')
+        new = self.skill('new-place')
+        installed = self.home / '.agents/skills/mac-ai-disk-cleanup'
+        installed.parent.mkdir(parents=True)
+        installed.symlink_to(new.parent.parent)
+        found = installed / 'references/daily_cleanup.py'
+        self.assertEqual(self.run_sh('--run')[:3], (0, str(found) + ' --run', ''))
+        self.assertEqual((os.readlink(self.link), self.script.exists()), (str(found), True))
+        self.link.unlink()
+        shutil.copy(new, self.link)  # a fixed version wins over all of them and is not replaced
+        self.config.with_name('.missing-skill-notified').touch()
+        self.assertEqual(self.run_sh('--run', 'a b')[:3], (0, str(self.link) + ' --run a b', ''))
+        self.assertFalse(self.link.is_symlink() or self.config.with_name('.missing-skill-notified').exists())
 
 
 if __name__ == '__main__':

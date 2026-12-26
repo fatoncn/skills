@@ -100,16 +100,21 @@ CWD = re.compile(r'"cwd"\s*:\s*("(?:\\.|[^"\\])*")')
 JOB_NAMES = ('disk-daily-cleanup', 'mac-ai-disk-cleanup')
 JOB_SCRIPTS = ('daily_cleanup.py', 'disk-daily-cleanup.py')
 JOB_PATH = '/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin'
-SCRIPT_PLACES = ('.config/mac-ai-disk-cleanup/daily_cleanup.py',) + tuple(
-    d + '/mac-ai-disk-cleanup/references/daily_cleanup.py' for d in ('.agents/skills', '.claude/skills', '.codex/skills', 'skills'))
+SCRIPT_PLACES = [d + '/mac-ai-disk-cleanup/references/daily_cleanup.py'
+                 for d in ('.agents/skills', '.claude/skills', '.codex/skills', 'skills')]
 RUNNER = '''#!/bin/sh
 # Written by daily_cleanup.py --repair, which overwrites changes. Finds the cleanup script again after the skill moved.
 dir="$HOME/.config/mac-ai-disk-cleanup"
 link="$dir/daily_cleanup.py"
 told="$dir/.missing-skill-notified"
+if [ -f "$link" ] && [ ! -L "$link" ]; then  # a copy put here to stay on one version
+    rm -f "$told"
+    exec /usr/bin/python3 "$link" "$@"
+fi
+# The link comes after the usual places, or it would hold on to an old copy after the skill moved
 for found in @PLACES@; do
     [ -f "$found" ] || continue
-    # The link itself comes first: linking it to itself would destroy it
+    # Linking the link to itself would destroy it
     [ "$found" = "$link" ] || ln -sfn "$found" "$link" 2>/dev/null || true
     rm -f "$told"
     exec /usr/bin/python3 "$found" "$@"
@@ -1435,7 +1440,7 @@ def repair(config=None, label=None, apply=False):
             if not config_path.parent.exists():
                 config_path.parent.mkdir(parents=True, mode=0o700)
             write_file(config_path, (json.dumps(settings, ensure_ascii=False, indent=2) + '\n').encode(), 0o600)
-        places = ['"$HOME/%s"' % p for p in SCRIPT_PLACES]
+        places = ['"$HOME/%s"' % p for p in SCRIPT_PLACES] + ['"$link"']
         if str(script) not in [str(home / p) for p in SCRIPT_PLACES]:
             places.append(shlex.quote(str(script)))
         write_file(runner, RUNNER.replace('@PLACES@', ' \\\n    '.join(places)).encode(), 0o700)
