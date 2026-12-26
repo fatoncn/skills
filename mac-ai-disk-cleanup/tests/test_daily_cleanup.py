@@ -1925,6 +1925,12 @@ class RepairTests(unittest.TestCase):
         self.assertEqual((self.tree(), self.calls), (before, []))
         code, plan = self.cli('--run', '--label', 'b')
         self.assertEqual((code, plan['plist_path'], len(plan['warnings'])), (0, str(self.agents / 'b.plist'), 1))
+        self.assertEqual(self.cli('--label', 'new'), (2, None))
+        self.assertIn('a, b', self.err)
+        for f in ('a.plist', 'b.plist'):
+            (self.agents / f).unlink()
+        self.assertEqual(self.cli('--label', 'com.example.other'), (2, None))
+        self.assertIn('another job', self.err)
         self.assertEqual(self.cli('--label', 'new')[1]['plist_path'], str(self.agents / 'new.plist'))
 
     def test_failed_lint_or_bootstrap(self):
@@ -2048,6 +2054,21 @@ class RepairTests(unittest.TestCase):
         plan = self.cli()[1]
         self.assertEqual((plan['config_path'], plan['action'], len(plan['warnings'])), (str(self.config), 'keep_config', 1))
         self.assertIn('is gone: %s' % old, plan['warnings'][0])
+
+    def test_job_that_only_mentions_the_cleanup_is_left_alone(self):
+        logs = str(self.home / 'Library/Logs/disk-daily-cleanup')
+        path = self.job('du.plist', 'com.example.du', '/usr/bin/du', '-sk', logs)
+        self.job('x.plist', 'com.example.x', '/bin/sh', '/x/my-mac-ai-disk-cleanup/run.sh')
+        before = path.read_bytes()
+        code, plan = self.cli('--run')
+        self.assertEqual((code, plan['label'], path.read_bytes()), (0, 'local.mac-ai-disk-cleanup', before))
+        self.assertEqual(sum('left alone' in w for w in plan['warnings']), 2)
+
+    def test_jobs_that_run_the_cleanup_are_recognised(self):
+        for arg in ('/x/scripts/disk-daily-cleanup.py', '/x/daily_cleanup.py', '/x/mac-ai-disk-cleanup/run.sh', '/x/disk-daily-cleanup/run.sh'):
+            with self.subTest(arg=arg):
+                self.job('a.plist', 'a', '/bin/sh', arg, '--run')
+                self.assertEqual(self.cli()[1]['label'], 'a')
 
 
 if __name__ == '__main__':

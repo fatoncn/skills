@@ -71,7 +71,7 @@
 - **`data_dir` 不会自动改**：里面的闲置目录会被移走，不能靠猜。它不存在时只在 `missing_data_dir` 里标出，要改由用户自己填。
 - **`log_dir` 跟着目录一起没了**：改回默认的 `~/Library/Logs/disk-daily-cleanup`。还在、但放在代码目录或 `data_dir` 里面时只提醒：目录搬走后 launchd 可能打不开日志，建议移到外面。
 - **启动器**：写 `~/.config/mac-ai-disk-cleanup/run.sh`，并把同目录的 `daily_cleanup.py` 软链指向当前脚本。
-- **LaunchAgent**：已经有一份在跑清理的，沿用它的标签、文件名、运行时间和 `--config`，不会装出第二份。它用的配置和默认位置的配置同时存在时，`warnings` 会写明用的是哪份；它用的配置已经没了也会写明。有好几份时报错，用 `--label` 指定一份。
+- **LaunchAgent**：已经有一份在跑清理的，沿用它的标签、文件名、运行时间和 `--config`，不会装出第二份。它用的配置和默认位置的配置同时存在时，`warnings` 会写明用的是哪份；它用的配置已经没了也会写明。有好几份时报错，用 `--label` 指定一份；`--label` 填的不是已有的那几份也报错。只是参数里提到这个名字、并不运行清理脚本的任务不会动，写进 `warnings` 请人看一眼。
 
 平时尽量不打扰：
 
@@ -136,7 +136,7 @@
 
 - 改运行时间：改 plist 里的 `StartCalendarInterval`，再跑一次 `--repair --run`，它会保留改过的时间并重新加载。
 - 脚本和配置每次从原文件读，改完立即生效，改之前先空跑。改了 `log_dir` 要再跑一次 `--repair --run`。
-- 停用：`launchctl bootout gui/$(id -u)/local.mac-ai-disk-cleanup`，再把 plist 移走，否则下次登录又会加载。
+- 停用：`launchctl bootout gui/$(id -u)/<label>`，再把 plist 移走，否则下次登录又会加载。标签和 plist 的位置以 `--repair` 输出的 `label`、`plist_path` 为准。
 
 ## 看日志
 

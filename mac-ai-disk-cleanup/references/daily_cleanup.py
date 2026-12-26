@@ -97,7 +97,8 @@ CALL_TYPES = ('function_call', 'custom_tool_call', 'local_shell_call')
 
 # For --repair
 CWD = re.compile(r'"cwd"\s*:\s*("(?:\\.|[^"\\])*")')
-JOB_NAMES = ('disk-daily-cleanup', 'mac-ai-disk-cleanup')  # a LaunchAgent with one of these in its arguments is ours
+JOB_NAMES = ('disk-daily-cleanup', 'mac-ai-disk-cleanup')
+JOB_SCRIPTS = ('daily_cleanup.py', 'disk-daily-cleanup.py')
 JOB_PATH = '/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin'
 SCRIPT_PLACES = ('.config/mac-ai-disk-cleanup/daily_cleanup.py',) + tuple(
     d + '/mac-ai-disk-cleanup/references/daily_cleanup.py' for d in ('.agents/skills', '.claude/skills', '.codex/skills', 'skills'))
@@ -1319,15 +1320,24 @@ def find_job(home, label, warnings):
             jobs[f] = dict(job, ProgramArguments=[str(a) for a in job.get('ProgramArguments', [])])
         except Exception:
             warnings.append('cannot read this LaunchAgent, ignored: %s' % f)
-    ours = [f for f, job in jobs.items() if any(n in a for a in job['ProgramArguments'] for n in JOB_NAMES)]
+    def runs_cleanup(arg):
+        parts = Path(arg).parts[-2:]
+        return parts[-1:] in [(n,) for n in JOB_SCRIPTS] or parts in [(n, 'run.sh') for n in JOB_NAMES]
+
+    ours = [f for f, job in jobs.items() if any(map(runs_cleanup, job['ProgramArguments']))]
+    warnings += ['this LaunchAgent mentions the cleanup but does not look like it runs it, left alone, please check: %s' % f
+                 for f, job in jobs.items() if f not in ours and any(n in a for a in job['ProgramArguments'] for n in JOB_NAMES)]
+    labels = [str(jobs[f].get('Label')) for f in ours]
     if label is None and len(ours) > 1:
-        raise ConfigError('several LaunchAgents run the cleanup, pick one with --label: '
-                          + ', '.join(str(jobs[f].get('Label')) for f in ours))
+        raise ConfigError('several LaunchAgents run the cleanup, pick one with --label: ' + ', '.join(labels))
+    if label is not None and ours and label not in labels:
+        raise ConfigError('the cleanup already has a LaunchAgent, a second one would run it twice. Use its --label: '
+                          + ', '.join(labels))
     if label is None and ours:
         path, label = ours[0], jobs[ours[0]].get('Label')
     else:
         label = 'local.mac-ai-disk-cleanup' if label is None else label
-        path = next((f for f, job in jobs.items() if job.get('Label') == label), folder / (label + '.plist'))
+        path = next((f for f in ours + list(jobs) if jobs[f].get('Label') == label), folder / (label + '.plist'))
     if not isinstance(label, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*', label):
         raise ConfigError('not a usable LaunchAgent label: %r' % (label,))
     if path not in ours and not absent(path):
