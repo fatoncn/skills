@@ -1,198 +1,1217 @@
-#!/usr/bin/env python3
-"""Sample daily cleanup for a Mac used with AI coding agents. Read daily-cleanup.md first, then adapt CONFIG.
+#!/usr/bin/python3
+"""Conservative, local-only daily cleanup for a Mac used with AI coding agents. Read daily-cleanup.md first.
 
-Copy it into one folder with ../scripts/worktree_check.py. Without --run it only logs what it would do.
-It moves things to the Trash and never empties it. Whatever cannot be checked stays where it is.
+usage: daily_cleanup.py [--config FILE.json] [--run | --dry-run]
+Without --run nothing is moved: it only reports what it would do, in a log in the temporary folder. Deletions go
+through the macOS Trash, which is never emptied. The one exception is Docker (off by default): prune deletes for good.
+
+Needs worktree_check.py, in ../scripts or next to this file. A symlink to this file works; settings belong in a JSON
+file passed with --config, so this file stays unchanged.
 """
 import argparse
 import collections
 import datetime
 import fcntl
+import filecmp
 import json
 import os
+from pathlib import Path
+import plistlib
+import pwd
+import re
+import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
-from pathlib import Path
 
-sys.path[:0] = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve().parent.parent / 'scripts')]
-from worktree_check import CheckFailed, Usage, check, real, reasons, removable_deps, run  # noqa: E402
+sys.dont_write_bytecode = True  # run through a symlink, this would leave __pycache__ in the skill's repository
+HERE = Path(__file__).resolve().parent
+sys.path[:0] = [str(HERE), str(HERE.parent / 'scripts')]
+from worktree_check import AGY_SESSIONS, CheckFailed, absent, agy_inputs, present, session_root  # noqa: E402
 
+# Defaults. A --config file overrides them by the same names; daily-cleanup.md explains each one.
 CONFIG = dict(
     # Every folder that holds checkouts, so borrowed node_modules are noticed
     worktree_roots=['~/code'],
-    worktree_idle_days=7,
-    # Ignored paths your projects recreate, e.g. r'^src/generated/'. Every match stops protecting files.
-    regenerable=[],
-    # Folders whose direct children can be rebuilt; a child goes when nothing in it changed for that many days
-    stale_children={'~/Library/Developer/Xcode/DerivedData': 14},
-    # Docker prune deletes for good, there is no Trash. Turn on only after the user agreed to exactly that.
+    # Worktrees in here belong to a tool that removes them itself. They are left alone, but what they borrow is noticed.
+    managed_worktree_roots=['~/orca/workspaces'],
+    worktree_idle_hours=48,
+    cache_idle_days=7,
+    derived_data_idle_days=14,
+    base_branches=['main', 'master', 'staging', 'dev', 'development'],
+    # Gitignored build output inside a kept worktree, removed when the worktree is idle
+    build_caches=['app/.next', '.next', 'mobile/.expo', '.expo', 'mobile/android/app/build', 'android/app/build',
+                  'mobile/ios/build', 'ios/build'],
+    # Reinstallable or rebuildable folders at any depth of a kept, idle worktree. All of a worktree's go or none do.
+    dep_dirs=['node_modules', 'Pods', '.next'],
+    # Regexes on paths relative to the worktree. Every match stops protecting files.
+    garbage_extra=[],  # untracked, searched
+    ignored_extra=[],  # gitignored, searched
+    generated_extra=[],  # gitignored, must match the whole path (folders end in /)
+    empty_ignored_dirs=[],  # names of gitignored folders that only block while they hold a file or symlink
+    basetemp_extra_patterns=[],  # more child folder names allowed in a *-tmp folder, must match the whole name
+    # Folder of agent task folders. None turns off basetemp and task_dir.
+    data_dir=None,
+    notes_archive_dir=None,  # default: <data_dir>-notes-archive
+    task_idle_days=30,
+    task_min_kib=100 * 1024,
+    task_skip=['worktrees'],
+    # Docker in Colima. Prune deletes for good, there is no Trash.
     docker=False,
+    docker_bin='/opt/homebrew/bin/docker',
+    docker_socket='~/.colima/default/docker.sock',
     docker_keep_hours=168,
-    # Gives freed blocks back to macOS, e.g. ['colima', 'ssh', '--', 'sudo', 'fstrim', '-av']
-    docker_trim=[],
+    colima_bin='/opt/homebrew/bin/colima',
+    colima_disk='~/.colima/_lima/_disks/colima/datadisk',
+    colima_trim_mount='/mnt/lima-colima',
     low_space_gib=50,
+    space_extra_roots=[],
     log_dir='~/Library/Logs/disk-daily-cleanup',
 )
-USAGE_MAX_AGE = 60  # seconds; before moving anything, what is in use is looked up again when older than this
+PATHS = ('worktree_roots', 'managed_worktree_roots', 'space_extra_roots', 'data_dir', 'notes_archive_dir', 'docker_bin',
+         'docker_socket', 'colima_bin', 'colima_disk', 'log_dir')
+NAMES = ('dep_dirs', 'task_skip', 'empty_ignored_dirs')
+REGEXES = ('garbage_extra', 'ignored_extra', 'generated_extra', 'basetemp_extra_patterns')
+# Files a regex must not all match: one that does would stop protecting everything
+SENTINELS = ('.env', 'README.md', 'src/main.py')
+ZERO_OK = ('task_min_kib', 'low_space_gib')
+
+MODULE = 'disk-daily-cleanup'
+COMPONENTS = ('worktree', 'pytest_tmpdir', 'basetemp', 'derived_data', 'build_cache', 'task_dir', 'docker')
+NAME = re.compile(r'(^|[-_.])(tmp|temp|basetemp)([-_.]|$)|pytest', re.I)
+# Untracked entries that never block worktree cleanup: caches, agent settings and files that installs recreate.
+GARBAGE = re.compile(r'\.watchman-cookie|(^|/)\.venv/?$|__pycache__|\.pytest_cache|\.DS_Store|\.log$|/debug-run|(^|/)\.claude/?$|node_modules'
+                     r'|^\.husky/_/?$')
+IGNORED = re.compile(r'(^|/)(node_modules|\.venv|venv|__pycache__|\.pytest_cache|\.ruff_cache|\.mypy_cache|dist|build|out|\.next|\.turbo|\.expo|\.expo-shared|coverage|htmlcov|\.cache|\.parcel-cache|\.vercel|\.wrangler|\.svelte-kit|storybook-static|playwright-report|test-results|\.tox|\.nox|\.eggs|[^/]*\.egg-info|ios/Pods|android/\.gradle|android/app/build|\.gradle|\.dart_tool)(/|$)|\.DS_Store$|\.pyc$|\.log$|\.tsbuildinfo$|\.watchman-cookie|\.coverage$')
+GENERATED = re.compile(r'^(\.husky/_/.*|(app/)?next-env\.d\.ts|(mobile/)?expo-env\.d\.ts|(mobile/)?(ios|android)/'
+                       r'|(.*/)?\.claude/.*|(.*/)?\.(wxt|content-collections|test-dist)/)$')
+BASETEMP_CHILD = r'node-compile-cache|tsx-\d+|.+-[A-Za-z0-9_-]{6}(-analytics)?'
+NOTES_SKIP = {'node_modules', '.venv', 'venv', 'site-packages', '.git', '.pnpm', 'Pods', '.next', '.expo', '__pycache__'}
+CALL_TYPES = ('function_call', 'custom_tool_call', 'local_shell_call')
 
 
-def trash(path):
-    run(['/usr/bin/trash', path], timeout=1800)
+class ConfigError(Exception):
+    pass
 
 
-def notify(message):
-    subprocess.run(['osascript', '-e', 'on run a', '-e', 'display notification (item 1 of a) with title "Disk cleanup"',
-                    '-e', 'end run', message], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+def make_config(overrides=None, home=None):
+    """CONFIG with overrides applied, checked, and with every path absolute. Anything doubtful is an error: a typo that
+    fell back to a default could widen what gets removed."""
+    home = Path(home or Path.home()).resolve()
+    overrides = {} if overrides is None else overrides
+    if not isinstance(overrides, dict):
+        raise ConfigError('the config must be a JSON object')
+    unknown = sorted(set(overrides) - set(CONFIG))
+    if unknown:
+        raise ConfigError('unknown config keys: ' + ', '.join(unknown))
+    cfg = dict(CONFIG, **overrides)
+    if 'build_caches' not in overrides and isinstance(cfg['dep_dirs'], list):
+        # A folder taken out of dep_dirs must not come back through the other list
+        kept = set(CONFIG['dep_dirs']) - set(map(str, cfg['dep_dirs']))
+        cfg['build_caches'] = [c for c in CONFIG['build_caches'] if Path(c).name not in kept]
+
+    def text(v):
+        return isinstance(v, str) and bool(v.strip()) and '\0' not in v
+
+    def absolute(key, v):
+        v = str(home) + v[1:] if v == '~' or v.startswith('~/') else v
+        if not v.startswith('/'):
+            raise ConfigError('%s: must start with / or ~/: %s' % (key, v))
+        return os.path.normpath('/' + v.lstrip('/'))
+
+    for key, value in cfg.items():
+        default = CONFIG[key]
+        if isinstance(default, bool):
+            ok = isinstance(value, bool)
+        elif isinstance(default, int):
+            ok = isinstance(value, int) and not isinstance(value, bool) and value >= (0 if key in ZERO_OK else 1)
+        elif isinstance(default, list):
+            ok = isinstance(value, list) and all(text(v) for v in value)
+        else:
+            ok = text(value) or (default is None and value is None)
+        if not ok:
+            raise ConfigError('%s: wrong type or value: %r' % (key, value))
+        if key in PATHS and value is not None:
+            cfg[key] = [absolute(key, v) for v in value] if isinstance(value, list) else absolute(key, value)
+        for v in value if key in NAMES + ('build_caches',) else []:
+            if v.startswith('/') or {'.', '..'} & set(v.split('/')) or (key in NAMES and '/' in v):
+                raise ConfigError('%s: not a plain %s: %s' % (key, 'name' if key in NAMES else 'relative path', v))
+        for v in value if key in REGEXES else []:
+            try:
+                regex = re.compile(v)
+            except re.error as e:
+                raise ConfigError('%s: bad regex %s: %s' % (key, v, e))
+            match = regex.search if key in ('garbage_extra', 'ignored_extra') else regex.fullmatch
+            samples = ('.env', 'keep_me') if key == 'basetemp_extra_patterns' else SENTINELS
+            if regex.search('') or all(match(x) for x in samples):
+                raise ConfigError('%s: this regex matches everything: %s' % (key, v))
+    if cfg['data_dir']:
+        cfg['notes_archive_dir'] = cfg['notes_archive_dir'] or cfg['data_dir'] + '-notes-archive'
+        data, archive = Path(cfg['data_dir']).resolve(), Path(cfg['notes_archive_dir']).resolve()
+        if inside(home, data) or data.exists() and any(data.samefile(p) for p in (home,) + tuple(home.parents)):
+            raise ConfigError('data_dir: every folder in it can go to the Trash, so it cannot hold the home folder')
+        if inside(str(archive).casefold(), str(data).casefold()):  # the disk ignores case
+            raise ConfigError('notes_archive_dir: must be outside data_dir')
+    return cfg
 
 
-class Cleanup:
-    def __init__(self, config=None, dry_run=True, trash=trash, usage=None):
-        self.c = dict(CONFIG, **(config or {}))
-        self.dry_run, self.trash = dry_run, trash
-        self.roots = [real(r) for r in self.c['worktree_roots']]
-        self.new_usage = usage or (lambda: Usage(self.roots))
-        self.usage, self.usage_time = None, 0
-        self.counts = collections.Counter()
-        self.log = Path(self.c['log_dir']).expanduser() / (datetime.date.today().isoformat() + '.jsonl')
-        self.log.parent.mkdir(parents=True, exist_ok=True)
+def load_config(path, home=None):
+    if not str(path).strip():
+        raise ConfigError('--config: the path is empty')
+    try:
+        overrides = json.loads(Path(path).expanduser().read_text(encoding='utf-8'))
+    except (OSError, ValueError) as e:
+        raise ConfigError('cannot read %s: %s' % (path, e))
+    if not isinstance(overrides, dict):
+        raise ConfigError('the config must be a JSON object')
+    return make_config(overrides, home)
 
-    def event(self, operation, status, level='info', **fields):
-        self.counts[operation + '.' + status] += 1
-        row = dict(time=datetime.datetime.now().astimezone().isoformat(timespec='seconds'), module='disk-daily-cleanup',
-                   operation=operation, status=status, level=level, dry_run=self.dry_run, **fields)
-        with open(self.log, 'a') as f:
-            f.write(json.dumps(row, ensure_ascii=False) + '\n')
+def inside(path, parent):
+    try:
+        Path(path).relative_to(parent)
+        return True
+    except ValueError:
+        return False
 
-    def fresh_usage(self):
-        if self.usage is None or time.time() - self.usage_time > USAGE_MAX_AGE:
-            self.usage, self.usage_time = self.new_usage(), time.time()
-        return self.usage
+def command(args, timeout=90):
+    label = str(args[0])
+    if label == '/usr/bin/git':
+        for i, arg in enumerate(args):
+            if arg in ('rev-parse', 'worktree', 'status', 'ls-files', 'rev-list', 'for-each-ref'):
+                label += ':' + arg
+                if arg == 'worktree' and i + 1 < len(args) and args[i + 1] in ('list', 'prune'):
+                    label += ':' + args[i + 1]
+                break
+    try:
+        p = subprocess.run([str(a) for a in args], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           text=True, timeout=timeout, env=dict(os.environ, GIT_OPTIONAL_LOCKS='0'))
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise CheckFailed('command_unavailable:' + label) from e
+    if p.returncode:
+        raise CheckFailed('command_failed:' + label)
+    # Git's prune diagnostics are written to stderr even on success. Only this
+    # strictly parsed command consumes both streams; other checks use stdout.
+    if 'worktree' in args and 'prune' in args and '--dry-run' in args:
+        return p.stdout + p.stderr
+    return p.stdout
 
-    def move(self, kind, path, still_ok):
-        """still_ok runs right before the move: minutes can pass between the scan and this"""
-        if self.dry_run:
-            self.event(kind, 'candidate', path=str(path))
-            return
+class Cleaner:
+    def __init__(self, home=None, now=None, config=None, run=None, trash=None, notify=None, log=None,
+                 state_dir=None, free_bytes=None, measure=None):
+        self.home = Path(home or Path.home()).resolve()
+        self.now = time.time() if now is None else now
+        self.cfg = make_config(config, self.home)
+        self.roots = [Path(p) for p in self.cfg['worktree_roots']]
+        self.managed_roots = [Path(p) for p in self.cfg['managed_worktree_roots']]
+        self.data = Path(self.cfg['data_dir']).resolve() if self.cfg['data_dir'] else None
+        self.dep_dirs = tuple(self.cfg['dep_dirs'])
+        # Borrowed folders are looked for under the default names too, even when they are not to be removed
+        self.link_dirs = tuple(set(self.dep_dirs) | set(CONFIG['dep_dirs']))
+        slow = (self.cfg['docker_bin'], self.cfg['colima_bin'])
+        self.run = run or (lambda args: command(args, 1800 if str(args[0]) in slow else 90))
+        self.trash = trash or (lambda p: self.run(['/usr/bin/trash', p]))
+        self.notify = notify or self.notification
+        self.logfile = log
+        self.state_dir = Path(state_dir) if state_dir else None
+        self.free_bytes = free_bytes or (lambda: os.statvfs(str(self.home)).f_bavail * os.statvfs(str(self.home)).f_frsize)
+        self.measure = measure or (lambda p: int(command(['/usr/bin/du', '-sk', p], timeout=1800).split()[0]))
+        self.events = []
+        self.counts = {c: collections.Counter() for c in COMPONENTS}
+        self.reasons = {c: collections.Counter() for c in COMPONENTS}
+        self.candidates = []
+        self.refs = []
+        self.commands = []
+        self.pids = set()
+        self.sessions = []
+        self.foreman = []
+        self.repos = []
+        self.task_refs = set()
+        self.deps = {}
+        self.dep_links = None
+        self.launch_jobs = ''
+
+    def event(self, c, operation, status, level='info', **fields):
+        event = dict(timestamp=datetime.datetime.now(datetime.timezone.utc).isoformat(), module=MODULE,
+                     component=c, operation=operation, status=status, level=level, **fields)
+        self.events.append(event)
+        if operation in ('recheck', 'scan') and status == 'skipped':
+            self.counts[c]['skipped'] += 1
+            self.reasons[c][fields.get('reason', 'check_failed').split(':')[0]] += 1
+        if self.logfile:
+            self.logfile.write(json.dumps(event, ensure_ascii=False) + '\n')
+            self.logfile.flush()
+
+    def notification(self, message):
+        # Pass data as argv, never interpolate paths or messages into AppleScript source.
+        script = 'on run argv\ndisplay notification (item 1 of argv) with title "磁盘每日清理"\nend run'
         try:
-            if not still_ok():
-                self.event(kind, 'skipped', path=str(path), reasons=['changed_since_scan'])
-                return
-            self.trash(path)
-            if os.path.lexists(str(path)):
-                raise CheckFailed('still there after trash')
-            self.event(kind, 'trashed', path=str(path))
-        except (CheckFailed, OSError) as e:
-            self.event(kind, 'failed', 'warning', path=str(path), error=str(e))
-
-    def worktrees(self):
-        days, extra = self.c['worktree_idle_days'], self.c['regenerable']
-        for row in check(self.roots, days, self.fresh_usage(), extra):
-            path = row['path']
-            why = lambda p=path: reasons(p, self.fresh_usage(), days, extra)
-            if row['verdict'] == 'remove':
-                self.move('worktree', path, lambda: not why())
-            elif row['verdict'] == 'deps-only':
-                # Checked once for the whole set: after the first folder is gone the set no longer matches itself
-                if not self.dry_run and removable_deps(path, why(), days) != row['deps']:
-                    self.event('dependencies', 'skipped', path=path, reasons=['changed_since_scan'])
-                    continue
-                for d in row['deps']:
-                    self.move('dependencies', d, lambda: not self.fresh_usage().busy(path))
-            else:
-                self.event('worktree', 'skipped', path=path, reasons=row['reasons'])
-
-    def stale_reasons(self, path, days):
-        out, usage, cut = [], self.fresh_usage(), time.time() - days * 86400
-
-        def fail(e):
-            raise e
-        try:
-            if os.lstat(path).st_mtime >= cut:
-                return ['recent']
-            for d, dirs, names in os.walk(path, onerror=fail):
-                if '.git' in dirs + names:
-                    return ['holds_repository']
-                if any(os.lstat(os.path.join(d, n)).st_mtime >= cut for n in dirs + names):
-                    return ['recent']
-        except OSError as e:
-            return ['check_failed: ' + type(e).__name__]
-        if usage.busy(path) or usage.agent(path):
-            out.append('in_use')
-        if str(path) in usage.jobs:
-            out.append('launch_agent')
-        return out
-
-    def stale_children(self):
-        for parent, days in self.c['stale_children'].items():
-            parent = real(parent)
-            if not parent.is_dir():
-                continue
-            for e in sorted(os.scandir(parent), key=lambda e: e.name):
-                if not e.is_dir(follow_symlinks=False):
-                    continue
-                why = self.stale_reasons(e.path, days)
-                if why:
-                    self.event('stale_folder', 'skipped', path=e.path, reasons=why)
-                else:
-                    self.move('stale_folder', e.path, lambda: not self.stale_reasons(e.path, days))
-
-    def docker(self):
-        """Old build cache and untagged images only. Volumes, containers and tagged images can hold the only copy."""
-        if not self.c['docker']:
-            return
-        keep = 'until=%dh' % self.c['docker_keep_hours']
-        try:
-            run(['docker', 'info'])
+            self.run(['/usr/bin/osascript', '-e', script, message])
         except CheckFailed:
-            self.event('docker', 'skipped', reasons=['not_running'])  # never start a VM just to clean it
-            return
-        if self.dry_run:
-            self.event('docker', 'candidate', listed=run(['docker', 'system', 'df']).splitlines())
-            return
-        steps = [['docker', 'builder', 'prune', '-f', '--filter', keep], ['docker', 'image', 'prune', '-f', '--filter', keep]]
-        for step in steps + ([self.c['docker_trim']] if self.c['docker_trim'] else []):
+            self.event('worktree', 'notification', 'failed', 'warning')
+
+    def snapshot(self):
+        raw = self.run(['/usr/sbin/lsof', '-nP', '-Fpcfn'])
+        refs, pid, comm, fd = [], None, None, None
+        for line in raw.splitlines():
+            if not line:
+                continue
+            key, val = line[0], line[1:]
+            if key == 'p':
+                if not val.isdigit():
+                    raise CheckFailed('lsof_parse')
+                pid, comm, fd = int(val), None, None
+            elif key == 'c':
+                comm = val
+            elif key == 'f':
+                fd = val
+            elif key == 'n':
+                if pid is None or comm is None or fd is None:
+                    raise CheckFailed('lsof_parse')
+                if val.startswith('/'):
+                    refs.append((pid, comm, fd, str(Path(val).resolve())))
+            elif key not in ('t',):
+                raise CheckFailed('lsof_parse')
+        ps = self.run(['/bin/ps', '-axo', 'pid=,command='])
+        commands, pids = [], set()
+        for line in ps.splitlines():
+            parts = line.strip().split(None, 1)
+            if len(parts) != 2 or not parts[0].isdigit():
+                raise CheckFailed('ps_parse')
+            pids.add(int(parts[0]))
+            commands.append(parts[1])
+        if os.getpid() not in pids:
+            raise CheckFailed('ps_positive_control')
+        if self.logfile and not any(p == os.getpid() and n == str(Path(self.logfile.name).resolve()) for p, c, f, n in refs):
+            raise CheckFailed('lsof_positive_control')
+        if not self.logfile:
+            raise CheckFailed('lsof_positive_control_no_log')
+        self.refs, self.commands, self.pids = refs, commands, pids
+
+    def busy(self, path):
+        path = Path(path).resolve()
+        aliases = {str(path)}
+        if str(path).startswith('/private/var/'):
+            aliases.add(str(path)[8:])
+        return any(c != 'watchman' and inside(n, path) for p, c, f, n in self.refs) or any(a in c for a in aliases for c in self.commands)
+
+    def git(self, path, *args):
+        return self.run(['/usr/bin/git', '-C', path] + list(args)).strip()
+
+    def walk(self, root, discovery_component=None):
+        def fail(e):
+            if discovery_component is not None:
+                self.event(discovery_component, 'discover', 'skipped', 'warning',
+                           path=str(e.filename or root), reason='directory_unreadable')
+                return
+            if isinstance(e, FileNotFoundError) and str(e.filename) != str(root):
+                return  # deleted while walking, so it holds nothing any more
+            raise CheckFailed('directory_unreadable') from e
+        return os.walk(root, followlinks=False, onerror=fail)
+
+    def session_streams(self, cut, *extra):
+        """Every Claude Code and Codex session file written since cut, open. A tool that is not installed is skipped,
+        but one of the three main stores must be there: with none, nothing shows what is in use."""
+        main = [self.home / '.claude/projects', self.home / '.codex/sessions']
+        if not any([session_root(r) for r in main + [self.home / AGY_SESSIONS]]):
+            raise CheckFailed('no_session_directory')
+        for root in main + [self.home / x for x in extra]:
+            if not session_root(root):
+                continue
             try:
-                out = run(step, timeout=1800).strip().splitlines()
-                self.event('docker', 'succeeded', command=' '.join(step), output=out[-1:])
-            except CheckFailed as e:
-                self.event('docker', 'failed', 'warning', command=' '.join(step), error=str(e))
+                for directory, dirs, files in self.walk(root):
+                    for name in files:
+                        file = Path(directory) / name
+                        if not name.endswith('.jsonl') or file.stat().st_mtime < cut:
+                            continue
+                        stream = file.open(errors='replace')
+                        with stream:
+                            yield stream
+            except (CheckFailed, OSError) as e:
+                raise CheckFailed('session_directory_unavailable') from e
 
-    def execute(self):
-        started = time.time()
-        self.event('run', 'started')
-        failed = False
-        for step in (self.worktrees, self.stale_children, self.docker):
+    def activity(self):
+        sessions, tickets = [], []
+        cut = self.now - self.cfg['worktree_idle_hours'] * 3600
+        for stream in self.session_streams(cut):
+            for line in stream:
+                if '"cwd"' not in line:
+                    continue
+                # Long-lived sessions keep old cwds in a file touched today; a line with
+                # a readable timestamp older than that no longer marks its cwd as in use.
+                # Use the newest timestamp on the line (nested messages may carry older
+                # ones); any unreadable timestamp keeps the line counting as recent.
+                times = [self.line_time(s) for s in re.findall(r'"timestamp"\s*:\s*"([^"]+)"', line)]
+                if times and None not in times and max(times) < cut:
+                    continue
+                sessions.extend(self.raw_paths(line, 'cwd'))
+        for _, _, paths in agy_inputs(self.home, cut):
+            sessions.extend(Path(p) for p in paths)
+        root = self.home / '.foreman/projects'
+        if absent(root):  # not everyone uses Foreman; anything else that is wrong with it still fails closed
+            self.sessions, self.foreman = sessions, tickets
+            return
+        if not root.is_dir():
+            raise CheckFailed('foreman_directory_unavailable')
+        for meta in root.glob('*/issues/*/*/meta.json'):
+            latest = meta.parent.stat().st_mtime
+            for d, dirs, files in self.walk(meta.parent):
+                for name in dirs + files:
+                    latest = max(latest, (Path(d) / name).lstat().st_mtime)
+            raw = meta.read_text()
             try:
-                step()
-            except Exception as e:  # one broken step must not stop the others, and must not look like success
-                failed = True
-                self.event(step.__name__, 'failed', 'error', error='%s: %s' % (type(e).__name__, e))
-        free = shutil.disk_usage(str(Path.home())).free / 2 ** 30
-        self.event('run', 'failed' if failed else 'succeeded', 'error' if failed else 'info', free_gib=round(free, 1),
-                   seconds=round(time.time() - started), counts=dict(self.counts))
-        if failed:
-            notify('A step failed, see %s' % self.log)
-        elif free < self.c['low_space_gib']:
-            notify('%.0f GiB free. Emptying the Trash is what frees the space.' % free)
-        return 1 if failed else 0
+                data = json.loads(raw)
+                if not isinstance(data, dict) or not isinstance(data.get('prs', {}), dict):
+                    raise CheckFailed('foreman_parse')
+                values = list(data.get('prs', {}).values())
+                if any(not isinstance(v, dict) or (v.get('worktree') is not None and not isinstance(v['worktree'], str)) for v in values):
+                    raise CheckFailed('foreman_parse')
+            except (ValueError, CheckFailed):
+                paths = self.raw_paths(raw)
+                if not paths:
+                    raise CheckFailed('foreman_parse_no_paths')
+                tickets.extend(paths)
+                self.event('worktree', 'foreman_parse', 'fallback', 'warning',
+                           path=str(meta), reason='invalid_meta_paths_active')
+                continue
+            if latest >= cut:
+                for value in values:
+                    if value.get('worktree'):
+                        tickets.append(Path(value['worktree']).expanduser().resolve())
+        # Walk also verifies that unreadable Foreman subdirectories fail closed.
+        for _ in self.walk(root):
+            pass
+        self.sessions, self.foreman = sessions, tickets
 
-
-def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--run', action='store_true', help='move things to the Trash instead of only logging')
-    a = ap.parse_args()
-    job = Cleanup(dry_run=not a.run)
-    with open(job.log.parent / 'lock', 'w') as lock:
+    @staticmethod
+    def last_reflog_time(gitdir):
+        """Time of the last HEAD reflog entry. Not the file mtime: gc / reflog expire in the main
+        repo rewrites every worktree's logs/HEAD at once. None when unreadable (caller treats as recent)."""
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            sys.exit('another run is still going')
-        code = job.execute()
-    print(json.dumps(dict(job.counts), indent=1), '\nlog:', job.log)
+            lines = (Path(gitdir) / 'logs/HEAD').read_bytes().rstrip(b'\n').split(b'\n')
+            return int(lines[-1].split(b'\t', 1)[0].split()[-2])
+        except (OSError, ValueError, IndexError):
+            return None
+
+    @staticmethod
+    def line_time(value):
+        """ISO-8601 time from a session line; None when unreadable (the caller then treats it as recent)."""
+        m = re.fullmatch(r'(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.\d+)?(Z|[+-]\d\d:\d\d)?', value)
+        if not m:
+            return None
+        tz = '+00:00' if m.group(2) in (None, 'Z') else m.group(2)
+        try:
+            return datetime.datetime.fromisoformat(m.group(1) + tz).timestamp()
+        except ValueError:
+            return None
+
+    @staticmethod
+    def raw_paths(raw, key=None):
+        # Decode complete JSON string values even if the surrounding line is partial.
+        quoted = r'"(?:\\.|[^"\\])*"'
+        pattern = (r'"' + re.escape(key) + r'"\s*:\s*(' + quoted + r')') if key else '(' + quoted + ')'
+        paths = []
+        for match in re.finditer(pattern, raw):
+            try:
+                value = json.loads(match.group(1))
+            except ValueError:
+                continue
+            if isinstance(value, str) and (value.startswith('/') or value.startswith('~/')):
+                paths.append(Path(value).expanduser().resolve())
+        return paths
+
+    def discover_repos(self):
+        repos = []
+        for root in self.roots:
+            if absent(root):
+                self.event('worktree', 'discover', 'skipped', 'warning', path=str(root), reason='root_missing')
+        for root in present(self.roots):
+            for d, dirs, files in self.walk(root, 'worktree'):
+                if '.git' in dirs or '.git' in files:
+                    repos.append(Path(d))
+                    dirs[:] = []
+                else:
+                    dirs[:] = [x for x in dirs if x not in ('node_modules', '.Trash', '.venv', '__pycache__', 'uv-cache', '.uv-cache') and not (Path(d) / x).is_symlink()]
+        self.repos = repos
+        return repos
+
+    def worktrees(self, repo):
+        if self.git(repo, 'rev-parse', '--is-bare-repository') != 'false':
+            return []
+        raw = self.git(repo, 'worktree', 'list', '--porcelain', '-z')
+        result = []
+        common = Path(self.git(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir'))
+        if not common.is_absolute():
+            raise CheckFailed('git_common_dir_parse')
+        for number, block in enumerate(raw.split('\0\0')):
+            fields = block.split('\0')
+            data = dict(f.split(' ', 1) if ' ' in f else (f, '') for f in fields if f)
+            if 'worktree' not in data:
+                continue
+            # Git lists the main checkout first, even with --separate-git-dir
+            # or a submodule's .git file. A .git file alone is not proof of linked status.
+            if number == 0:
+                continue
+            path = Path(data['worktree'])
+            if not path.is_absolute() or ('bare' not in data and not re.fullmatch(r'[0-9a-f]{40,64}', data.get('HEAD', ''))):
+                raise CheckFailed('git_worktree_parse')
+            if path == common.parent or not (path / '.git').is_file():
+                continue
+            result.append(dict(path=path, repo=repo, common=common, branch=data.get('branch', '(detached)'), HEAD=data.get('HEAD', '')))
+        return result
+
+    def garbage(self, name):
+        return bool(GARBAGE.search(name)) or any(re.search(x, name) for x in self.cfg['garbage_extra'])
+
+    def managed(self, path):
+        path = str(Path(path).resolve()).casefold()  # the disk ignores case
+        return any(inside(path, str(root.resolve()).casefold()) for root in self.managed_roots)
+
+    def worktree_reason(self, item):
+        p = item['path']
+        if self.managed(p):
+            return 'managed_worktree'
+        if not p.is_dir() or p.is_symlink():
+            return 'missing_or_symlink'
+        gd = Path(self.git(p, 'rev-parse', '--absolute-git-dir'))
+        if (gd / 'locked').exists():
+            return 'locked'
+        if self.git(p, 'rev-parse', 'HEAD') != item['HEAD']:
+            return 'head_changed'
+        if self.git(p, 'status', '--porcelain', '--untracked-files=no'):
+            return 'tracked_changes'
+        untracked = self.git(p, 'ls-files', '--others', '--exclude-standard', '--directory', '--no-empty-directory', '-z')
+        if any(not self.garbage(n) for n in untracked.split('\0') if n):
+            return 'untracked_files'
+        ignored = self.git(p, 'ls-files', '-o', '-i', '--exclude-standard', '--directory', '-z')
+        unsafe = []
+        for n in ignored.split('\0'):
+            if not n:
+                continue
+            if Path(n).name in self.cfg['empty_ignored_dirs']:
+                if not n.endswith('/') or any(files or any((Path(d) / x).is_symlink() for x in dirs)
+                                              for d, dirs, files in self.walk(p / n)):
+                    unsafe.append(n)
+            elif not (IGNORED.search(n) or GENERATED.fullmatch(n)
+                      or any(re.search(x, n) for x in self.cfg['ignored_extra'])
+                      or any(re.fullmatch(x, n) for x in self.cfg['generated_extra'])):
+                unsafe.append(n)
+        if unsafe:
+            return 'ignored_files:' + ','.join(unsafe)
+        if self.git(p, 'rev-list', '--count', 'HEAD', '--not', '--remotes') != '0':
+            return 'unpushed_commits'
+        refs = self.git(p, 'for-each-ref', '--format=%(refname)', 'refs/remotes/origin').splitlines()
+        refs = [r for r in refs if r in {'refs/remotes/origin/' + name for name in self.cfg['base_branches']}]
+        # rev-list avoids merge-base's ambiguous nonzero (not ancestor vs command failure).
+        if not refs or not any(self.git(p, 'rev-list', '--count', 'HEAD', '^' + r) == '0' for r in refs):
+            return 'not_merged'
+        if any(inside(s, p) for s in self.sessions) or any(inside(s, p) or inside(p, s) for s in self.foreman):
+            return 'recent_session_or_foreman'
+        birth = getattr(gd.stat(), 'st_birthtime', None)
+        last = self.last_reflog_time(gd)
+        cut = self.now - self.cfg['worktree_idle_hours'] * 3600
+        if birth is None or birth >= cut or last is None or last >= cut:
+            return 'recent_git_activity'
+        for d, dirs, files in self.walk(p):
+            if Path(d) != p and ('.git' in dirs or '.git' in files or {'HEAD', 'objects', 'refs'}.issubset(set(dirs + files))):
+                return 'nested_repository'
+        if self.busy(p):
+            return 'process_reference'
+        if str(p) in self.launch_jobs:
+            return 'launch_agent_reference'
+        return 'dependencies_borrowed' if self.borrowed(p) else None
+
+    def borrowed(self, wt):
+        # scan() fills dep_links first and gives up on worktrees when that fails
+        return any(inside(target, wt) and not inside(link, wt) for link, target in self.dep_links or [])
+
+    def pytest_reason(self, item):
+        p = item['path']
+        if p.is_symlink() or not p.is_dir() or (p / '.lock').is_symlink() or not (p / '.lock').is_file():
+            return 'missing_lock_or_directory'
+        pid = (p / '.lock').read_text().strip()
+        if not pid.isdigit() or int(pid) <= 0:
+            return 'invalid_lock'
+        if int(pid) in self.pids:
+            return 'live_pid'
+        return 'process_reference' if self.busy(p) else None
+
+    @staticmethod
+    def in_git(p):
+        """Whether p or any folder above it is a checkout or a bare repository, found by the scan or not"""
+        for parent in (p,) + tuple(p.parents):
+            names = {x.name for x in parent.iterdir()}
+            if '.git' in names or {'HEAD', 'objects', 'refs'} <= names:
+                return True
+        return False
+
+    def basetemp_reason(self, item):
+        p = item['path']
+        if p.is_symlink() or not p.is_dir():
+            return 'missing_or_symlink'
+        if p.stat().st_mtime >= self.now - 86400:
+            return 'recent_mtime'
+        if self.in_git(p):
+            return 'inside_git_worktree'
+        children = list(p.iterdir())
+        if not children:
+            return 'empty_directory'
+        names = {x.name for x in children}
+        for child in children:
+            n = child.name
+            valid = (n == '.lock' and child.is_file() and not child.is_symlink())
+            valid |= child.is_symlink() and n.endswith('current')
+            if child.is_dir() and not child.is_symlink():
+                valid |= len(n.rstrip('0123456789')) <= 30 and bool(re.fullmatch(r'test_.+\d+', n))
+                valid |= any(n[:i] + 'current' in names and (p / (n[:i] + 'current')).is_symlink() for i in range(len(n)) if n[i:].isdigit())
+                if p.name.endswith('-tmp'):
+                    valid |= any(re.fullmatch(x, n) for x in [BASETEMP_CHILD] + self.cfg['basetemp_extra_patterns'])
+            if not valid:
+                return 'unknown_child:' + n
+        for cmd in self.commands:
+            try:
+                args = shlex.split(cmd)
+            except ValueError:
+                return 'command_parse_failed'
+            for i, arg in enumerate(args):
+                value = arg.split('=', 1)[1] if arg.startswith('--basetemp=') else (args[i + 1] if arg == '--basetemp' and i + 1 < len(args) else None)
+                if value and ((Path(value).is_absolute() and Path(value) == p) or (not Path(value).is_absolute() and Path(value).name == p.name)):
+                    return 'basetemp_command_reference'
+        return 'process_reference' if self.busy(p) else None
+
+    def derived_reason(self, item):
+        p = item['path']
+        if p.is_symlink() or not p.is_dir() or not (p / 'info.plist').is_file():
+            return 'missing_info_plist'
+        if any(x.lstat().st_mtime >= self.now - self.cfg['derived_data_idle_days'] * 86400 for x in [p] + list(p.iterdir())):
+            return 'recent_mtime'
+        return 'process_reference' if self.busy(p) else None
+
+    def build_cache_reason(self, item):
+        p, wt = item['path'], item['worktree']
+        if p.is_symlink() or not p.is_dir():
+            return 'missing_or_symlink'
+        try:
+            self.git(wt, 'check-ignore', '-q', str(p.relative_to(wt)))
+        except CheckFailed:
+            return 'not_ignored'
+        cut = self.now - self.cfg['cache_idle_days'] * 86400
+        gd = Path(self.git(wt, 'rev-parse', '--absolute-git-dir'))
+        birth = getattr(gd.stat(), 'st_birthtime', None)
+        last = self.last_reflog_time(gd)
+        if birth is None or birth >= cut or last is None or last >= cut:
+            return 'recent_git_activity'
+        if any(x.lstat().st_mtime >= cut for x in [p] + list(p.iterdir())):
+            return 'recent_mtime'
+        if any(inside(s, wt) for s in self.sessions) or any(inside(s, wt) or inside(wt, s) for s in self.foreman):
+            return 'recent_session_or_foreman'
+        if self.busy(wt):
+            return 'process_reference'
+        if self.dep_links is None:
+            return 'dependency_links_unknown'
+        if self.borrowed(wt):
+            return 'dependencies_borrowed'
+        if str(wt) in self.launch_jobs:
+            return 'launch_agent_reference'
+        if self.git(wt, 'ls-files', '--', str(p.relative_to(wt))):
+            return 'tracked_files'
+        return self.dep_reason(wt, cut) if p.name in self.dep_dirs else None
+
+    def dep_reason(self, wt, cut):
+        deps = [d for d in self.deps.get(wt, []) if d.is_dir() and not d.is_symlink()]
+        if any(x.lstat().st_mtime >= cut for d in deps for x in [d] + list(d.iterdir())):
+            return 'recent_mtime'
+        for n in self.git(wt, 'ls-files', '-m', '-o', '--exclude-standard', '-z').split('\0'):
+            try:
+                if n and not self.garbage(n) and (wt / n).lstat().st_mtime >= cut:
+                    return 'recent_file_change'
+            except FileNotFoundError:
+                continue
+        for d in deps:
+            if self.git(wt, 'ls-files', '--', str(d.relative_to(wt))):
+                return 'tracked_dependency_files'
+        return None
+
+    def dep_usage(self):
+        """Dependency folders that are symlinks (another checkout borrows them) and what launchd jobs run."""
+        links = []
+        for root in dict.fromkeys(present(self.roots + self.managed_roots)):
+            for d, dirs, files in self.walk(root):
+                keep = []
+                for name in dirs:
+                    q = Path(d) / name
+                    if q.is_symlink():
+                        if name in self.link_dirs:
+                            links.append((q, q.resolve()))
+                    elif name not in self.link_dirs + ('.git', '.venv', '__pycache__'):
+                        keep.append(name)
+                dirs[:] = keep
+        jobs = []
+        agents = self.home / 'Library/LaunchAgents'
+        for f in sorted(agents.glob('*.plist')) if agents.is_dir() else []:
+            try:
+                jobs.append(repr(plistlib.loads(f.read_bytes())))
+            except Exception:
+                jobs.append(f.read_text(errors='replace'))
+        self.dep_links, self.launch_jobs = links, '\n'.join(jobs)
+
+    def task_usage(self):
+        """Paths under data_dir that an agent used in the last task_idle_days days: paths in Claude Code tool_use
+        inputs and Codex tool-call arguments plus the cwd those calls ran in, paths in the tool calls of Orca's
+        Antigravity sessions, and any path in Antigravity's own stores. Tool output doesn't count: directory
+        listings mention every task folder."""
+        cut = self.now - self.cfg['task_idle_days'] * 86400
+        folder = self.data.name + '/'
+        reference = re.compile(re.escape(folder) + r'([^\s"\'\\`<>|;:,(){}\[\]*?$]+)')
+        parents = {self.cfg['data_dir'] + '/', str(self.data) + '/'}
+        refs = set()
+
+        def add_text(text):
+            for match in reference.finditer(text):
+                refs.add(match.group(1).rstrip('./'))
+
+        def add_cwd(cwd):
+            if isinstance(cwd, str):
+                cwd = os.path.normpath(os.path.expanduser(cwd))
+                refs.update(cwd[len(p):] for p in parents if cwd.startswith(p))
+
+        for stream in self.session_streams(cut, '.codex/archived_sessions'):
+            cwd = None
+            for line in stream:
+                # JSON may escape a name that is not ASCII
+                if folder not in line and '\\u' not in line and '"turn_context"' not in line and not any(t in line for t in CALL_TYPES):
+                    continue
+                try:
+                    o = json.loads(line)
+                except ValueError:
+                    add_text(line)  # unreadable line: every path in it counts as used
+                    continue
+                if not isinstance(o, dict):
+                    continue
+                payload = o.get('payload') if isinstance(o.get('payload'), dict) else {}
+                if o.get('type') == 'turn_context':
+                    cwd = payload.get('cwd')
+                    continue
+                stamp = o.get('timestamp')
+                when = self.line_time(stamp) if isinstance(stamp, str) else None
+                if when is not None and when < cut:
+                    continue
+                message = o.get('message') if isinstance(o.get('message'), dict) else {}
+                calls, here = [], None
+                if o.get('type') == 'assistant' and isinstance(message.get('content'), list):
+                    calls = [json.dumps(c.get('input'), ensure_ascii=False) for c in message['content']
+                             if isinstance(c, dict) and c.get('type') == 'tool_use']
+                    here = o.get('cwd')
+                elif o.get('type') == 'response_item' and payload.get('type') in CALL_TYPES:
+                    calls = [json.dumps([payload.get('arguments'), payload.get('input'), payload.get('action')],
+                                        ensure_ascii=False)]
+                    here = cwd
+                for text in calls:
+                    add_text(text)
+                if calls:
+                    add_cwd(here)
+        for value, is_path, paths in agy_inputs(self.home, cut):
+            if is_path:  # one path, so nothing after data_dir's name is cut at a space or a bracket
+                refs.update(rest for rest in re.findall(r'(?:^|/)' + re.escape(folder) + r'(.+)', os.path.normpath(value)))
+            else:
+                add_text(value)
+            for path in paths:
+                add_cwd(path)
+        antigravity = self.home / '.gemini/antigravity'
+        if antigravity.is_dir():
+            for directory, dirs, files in self.walk(antigravity):
+                for name in files:
+                    file = Path(directory) / name
+                    st = file.lstat()
+                    if file.is_symlink() or st.st_mtime < cut or st.st_size > 512 * 2**20:
+                        continue
+                    add_text(file.read_bytes().decode('utf-8', 'ignore'))
+        self.task_refs = refs
+
+    def task_used(self, rel):
+        return any(r == rel or r.startswith(rel + '/') for r in self.task_refs)
+
+    def task_dir_reason(self, item):
+        p = item['path']
+        data = self.data
+        if p.is_symlink() or not p.is_dir():
+            return 'missing_or_symlink'
+        rel = p.relative_to(data)
+        if not 1 <= len(rel.parts) <= 3 or rel.parts[0] in self.cfg['task_skip'] or rel.parts[0].startswith('.'):
+            return 'out_of_scope'
+        if self.in_git(p):
+            return 'inside_git_worktree'
+        cut = self.now - self.cfg['task_idle_days'] * 86400
+        newest, kib = p.lstat().st_mtime, 0
+        for d, dirs, files in self.walk(p):
+            if '.git' in dirs or '.git' in files or {'HEAD', 'objects', 'refs'}.issubset(set(dirs + files)):
+                return 'contains_git'
+            for name in dirs + files:
+                st = (Path(d) / name).lstat()
+                newest = max(newest, st.st_mtime)
+                kib += st.st_blocks // 2
+        if newest >= cut:
+            return 'recent_mtime'
+        if len(rel.parts) > 1 and kib < self.cfg['task_min_kib']:
+            return 'too_small'
+        if self.task_used(str(rel)):
+            return 'used_by_agent'
+        return 'process_reference' if self.busy(p) else None
+
+    def scan_task_dirs(self):
+        """One walk per task folder gives newest mtime and size for the folder and its first two levels;
+        task_dir_reason then re-checks each unit that looks idle."""
+        data = self.data
+        if not data.is_dir():
+            return
+        if self.in_git(data):
+            self.event('task_dir', 'scan', 'skipped', 'warning', reason='inside_git_worktree')
+            return
+        self.task_usage()
+        cut = self.now - self.cfg['task_idle_days'] * 86400
+        for top in sorted(data.iterdir()):
+            if top.name in self.cfg['task_skip'] or top.name.startswith('.') or top.is_symlink() or not top.is_dir():
+                continue
+            if (top / '.git').exists():
+                continue
+            stats = collections.defaultdict(lambda: [0.0, 0])
+            stats[()][0] = top.lstat().st_mtime
+            for d, dirs, files in self.walk(top, 'task_dir'):
+                base = Path(d).relative_to(top).parts
+                for name in dirs + files:
+                    try:
+                        st = (Path(d) / name).lstat()
+                    except OSError:
+                        st = None
+                    parts = base + (name,)
+                    for n in range(0, min(len(parts), 2) + 1):
+                        if n == len(parts) and name not in dirs:
+                            continue
+                        s = stats[parts[:n]]
+                        s[0] = max(s[0], cut + 1 if st is None else st.st_mtime)
+                        s[1] += 0 if st is None else st.st_blocks // 2
+            if stats[()][0] < cut:
+                self.inspect('task_dir', dict(path=top))
+                continue
+            for key in sorted(k for k in stats if len(k) == 1):
+                child = top / key[0]
+                if child.is_symlink() or not child.is_dir() or (child / '.git').exists():
+                    continue
+                if stats[key][0] < cut:
+                    if stats[key][1] >= self.cfg['task_min_kib']:
+                        self.inspect('task_dir', dict(path=child))
+                    continue
+                for sub in sorted(k for k in stats if len(k) == 2 and k[0] == key[0]):
+                    grand = top / sub[0] / sub[1]
+                    if stats[sub][0] < cut and stats[sub][1] >= self.cfg['task_min_kib'] and grand.is_dir() and not grand.is_symlink():
+                        self.inspect('task_dir', dict(path=grand))
+
+    def archive_notes(self, p, copy=True):
+        """Copy the folder's .md notes to notes_archive_dir/<same relative path> and verify them.
+        Raises before copying anything if a different file already sits at an archive path."""
+        dest_root = Path(self.cfg['notes_archive_dir']) / p.relative_to(self.data)
+        plan = []
+        for d, dirs, files in self.walk(p):
+            dirs[:] = [x for x in dirs if x not in NOTES_SKIP and not (Path(d) / x).is_symlink()]
+            for name in files:
+                src = Path(d) / name
+                if not name.lower().endswith('.md') or src.is_symlink() or not src.is_file():
+                    continue
+                dst = dest_root / src.relative_to(p)
+                if dst.exists() or dst.is_symlink():
+                    if dst.is_symlink() or not dst.is_file() or not filecmp.cmp(src, dst, shallow=False):
+                        raise CheckFailed('notes_archive_conflict')
+                plan.append((src, dst))
+        if copy:
+            for src, dst in plan:
+                if dst.exists():
+                    continue
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, dst)
+                if not dst.is_file() or dst.stat().st_size != src.stat().st_size:
+                    raise CheckFailed('notes_archive_verify')
+        return len(plan)
+
+    def docker(self, *args):
+        return self.run([self.cfg['docker_bin'], '-H', 'unix://' + self.cfg['docker_socket']] + list(args))
+
+    @staticmethod
+    def docker_bytes(text):
+        m = re.fullmatch(r'([\d.]+)\s*([kMGT]?B)', text.strip().rstrip('*'))
+        if not m:
+            raise CheckFailed('docker_size_parse')
+        return int(float(m.group(1)) * {'B': 1, 'kB': 1e3, 'MB': 1e6, 'GB': 1e9, 'TB': 1e12}[m.group(2)])
+
+    def docker_cleanup(self, dry_run):
+        """Colima's default VM, only when already running: build cache unused for docker_keep_hours and untagged
+        images older than that (both regenerable), then fstrim so the host disk file shrinks."""
+        c = 'docker'
+        if not self.cfg['docker']:
+            self.event(c, 'scan', 'skipped', reason='disabled')
+            return
+        if not Path(self.cfg['docker_socket']).exists():
+            self.event(c, 'scan', 'skipped', reason='vm_not_running')
+            return
+        try:
+            self.docker('info', '--format', '{{.ServerVersion}}')
+        except CheckFailed:
+            self.event(c, 'scan', 'skipped', reason='vm_not_running')
+            return
+        keep = '%dh' % self.cfg['docker_keep_hours']
+        cut = self.now - self.cfg['docker_keep_hours'] * 3600
+        try:
+            ids = self.docker('ps', '-a', '-q', '--no-trunc').split()
+            used = set(self.docker('inspect', '--format', '{{.Image}}', *ids).split()) if ids else set()
+            # Image sizes include layers shared with kept images, so only the IDs are planned; the real
+            # reclaimed space comes from prune's own report.
+            images = []
+            for line in self.docker('image', 'ls', '-f', 'dangling=true', '--no-trunc',
+                                    '--format', '{{.ID}}\t{{.CreatedAt}}').splitlines():
+                image, created = line.split('\t')
+                when = datetime.datetime.strptime(created[:25], '%Y-%m-%d %H:%M:%S %z').timestamp()
+                if when < cut and image not in used:
+                    images.append(image)
+            cache = 0
+            for line in self.docker('buildx', 'du', '--filter', 'until=' + keep).splitlines()[1:]:
+                parts = line.split()
+                if len(parts) >= 3 and parts[1] == 'true':
+                    cache += self.docker_bytes(parts[2])
+            self.run([self.cfg['colima_bin'], 'ssh', '--', 'true'])
+        except (CheckFailed, ValueError, IndexError) as e:
+            self.event(c, 'plan', 'failed', 'warning', reason=str(e) or type(e).__name__)
+            return
+        self.counts[c]['images_planned'] = len(images)
+        self.event(c, 'plan', 'dry_run' if dry_run else 'planned', images=[i[7:19] for i in images],
+                   build_cache_listed_bytes=cache)
+        if dry_run:
+            return
+        for name, args in (('builder_prune', ['builder', 'prune', '-f', '--filter', 'until=' + keep]),
+                           ('image_prune', ['image', 'prune', '-f', '--filter', 'until=' + keep])):
+            try:
+                out = self.docker(*args)
+                found = re.findall(r'Total(?: reclaimed space)?:\s*(\S+)', out)
+                self.event(c, name, 'succeeded', reclaimed=found[-1] if found else '0B')
+            except CheckFailed as e:
+                self.event(c, name, 'failed', 'warning', reason=str(e))
+        disk = self.cfg['colima_disk']
+        try:
+            before = int(self.run(['/usr/bin/du', '-sk', disk]).split()[0])
+            out = self.run([self.cfg['colima_bin'], 'ssh', '--', 'sudo', 'fstrim', '-v', self.cfg['colima_trim_mount']])
+            after = int(self.run(['/usr/bin/du', '-sk', disk]).split()[0])
+            self.counts[c]['host_disk_freed_kib'] += before - after
+            self.event(c, 'fstrim', 'succeeded', output=out.strip()[:200], host_kib_before=before, host_kib_after=after)
+        except (CheckFailed, ValueError, IndexError) as e:
+            self.event(c, 'fstrim', 'failed', 'warning', reason=str(e) or type(e).__name__)
+
+    def inspect_build_caches(self, worktree):
+        wt = worktree['path']
+        deps = []
+        for d, dirs, files in self.walk(wt):
+            deps += [Path(d) / x for x in dirs if x in self.dep_dirs and not (Path(d) / x).is_symlink()]
+            dirs[:] = [x for x in dirs if x not in self.link_dirs + ('.git', '.venv')]
+        self.deps[wt] = deps
+        paths = [wt / rel for rel in self.cfg['build_caches'] if (wt / rel).is_dir() and not (wt / rel).is_symlink()]
+        for p in paths + [d for d in deps if d not in paths]:
+            self.inspect('build_cache', dict(path=p, worktree=wt))
+
+    def reason(self, c, item):
+        try:
+            return {'worktree': self.worktree_reason, 'pytest_tmpdir': self.pytest_reason,
+                    'basetemp': self.basetemp_reason, 'derived_data': self.derived_reason,
+                    'build_cache': self.build_cache_reason, 'task_dir': self.task_dir_reason}[c](item)
+        except (CheckFailed, OSError, ValueError) as e:
+            return str(e) if isinstance(e, CheckFailed) else 'check_failed:' + type(e).__name__
+
+    def inspect(self, c, item):
+        reason = self.reason(c, item)
+        fields = {k: str(v) for k, v in item.items() if k != 'common'}
+        if reason:
+            self.counts[c]['skipped'] += 1
+            self.reasons[c][reason.split(':')[0]] += 1
+            self.event(c, 'inspect', 'skipped', reason=reason, **fields)
+        else:
+            self.counts[c]['candidate'] += 1
+            self.candidates.append((c, item))
+            self.event(c, 'inspect', 'candidate', **fields)
+            return True
+        return False
+
+    def abandon(self, component, reason, error):
+        detail = str(error) if isinstance(error, CheckFailed) else type(error).__name__
+        for c, item in self.candidates:
+            if c == component:
+                self.counts[c]['candidate'] -= 1
+                self.event(c, 'recheck', 'skipped', path=str(item['path']), reason=reason)
+        self.candidates = [(c, item) for c, item in self.candidates if c != component]
+        self.event(component, 'scan', 'skipped', 'warning', reason=reason, detail=detail)
+
+    def scan(self):
+        try:
+            self.activity()
+            self.dep_usage()
+            seen = set()
+            for repo in self.discover_repos():
+                try:
+                    common = self.git(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir')
+                    if common in seen:
+                        continue
+                    seen.add(common)
+                    for item in self.worktrees(repo):
+                        if not self.inspect('worktree', item) and not self.managed(item['path']):
+                            self.inspect_build_caches(item)
+                except (CheckFailed, OSError, ValueError) as e:
+                    detail = str(e) if isinstance(e, CheckFailed) else type(e).__name__
+                    self.event('worktree', 'scan', 'skipped', repo=str(repo), reason='repository_check_failed', detail=detail)
+        except (CheckFailed, OSError, ValueError, TypeError) as e:
+            for c in ('worktree', 'build_cache'):
+                self.abandon(c, 'activity_or_discovery_check_failed', e)
+        try:
+            temp = Path(self.run(['/usr/bin/getconf', 'DARWIN_USER_TEMP_DIR']).strip())
+            if not temp.is_absolute():
+                raise CheckFailed('invalid_temp_root')
+            temp = temp.resolve()
+            pytest_root = temp / ('pytest-of-' + pwd.getpwuid(os.getuid()).pw_name)
+            if pytest_root.is_symlink():
+                raise CheckFailed('symlink_pytest_root')
+            for p in pytest_root.glob('pytest-*'):
+                if re.fullmatch(r'pytest-\d+', p.name):
+                    self.inspect('pytest_tmpdir', dict(path=p))
+        except (CheckFailed, OSError) as e:
+            self.abandon('pytest_tmpdir', 'temp_check_failed', e)
+        if not self.data:
+            for c in ('basetemp', 'task_dir'):
+                self.event(c, 'scan', 'skipped', reason='disabled')
+        try:
+            for d, dirs, files in self.walk(self.data, 'basetemp') if self.data else ():
+                dirs[:] = [n for n in dirs if n != 'worktrees' and not (Path(d) / n).is_symlink() and n not in ('.git', 'node_modules', '.venv')]
+                if Path(d) == self.data:
+                    dirs[:] = [n for n in dirs if n not in self.cfg['task_skip'] and not n.startswith('.')]
+                for n in list(dirs):
+                    if NAME.search(n):
+                        if self.inspect('basetemp', dict(path=Path(d) / n)):
+                            dirs.remove(n)
+        except (CheckFailed, OSError) as e:
+            self.abandon('basetemp', 'directory_check_failed', e)
+        try:
+            for p in (self.home / 'Library/Developer/Xcode/DerivedData').iterdir():
+                if re.fullmatch(r'.+-[A-Za-z0-9]+', p.name) and (p / 'info.plist').is_file():
+                    self.inspect('derived_data', dict(path=p))
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            self.abandon('derived_data', 'directory_check_failed', e)
+        try:
+            if self.data:
+                self.scan_task_dirs()
+        except (CheckFailed, OSError, ValueError, TypeError) as e:
+            self.abandon('task_dir', 'usage_or_discovery_check_failed', e)
+
+    def prune(self, repo, common, trashed):
+        try:
+            mappings = {}
+            for entry in (common / 'worktrees').iterdir():
+                mappings['worktrees/' + entry.name] = str(Path((entry / 'gitdir').read_text().strip()).parent)
+            raw = self.run(['/usr/bin/git', '--git-dir', common, 'worktree', 'prune', '--dry-run', '-v']).strip()
+            proposed = set()
+            for line in raw.splitlines():
+                match = re.match(r'^Removing (worktrees/\S+):', line)
+                if not match or match[1] not in mappings:
+                    raise CheckFailed('prune_parse_failed')
+                proposed.add(mappings[match[1]])
+            extra, missing = proposed - trashed, trashed - proposed
+            # Registrations someone else left behind are pruned too when their directory is
+            # already gone from this disk (home or temp dir); anything else, e.g. an
+            # unmounted external volume, still blocks the prune.
+            stale_ok = all(absent(x) and (inside(x, self.home) or x.startswith(('/private/var/folders/', '/var/folders/')))
+                           for x in extra)
+            if missing or not stale_ok:
+                self.event('worktree', 'prune', 'skipped', 'warning', extra=sorted(extra), missing=sorted(missing))
+                return
+            self.run(['/usr/bin/git', '--git-dir', common, 'worktree', 'prune'])
+            self.event('worktree', 'prune', 'succeeded', repo=str(repo), stale=sorted(extra))
+        except (CheckFailed, OSError):
+            self.event('worktree', 'prune', 'failed', 'warning', repo=str(repo))
+
+    def space_report(self):
+        """Below low_space_gib free, notify with the biggest dirs and their growth since the last report."""
+        free = self.free_bytes() / 2**30
+        if free >= self.cfg['low_space_gib']:
+            return
+        data = self.data
+        roots = [p for p in sorted(data.iterdir()) if p.is_dir() and not p.is_symlink()] if data and data.is_dir() else []
+        temp = Path(self.run(['/usr/bin/getconf', 'DARWIN_USER_TEMP_DIR']).strip())
+        roots += [temp, self.home / '.colima', self.home / 'Library/Developer', self.home / 'Library/Caches',
+                  self.home / '.codex', self.home / '.claude']
+        # A root around data_dir would count the folders above twice
+        roots += [p for p in self.roots if not data or not inside(data, p.resolve())]
+        roots += [Path(p) for p in self.cfg['space_extra_roots']]
+        sizes = {}
+        for p in roots:
+            if p.exists() and str(p) not in sizes:
+                try:
+                    sizes[str(p)] = self.measure(p)
+                except (CheckFailed, ValueError, IndexError):
+                    continue
+        prev = {}
+        snapshot = self.state_dir / 'space-snapshot.json' if self.state_dir else None
+        if snapshot:
+            try:
+                prev = json.loads(snapshot.read_text()).get('sizes', {})
+            except (OSError, ValueError):
+                prev = {}
+            snapshot.write_text(json.dumps(dict(at=datetime.datetime.now().isoformat(timespec='seconds'), sizes=sizes)))
+        def label(path):
+            return '临时目录' if Path(path) == temp else Path(path).name
+        top = sorted(sizes.items(), key=lambda x: -x[1])[:4]
+        parts = []
+        for path, kb in top:
+            grow = '' if path not in prev else '，比上次%+.0f' % ((kb - prev[path]) / 1048576)
+            parts.append('%s %.0f GiB%s' % (label(path), kb / 1048576, grow))
+        self.event('space', 'report', 'low', 'warning', free_gib=round(free, 1),
+                   top={label(p): round(kb / 1048576, 1) for p, kb in top})
+        self.notify('磁盘只剩 %.0f GiB（低于 %d）。最大：%s。仍对不上账时，检查代码目录是否已从 Spotlight 索引排除'
+                    % (free, self.cfg['low_space_gib'], '；'.join(parts)))
+
+    def execute(self, dry_run=False):
+        started = time.monotonic()
+        for c in COMPONENTS:
+            self.event(c, 'run', 'started')
+        try:
+            self.snapshot()
+        except CheckFailed as e:
+            self.event('worktree', 'process_control', 'failed', 'error', reason=str(e))
+            self.notify('错误：进程检查阳性对照失败，未移动任何目录')
+            return 1
+        self.scan()
+        uses_activity = ('worktree', 'build_cache')
+        if not dry_run and any(c in uses_activity for c, item in self.candidates):
+            try:
+                self.activity()
+            except (CheckFailed, OSError, ValueError, TypeError) as e:
+                for comp in uses_activity:
+                    if any(c == comp for c, item in self.candidates):
+                        self.abandon(comp, 'activity_or_discovery_check_failed', e)
+        groups = {}
+        failures, moved, size = 0, 0, 0
+        for c, item in self.candidates:
+            p = item['path']
+            try:
+                size_output = self.run(['/usr/bin/du', '-sk', p]).split()
+                if len(size_output) < 2:
+                    raise CheckFailed('du_parse')
+                kb = int(size_output[0])
+                if kb < 0:
+                    raise ValueError('negative_size')
+                self.counts[c]['candidate_apparent_kib'] += kb
+                if dry_run:
+                    if c == 'task_dir':
+                        try:
+                            self.counts[c]['notes_planned'] += self.archive_notes(p, copy=False)
+                        except (CheckFailed, OSError) as e:
+                            self.event(c, 'archive', 'skipped', 'warning', path=str(p), reason=str(e) or type(e).__name__)
+                    continue
+                self.snapshot()
+                reason = self.reason(c, item)
+                if reason:
+                    self.event(c, 'recheck', 'skipped', path=str(p), reason=reason)
+                    continue
+                if c == 'task_dir':
+                    try:
+                        notes = self.archive_notes(p)
+                    except (CheckFailed, OSError) as e:
+                        self.event(c, 'archive', 'failed', 'warning', path=str(p), reason=str(e) or type(e).__name__)
+                        continue
+                    self.event(c, 'archive', 'succeeded', path=str(p), notes=notes)
+                try:
+                    self.trash(p)
+                    if p.exists() or p.is_symlink():
+                        raise CheckFailed('trash_path_remains')
+                except (CheckFailed, OSError):
+                    failures += 1
+                    self.counts[c]['trash_failed'] += 1
+                    self.event(c, 'trash', 'failed', 'warning', path=str(p))
+                    continue
+                moved += 1
+                size += kb
+                self.counts[c]['trashed'] += 1
+                self.counts[c]['trashed_apparent_kib'] += kb
+                self.event(c, 'trash', 'trashed', **{k: str(v) for k, v in item.items() if k != 'common'}, apparent_kib=kb)
+                if c == 'worktree':
+                    key = (item['repo'], item['common'])
+                    groups.setdefault(key, set()).add(str(p))
+            except (CheckFailed, OSError, ValueError, IndexError):
+                self.event(c, 'recheck', 'skipped', path=str(p), reason='check_failed')
+        try:
+            self.docker_cleanup(dry_run)
+        except Exception as e:
+            self.event('docker', 'run', 'failed', 'warning', reason='unexpected_' + type(e).__name__)
+        if not dry_run:
+            for (repo, common), paths in groups.items():
+                self.prune(repo, common, paths)
+            if failures > 0 and moved == 0:
+                self.event('worktree', 'run', 'failed', 'error', reason='no_candidates_moved')
+                self.notify('错误：trash 全部失败；失败 %d 项' % failures)
+            elif moved or failures:
+                self.notify('已移入废纸篓 %d 项，表面大小 %.2f GiB；清空废纸篓后才释放。失败 %d 项' % (moved, size / 1048576, failures))
+            try:
+                self.space_report()
+            except Exception as e:
+                self.event('space', 'report', 'failed', 'warning', reason=type(e).__name__)
+        for c in COMPONENTS:
+            self.event(c, 'run', 'succeeded', duration_seconds=round(time.monotonic() - started, 3), dry_run=dry_run,
+                       counts=dict(self.counts[c]), skip_reasons=dict(self.reasons[c]), size_basis='apparent_du_sk')
+        return 0
+
+
+def run_logged(config, dry_run, log, state_dir=None):
+    cleaner = Cleaner(config=config, log=log, state_dir=state_dir)
+    try:
+        code = cleaner.execute(dry_run)
+    except Exception as e:
+        cleaner.event('worktree', 'run', 'failed', 'error', reason='unexpected_' + type(e).__name__)
+        cleaner.notify('错误：每日清理意外中止，请查看结构化日志')
+        return 1
+    print(json.dumps(dict(counts=cleaner.counts, skip_reasons=cleaner.reasons, log=log.name), ensure_ascii=False))
     return code
 
 
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
+                                     allow_abbrev=False)
+    parser.add_argument('--config', metavar='FILE.json', help='settings that replace the defaults in CONFIG')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--run', action='store_true', help='really clean up')
+    mode.add_argument('--dry-run', action='store_true', help='only report (the default)')
+    args = parser.parse_args(argv)
+    try:
+        config = load_config(args.config) if args.config is not None else make_config()
+    except ConfigError as e:
+        print('config error: %s' % e, file=sys.stderr)
+        if args.run:
+            Cleaner().notify('错误：每日清理的配置有误，未清理任何东西')
+        return 2
+    if not args.run:
+        # A real open file, because snapshot() proves lsof works by finding it; away from the real log and lock
+        with tempfile.NamedTemporaryFile('a', prefix='disk-daily-cleanup-dry-run-', suffix='.jsonl', delete=False,
+                                         encoding='utf-8') as log:
+            return run_logged(config, True, log)
+    logs = Path(config['log_dir'])
+    logs.mkdir(parents=True, exist_ok=True)
+    with (logs / 'cleanup.lock').open('a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return 0
+        with (logs / (datetime.date.today().isoformat() + '.jsonl')).open('a', encoding='utf-8') as log:
+            return run_logged(config, False, log, logs)
+
+
 if __name__ == '__main__':
-    sys.exit(main())
+    try:
+        exit_code = main()
+    except Exception:
+        # Log creation/locking can itself fail (for example on a full disk).
+        Cleaner().notify('错误：每日清理无法启动或写入日志，未完成清理')
+        exit_code = 1
+    sys.exit(exit_code)

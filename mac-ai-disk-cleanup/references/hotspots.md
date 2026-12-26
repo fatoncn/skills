@@ -13,7 +13,9 @@
 | 模拟器运行时 | `xcrun simctl runtime list` | 要重新下载 | 在 Xcode 设置里删不用的版本 |
 | Docker / Colima 等虚拟机 | `~/.colima`、`~/.orbstack`、`~/Library/Containers/com.docker.docker` | 见下文 | 见下文 |
 | 包管理器缓存 | `~/Library/Caches`、`~/.npm`、`~/Library/pnpm/store`、`~/.cache/uv`、`~/.gradle` | 重新下载 | 用工具自带的清理命令 |
-| agent 会话记录 | `~/.claude/projects`、`~/.codex/sessions` | **找不回**，也没法恢复会话 | 只报大小，由用户决定 |
+| Orca 托管的 worktree | `~/orca/workspaces` | 同上，但 Orca 自己有登记 | 先看 `orca workspace cleanup rules`，见下文 |
+| agent 会话记录 | `~/.claude/projects`、`~/.codex/sessions`、`~/Library/Application Support/orca/agy-sessions` | **找不回**，也没法恢复会话 | 只报大小，由用户决定 |
+| 多 agent 工具和 IDE 的本地索引 | `~/Library/Application Support/orca/ai-vault`、`DerivedData/*/Index.noindex` | 看是哪一种，见下文 | 见下文 |
 | 没有轮转的日志 | 自动化脚本、`~/Library/Logs`、LaunchAgent 的输出文件 | 找不回 | 先确认写日志的进程已停，再移走；同时补上轮转 |
 | 应用更新包 | `~/Library/Caches/*/org.sparkle-project.Sparkle`、`~/Library/Application Support/*` 里的更新目录 | 重新下载 | 退出应用后移走 |
 | Spotlight 索引 | `/System/Volumes/Data/.Spotlight-V100` | 自动重建，期间搜索不全 | 见下文 |
@@ -27,9 +29,34 @@
 - 列出的缓存大小会高估，因为各层互相共享。以 prune 自己报告的数字为准。
 - 虚拟机的磁盘文件不会随 prune 自动变小，还要在虚拟机里做一次 trim，例如 `colima ssh -- sudo fstrim -av`。用 `du -k <磁盘文件>` 对比前后，不要看 `ls -l` 的大小，那是上限。
 
+## Orca
+
+- `~/orca/workspaces` 里是 Orca 建的 worktree。先看 `orca workspace cleanup rules`（自动清理规则）和 `orca workspace cleanup preview`（现在会删哪些、其余为什么留），能用规则解决就不另写脚本。
+- 要删单个用 `orca worktree rm --worktree path:<路径>`，它会检查未提交的改动并停掉里面的会话。不要直接移走还在用的目录，也不要顺手加 `--force`。
+- `agy-sessions` 是 Orca 里反重力的会话记录，删了找不回。它同时是判断 worktree 还在不在用的依据，`worktree_check.py` 和 `daily_cleanup.py` 都会读。
+
+## 多 agent 工具和 IDE 的本地索引
+
+对账时先认出它们，再分清是哪一种：
+
+- **能重建的索引**：Xcode 的 `~/Library/Developer/Xcode/DerivedData/*/Index.noindex`。随所在的 DerivedData 一起清，下次打开工程会重建。
+- **不能盲删的状态库**：和会话数据放在一起的 SQLite 库。例如 Orca 的 `ai-vault/session-search.sqlite` 是会话全文检索库，会话多了能到几百 MB。没确认能不能重建之前只报大小，不删；应用开着时更不能动，也不要只删 `.sqlite` 旁边的 `-wal`、`-shm`。
+- 分不清属于哪一种，按状态库处理。
+
 ## Spotlight 索引
 
-成千上万个 worktree 会让索引涨到几十 GB，且普通用户看不到，表现为"对不上账"。`sudo du -sh /System/Volumes/Data/.Spotlight-V100` 能确认。处理：在系统设置的 Spotlight 搜索隐私里排除代码目录，再由用户运行 `sudo mdutil -E /System/Volumes/Data` 重建。只重建不排除，很快又会涨回来。
+成千上万个 worktree 会让索引涨到几十 GB，且普通用户看不到，表现为"对不上账"。
+
+先查有没有在索引代码目录，不用 `sudo`：
+
+```bash
+mdfind -onlyin ~/code -count 'kMDItemFSName == "package.json"'
+```
+
+- 大于 0：正在被索引。每个放代码或 worktree 的根目录各查一次，包括新增的，例如 `~/orca/workspaces`。
+- 等于 0：换一个确实存在的文件名再查，并对一个没排除的目录跑同样的命令，确认能查到东西。以点开头的隐藏目录本来就查不到，要查它外面的根目录。
+
+`sudo du -sh /System/Volumes/Data/.Spotlight-V100` 能看到索引的实际大小，由用户运行。处理：在系统设置的 Spotlight 搜索隐私里排除代码目录，再由用户运行 `sudo mdutil -E /System/Volumes/Data` 重建。只重建不排除，很快又会涨回来。
 
 ## 和 df 对不上时
 

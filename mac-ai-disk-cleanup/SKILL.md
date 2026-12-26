@@ -28,6 +28,14 @@ python3 scripts/disk_usage.py --children ~ ~/Library   # 按真实占用排序
 
 `disk_usage.py` 给三个数：`apparent` 是 `du` 看到的；`private` 是这个目录独占的；`freed` 是把列出的这些一起删掉能腾出的。**给用户报 `freed`，不报 `apparent`**。整批的 `freed` 通常大于逐项相加，因为互相共享的数据要一起删才会释放。家目录很大时按子目录分几条命令并行跑。
 
+**先查 Spotlight 有没有在索引代码目录**，这是常见的大坑：成批的 worktree 会让索引涨到几十 GB，而且普通用户看不到。不用 `sudo`：
+
+```bash
+mdfind -onlyin ~/code -count 'kMDItemFSName == "package.json"'    # 每个放代码或 worktree 的根目录都跑一次
+```
+
+大于 0 就是正在被索引，先让用户在系统设置里排除。每新增一个放 worktree 的根目录（例如 `~/orca/workspaces`），先排除再开始用。返回 0 时怎么确认、怎么处理，见 [references/hotspots.md](references/hotspots.md) 的「Spotlight 索引」。
+
 各块加起来要能和 `df` 对上。差额照实说是"没能归因的部分"，不要硬塞进某一类；常见去处见 [references/hotspots.md](references/hotspots.md)。
 
 ### 2. 找热点
@@ -39,6 +47,8 @@ git worktree 用脚本判断：
 ```bash
 python3 scripts/worktree_check.py --size ~/code ~/work    # 换成所有放代码的目录
 ```
+
+Orca 管理的 worktree 先看 `orca workspace cleanup rules` 和 `orca workspace cleanup preview`，用 `orca worktree rm` 删，不要绕过它直接移走目录。
 
 结论分三档：`remove`（删了不丢东西）、`deps-only`（有未完成的工作，只能清可重装的依赖）、`keep`。它会列出每个目录的**全部**拦截原因。如果某个原因拦下了大多数目录，先弄清是真有东西要保护，还是规则误判，再决定是否用 `--regenerable` 放行项目里能重新生成的文件。
 
@@ -65,7 +75,7 @@ python3 scripts/worktree_check.py --size ~/code ~/work    # 换成所有放代�
 
 先问能否从源头减少：agent 用完就删 worktree、测试把临时文件写到系统临时目录、测试进程退出时关掉自己启动的服务。
 
-仍需要定期清理时，读 [references/daily-cleanup.md](references/daily-cleanup.md)，按用户的机器改 [references/daily_cleanup.py](references/daily_cleanup.py)。它默认只记录不动手；先空跑、独立核对，用户同意后再真跑。
+仍需要定期清理时，读 [references/daily-cleanup.md](references/daily-cleanup.md)，给用户的机器写一份 JSON 配置，用 `--config` 传给 [references/daily_cleanup.py](references/daily_cleanup.py)，脚本本身不改。它默认只空跑，加 `--run` 才动手；先空跑、独立核对，用户同意后再真跑。
 
 ## 踩过的坑
 

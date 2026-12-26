@@ -1,4 +1,5 @@
 """python3 -m unittest discover -s tests   (macOS, needs git; works only in its own temp folder)"""
+import json
 import os
 import subprocess
 import sys
@@ -131,43 +132,68 @@ class Worktrees(Base):
         (self.root / 'other/node_modules').symlink_to(self.wt / 'node_modules')
         self.assertEqual(self.row(), ('keep', ['dependencies_borrowed']))
 
-    def job(self, moved, **k):
+    def job(self, moved):
         def trash(p):
             moved.append(str(p))
             os.rename(str(p), str(self.tmp / ('trashed%d' % len(moved))))
-        return daily_cleanup.Cleanup(dict(worktree_roots=[str(self.root)], stale_children={str(self.tmp / 'stale'): 14},
-                                          log_dir=str(self.tmp / 'logs'), low_space_gib=0),
-                                     trash=trash, usage=lambda: NoUsage(roots=[self.root]), **k)
+        for n in ('.claude/projects', '.codex/sessions'):
+            (self.tmp / n).mkdir(parents=True, exist_ok=True)
+        log = (self.tmp / 'log.jsonl').open('a')
+        self.addCleanup(log.close)
+        # The clock is moved on because real ages cannot be faked: git's folder for the worktree was born just now
+        return daily_cleanup.Cleaner(home=self.tmp, now=time.time() + 10 * 86400, trash=trash, notify=lambda text: None, log=log,
+                                     config=dict(worktree_roots=['~/code'], low_space_gib=0))
 
     def test_daily_job(self):
-        for n in ('old', 'new', 'repo'):
-            (self.tmp / 'stale' / n).mkdir(parents=True)
-            (self.tmp / 'stale' / n / 'f').write_text('x')
-        (self.tmp / 'stale/repo/.git').mkdir()
-        self.age(self.tmp / 'stale/old'), self.age(self.tmp / 'stale/repo')
         moved = []
+        self.assertEqual(self.job(moved).execute(True), 0)
+        self.assertEqual(moved, [])
         self.assertEqual(self.job(moved).execute(), 0)
-        self.assertEqual(moved, [])  # dry run is the default
-        self.assertEqual(self.job(moved, dry_run=False).execute(), 0)
-        self.assertEqual(moved, [str(self.wt), str(self.tmp / 'stale/old')])
+        self.assertEqual(moved, [str(self.wt)])
 
     def test_daily_job_moves_only_dependencies_of_unfinished_work(self):
         self.git(self.wt, 'commit', '--allow-empty', '-m', 'two')
         moved = []
-        self.job(moved, dry_run=False).execute()
+        self.assertEqual(self.job(moved).execute(), 0)
         self.assertEqual(moved, [str(self.wt / 'node_modules')])
 
     def test_daily_job_moves_nothing_when_usage_is_unknown(self):
-        moved = []
-        job = self.job(moved, dry_run=False)
+        moved, notices = [], []
+        job = self.job(moved)
+        job.notify = notices.append
 
         def broken():
             raise wc.CheckFailed('lsof')
-        job.new_usage = broken
-        daily_cleanup.notify, saved = lambda m: None, daily_cleanup.notify
-        self.addCleanup(setattr, daily_cleanup, 'notify', saved)
+        job.snapshot = broken
         self.assertEqual(job.execute(), 1)
-        self.assertEqual(moved, [])
+        self.assertEqual((moved, len(notices)), ([], 1))
+
+    def test_missing_root_is_skipped_broken_one_is_not(self):
+        gone = self.tmp / 'gone'
+        usage = NoUsage(roots=[gone, self.root])
+        self.assertEqual([r['verdict'] for r in wc.check([gone, self.root], usage=usage)], ['remove'])
+        self.assertEqual((wc.find_worktrees([gone]), wc.Usage.dependency_links([gone])), ({}, []))
+        gone.symlink_to(self.tmp / 'nowhere')
+        for call in (lambda: wc.check([gone], usage=usage), lambda: wc.find_worktrees([gone]),
+                     lambda: wc.Usage.dependency_links([gone])):
+            self.assertRaises(wc.CheckFailed, call)
+        gone.unlink()
+        gone.mkdir()
+        gone.chmod(0)
+        self.addCleanup(gone.chmod, 0o700)
+        self.assertRaises(wc.CheckFailed, wc.find_worktrees, [gone])
+
+    def test_unreadable_folder_is_not_taken_for_no_links_or_no_sessions(self):
+        for closed, call in ((self.root / 'other/closed', lambda: wc.Usage.dependency_links([self.root])),
+                             (self.tmp / '.claude/projects/closed', lambda: usage.agents(48))):
+            with self.subTest(closed=closed):
+                usage = NoUsage()
+                usage.home = self.tmp
+                closed.mkdir(parents=True)
+                call()
+                closed.chmod(0)
+                self.addCleanup(closed.chmod, 0o700)
+                self.assertRaises(wc.CheckFailed, call)
 
 
 class LiveUsage(Base):
@@ -184,6 +210,35 @@ class LiveUsage(Base):
         u = wc.Usage([self.tmp], home=self.tmp)
         self.assertTrue(u.busy(str(held)))
         self.assertEqual(u.agent_cwds, {'/x/new'})
+
+    def test_sees_folders_named_in_recent_orca_agy_tool_calls(self):
+        log = self.tmp / 'Library/Application Support/orca/agy-sessions/a/brain/b/.system_generated/logs/transcript_full.jsonl'
+        log.parent.mkdir(parents=True)
+        now = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+
+        def row(when, **args):
+            return json.dumps(dict(created_at=when, content='/x/output', tool_calls=[dict(name='n', args=args)])) + '\n'
+        log.write_text(row('2020-01-01T00:00:00Z', Path='/x/old') + row(now, Path='/x/new/f') + row(now, CommandLine='cd /x/wt && ls'))
+        u = NoUsage()
+        u.home = self.tmp
+        u.agent_cwds = u.agents(48)
+        self.assertTrue(u.agent('/x/new') and u.agent('/x/wt'))
+        self.assertFalse(u.agent('/x/old') or u.agent('/x/output'))
+
+    def test_orca_agy_path_is_one_path_whatever_it_contains(self):
+        logs = self.tmp / 'Library/Application Support/orca/agy-sessions/a/brain/b/.system_generated/logs'
+        logs.mkdir(parents=True)
+        now = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+        u = NoUsage()
+        u.home = self.tmp
+        for folder in ('/x/my work (v2), a=b', '/x/工作 树'):
+            for name, wrap in (('transcript.jsonl', json.dumps), ('transcript_full.jsonl', str)):
+                with self.subTest(folder=folder, name=name):
+                    (logs / name).write_text(json.dumps(dict(created_at=now, tool_calls=[dict(args=dict(Path=wrap(folder + '/a b.py')))])))
+                    u.agent_cwds = u.agents(48)
+                    self.assertTrue(u.agent(folder))
+                    self.assertFalse(u.agent('/x/my') or u.agent('/x/工作'))
+            (logs / 'transcript_full.jsonl').unlink()
 
 
 if __name__ == '__main__':
