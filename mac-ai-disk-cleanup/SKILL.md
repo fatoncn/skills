@@ -75,7 +75,9 @@ Orca 管理的 worktree 先看 `orca workspace cleanup rules` 和 `orca workspac
 
 先问能否从源头减少：agent 用完就删 worktree、测试把临时文件写到系统临时目录、测试进程退出时关掉自己启动的服务。
 
-仍需要定期清理时，读 [references/daily-cleanup.md](references/daily-cleanup.md)，给用户的机器写一份 JSON 配置，用 `--config` 传给 [references/daily_cleanup.py](references/daily_cleanup.py)，脚本本身不改。它默认只空跑，加 `--run` 才动手；先空跑、独立核对，用户同意后再真跑。
+仍需要定期清理时，读 [references/daily-cleanup.md](references/daily-cleanup.md)，给用户的机器写一份 JSON 配置 `~/.config/mac-ai-disk-cleanup/config.json`，[references/daily_cleanup.py](references/daily_cleanup.py) 会自动读，脚本本身不改。它默认只空跑，加 `--run` 才动手；先空跑、独立核对，用户同意后再真跑。
+
+安装每日任务、换了电脑、代码目录或 skill 搬了家，都用同一条命令：`daily_cleanup.py --repair` 只读预览，给用户看过再 `--repair --run` 写入。`data_dir` 不会自动改，要由用户指定。
 
 ## 踩过的坑
 

@@ -4,6 +4,9 @@ import io
 import json
 import os
 from pathlib import Path
+import plistlib
+import shutil
+import subprocess
 import tempfile
 import time
 import unittest
@@ -1535,6 +1538,616 @@ class CleanupTests(unittest.TestCase):
         self.assertIn('Spotlight', self.notices[-1])
         self.assertIn('other 90 GiB', self.notices[-1])
         self.assertNotIn('code 500', self.notices[-1])  # it holds data_dir, whose folders are listed one by one
+
+
+    # Folders that were deleted or moved
+
+    def scan_reasons(self):
+        self.c.events, self.c.candidates = [], []
+        self.c.run = lambda args: str(self.home / 'temp') if args[0] == '/usr/bin/getconf' else m.command(args)
+        self.c.scan()
+        return {e['component']: (e['level'], e['reason'], e.get('path')) for e in self.c.events
+                if e['operation'] == 'scan' and e['component'] in ('basetemp', 'task_dir')}
+
+    def test_deleted_data_dir_is_skipped_quietly(self):
+        data = self.home / 'code/data'
+        data.rmdir()
+        why = ('warning', 'data_dir_missing', str(data))
+        self.assertEqual(self.scan_reasons(), dict(basetemp=why, task_dir=why))
+        self.assertEqual([e for e in self.c.events if e['operation'] == 'discover'], [])
+        self.assertEqual(self.notices, [])
+
+    def test_data_dir_that_is_there_but_unusable_fails_closed(self):
+        data = self.home / 'code/data'
+        why = ('warning', 'directory_check_failed', None)
+        data.rmdir()
+        data.symlink_to(self.home / 'nowhere')
+        c = m.Cleaner(home=self.home, now=self.now, config=CONFIG, log=self.log, notify=self.notices.append)
+        self.c = c  # built while the link is broken, as in a real run
+        self.assertEqual(self.scan_reasons(), dict(basetemp=why, task_dir=why))
+        data.unlink()
+        data.write_text('a file')
+        self.assertEqual(self.scan_reasons(), dict(basetemp=why, task_dir=why))
+        data.unlink()
+        data.mkdir()
+        data.chmod(0)
+        self.addCleanup(data.chmod, 0o700)
+        self.assertEqual(self.scan_reasons(), dict(basetemp=why, task_dir=why))
+
+    def roots_fixture(self, *names):
+        self.c.state_dir = self.home / 'state'
+        self.c.state_dir.mkdir(exist_ok=True)
+        self.c.roots = [self.home / n for n in names]
+        return self.c.state_dir / 'missing-roots.json'
+
+    def test_missing_code_roots_notify_once_per_set(self):
+        state = self.roots_fixture('gone-b', 'gone-a')
+        for _ in range(3):
+            self.c.roots_report()
+        self.assertEqual(len(self.notices), 1)
+        self.assertIn('daily_cleanup.py --repair --run', self.notices[0])
+        self.assertEqual(json.loads(state.read_text()), [str(self.home / 'gone-a'), str(self.home / 'gone-b')])
+        self.c.roots.reverse()  # the same set in another order
+        self.c.roots_report()
+        self.assertEqual(len(self.notices), 1)
+        self.c.roots.append(self.home / 'gone-c')
+        self.c.roots_report()
+        self.assertEqual(len(self.notices), 2)
+
+    def test_one_remaining_code_root_is_silent_and_resets_the_notice(self):
+        state = self.roots_fixture('gone', 'code')
+        state.write_text(json.dumps([str(self.home / 'gone')]))
+        self.c.roots_report()
+        self.assertEqual((self.notices, state.exists()), ([], False))
+        self.c.roots = [self.home / 'gone']
+        self.c.roots_report()
+        self.assertEqual(len(self.notices), 1)
+
+    def test_missing_code_roots_no_notice_without_roots_state_or_a_saved_state(self):
+        self.roots_fixture()
+        self.c.roots_report()
+        self.roots_fixture('gone').mkdir()  # cannot be written, so it would come back every day
+        with self.assertRaises(OSError):
+            self.c.roots_report()
+        self.c.state_dir = None
+        self.c.roots_report()
+        self.assertEqual(self.notices, [])
+
+    def test_missing_code_roots_only_reported_by_a_real_run(self):
+        state = self.roots_fixture('gone')
+        with patch.object(self.c, 'snapshot'), patch.object(self.c, 'scan'), patch.object(self.c, 'docker_cleanup'):
+            self.assertEqual(self.c.execute(True), 0)
+            self.assertEqual((self.notices, state.exists()), ([], False))
+            for _ in range(2):
+                self.assertEqual(self.c.execute(False), 0)
+        self.assertEqual((len(self.notices), state.exists()), (1, True))
+
+    def test_log_dir_in_a_code_or_task_folder_that_is_gone(self):
+        usual = self.home / 'Library/Logs/disk-daily-cleanup'
+        gone = dict(worktree_roots=['~/gone'], log_dir='~/gone/data/logs')
+        for _ in range(2):
+            code, out, notices = self.cli('--run', **gone)
+            self.assertEqual((code, Path(json.loads(out)['log']).parent), (0, usual))
+            self.assertFalse((self.home / 'gone').exists())
+            self.assertEqual(len(notices), 0 if _ else 1)
+        self.assertTrue((usual / 'missing-roots.json').exists())
+        (self.home / 'gone').mkdir()  # back again: the usual place, and the next loss is reported again
+        code, out, notices = self.cli('--run', **gone)
+        self.assertEqual((Path(json.loads(out)['log']).parent, notices), (self.home / 'gone/data/logs', []))
+        self.assertFalse((usual / 'missing-roots.json').exists())
+        code, out, notices = self.cli('--run', worktree_roots=['~/code'], data_dir='~/code/tasks', log_dir='~/code/tasks/logs')
+        self.assertEqual((Path(json.loads(out)['log']).parent, notices), (usual, []))
+        self.assertFalse((self.home / 'code/tasks').exists())
+
+    def test_failed_command_keeps_its_output(self):
+        with self.assertRaises(m.CheckFailed) as failed:
+            m.command(['/bin/sh', '-c', 'echo out; echo why >&2; exit 3'])
+        self.assertEqual((str(failed.exception), failed.exception.output), ('command_failed:/bin/sh', 'why'))
+
+
+class RepairTests(unittest.TestCase):
+    """Default config, --repair and run.sh, in a temporary home. No command reaches the real launchctl or osascript."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.home = Path(temp.name).resolve()
+        self.config = self.home / '.config/mac-ai-disk-cleanup/config.json'
+        self.runner = self.config.with_name('run.sh')
+        self.link = self.config.with_name('daily_cleanup.py')
+        self.agents = self.home / 'Library/LaunchAgents'
+        self.script = self.skill('skills')
+        self.calls, self.fail = [], {'bootout': 1}
+        for p in (patch.dict(os.environ, HOME=str(self.home)), patch.object(m, '__file__', str(self.script)),
+                  patch.object(m, 'command', self.command), patch.object(m.time, 'sleep')):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def command(self, args, timeout=90):
+        args = [str(a) for a in args]
+        self.calls.append(args)
+        self.assertIn(args[0], ('/usr/bin/plutil', '/bin/launchctl'))
+        if self.fail.get(args[1], 0) > 0:
+            self.fail[args[1]] -= 1
+            error = m.CheckFailed('command_failed:' + args[0])
+            error.output = 'why it failed'
+            raise error
+        if args[0] == '/usr/bin/plutil':
+            subprocess.run(args, check=True, stdout=subprocess.DEVNULL)  # only reads the temporary file
+        return ''
+
+    def skill(self, folder):
+        """A stand-in for the cleanup script that says where it is and what it was given"""
+        p = self.home / folder / 'mac-ai-disk-cleanup/references/daily_cleanup.py'
+        p.parent.mkdir(parents=True)
+        p.write_text('import sys\nprint(__file__, *sys.argv[1:])\n')
+        return p
+
+    def checkout(self, rel, session='.claude/projects'):
+        """A main checkout that an agent session worked in"""
+        p = self.home / rel
+        (p / '.git').mkdir(parents=True)
+        self.cwd(p / 'src', session)
+        return p
+
+    def cwd(self, path, session='.claude/projects', days_ago=0):
+        folder = self.home / session
+        folder.mkdir(parents=True, exist_ok=True)
+        f = folder / ('%d.jsonl' % len(list(folder.iterdir())))
+        f.write_text(json.dumps({'cwd': str(path)}, ensure_ascii=False) + '\n')
+        os.utime(f, (time.time() - days_ago * 86400,) * 2)
+
+    def write_config(self, path=None, **settings):
+        path = path or self.config
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(settings))
+
+    def job(self, name, label, *args, **more):
+        self.agents.mkdir(parents=True, exist_ok=True)
+        (self.agents / name).write_bytes(plistlib.dumps(dict(more, Label=label, ProgramArguments=list(args))))
+        return self.agents / name
+
+    def tree(self):
+        return {str(p): (os.lstat(p).st_mtime_ns, os.lstat(p).st_mode, None if p.is_dir() else os.readlink(p) if p.is_symlink() else p.read_bytes())
+                for p in self.home.rglob('*') if p.exists() or p.is_symlink()}
+
+    def cli(self, *args):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = m.main(['--repair'] + list(args))
+        self.err = err.getvalue()
+        return code, json.loads(out.getvalue()) if out.getvalue() else None
+
+    def plist(self, name='local.mac-ai-disk-cleanup.plist'):
+        return plistlib.loads((self.agents / name).read_bytes())
+
+    def test_default_config_is_found(self):
+        self.assertEqual(m.load_default_config(), m.make_config(home=self.home))
+        self.write_config(worktree_roots=['~/work'])
+        self.assertEqual(m.load_default_config()['worktree_roots'], [str(self.home / 'work')])
+        with patch.object(m, 'run_logged', return_value=0) as run:
+            self.assertEqual(m.main([]), 0)
+        self.addCleanup(os.unlink, run.call_args[0][2].name)
+        self.assertEqual(run.call_args[0][0]['worktree_roots'], [str(self.home / 'work')])
+
+    def test_unusable_default_config_stops(self):
+        def broken():
+            with patch.object(m.Cleaner, 'notification') as notice, contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(m.main([]), 2)
+                notice.assert_not_called()
+                self.assertEqual(m.main(['--run']), 2)
+                notice.assert_called_once()
+        self.write_config()
+        self.config.write_text('{broken')
+        broken()
+        self.config.chmod(0)
+        broken()
+        self.config.unlink()
+        self.config.symlink_to(self.home / 'nowhere')
+        broken()
+        self.config.unlink()
+        self.config.parent.rmdir()
+        self.config.parent.write_text('a file')
+        broken()
+
+    def test_docker_and_colima_are_looked_up_unless_configured(self):
+        tools = self.home / 'tools'
+        tools.mkdir()
+        for name in ('docker', 'colima'):
+            (tools / name).write_text('')
+            (tools / name).chmod(0o755)
+        with patch.dict(os.environ, PATH=str(tools)):
+            cfg = m.make_config(dict(colima_bin='/x/colima'), self.home)
+            self.assertEqual((cfg['docker_bin'], cfg['colima_bin']), (str(tools / 'docker'), '/x/colima'))
+            with self.assertRaises(m.ConfigError):
+                m.make_config(dict(docker_bin='docker'), self.home)
+        with patch.dict(os.environ, PATH=':relative'), patch.object(m.shutil, 'which', return_value=None) as which:
+            cfg = m.make_config(home=self.home)
+            self.assertEqual([c[1]['path'] for c in which.call_args_list], ['/opt/homebrew/bin:/usr/local/bin'] * 2)
+        self.assertEqual((cfg['docker_bin'], cfg['colima_bin']), ('/opt/homebrew/bin/docker', '/opt/homebrew/bin/colima'))
+
+    def test_preview_changes_nothing(self):
+        self.checkout('new/repo')
+        self.write_config(worktree_roots=['~/gone'], data_dir='~/tasks')
+        self.job('x.plist', 'x', '/old/disk-daily-cleanup.py', '--run')
+        before = self.tree()
+        for args in ((), ('--dry-run',)):
+            code, plan = self.cli(*args)
+            self.assertEqual((code, plan['applied'], plan['action'], plan['label']), (0, False, 'update_config', 'x'))
+            self.assertEqual((plan['worktree_roots_before'], plan['worktree_roots_after']), (['~/gone'], ['~/new']))
+            self.assertEqual(plan['missing_data_dir'], str(self.home / 'tasks'))
+            self.assertEqual((plan['config_path'], plan['runner_path'], plan['plist_path']),
+                             (str(self.config), str(self.runner), str(self.agents / 'x.plist')))
+        self.assertEqual((self.tree(), self.calls), (before, []))
+
+    def test_new_mac_without_sessions(self):
+        self.assertEqual(self.cli()[1]['worktree_roots_after'], ['~/code'])
+        (self.home / 'projects').mkdir()
+        self.assertEqual(self.cli()[1]['worktree_roots_after'], ['~/projects'])
+        (self.home / 'Developer').mkdir()
+        self.assertEqual(self.cli()[1]['worktree_roots_after'], ['~/Developer'])
+        self.assertFalse(self.config.parent.exists())
+
+    def test_new_mac_install(self):
+        self.checkout('work/app')
+        code, plan = self.cli('--run')
+        self.assertEqual((code, plan['applied'], plan['action'], plan['warnings']), (0, True, 'create_config', []))
+        self.assertEqual(json.loads(self.config.read_text()), dict(worktree_roots=['~/work']))
+        self.assertEqual([p.stat().st_mode & 0o777 for p in (self.config.parent, self.config, self.runner)], [0o700, 0o600, 0o700])
+        self.assertEqual(os.readlink(self.link), str(self.script))
+        logs = self.home / 'Library/Logs/disk-daily-cleanup'
+        self.assertTrue(logs.is_dir())
+        self.assertEqual(self.plist(), dict(
+            Label='local.mac-ai-disk-cleanup', RunAtLoad=False,
+            ProgramArguments=['/bin/sh', str(self.runner), '--run', '--config', str(self.config)],
+            EnvironmentVariables=dict(HOME=str(self.home), PATH='/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin'),
+            StartCalendarInterval=dict(Hour=4, Minute=0),
+            StandardOutPath=str(logs / 'launchd.stdout.log'), StandardErrorPath=str(logs / 'launchd.stderr.log')))
+        domain = 'gui/%d' % os.getuid()
+        self.assertEqual([c[:2] for c in self.calls[:1]], [['/usr/bin/plutil', '-lint']])
+        self.assertEqual(self.calls[1:], [['/bin/launchctl', 'bootout', domain + '/local.mac-ai-disk-cleanup'],
+                                          ['/bin/launchctl', 'bootstrap', domain, plan['plist_path']]])
+        before = self.tree()
+        code, plan = self.cli('--run')  # again: the same job, and the config is left alone
+        self.assertEqual((code, plan['action'], len(list(self.agents.iterdir()))), (0, 'keep_config', 1))
+        self.assertEqual(before[str(self.config)], self.tree()[str(self.config)])
+
+    def test_discovered_roots(self):
+        self.checkout('code/a')
+        self.checkout('code/deep/b', '.codex/sessions')  # already covered by ~/code
+        self.checkout('work/team/c', '.codex/archived_sessions')
+        self.checkout('single')
+        self.checkout('orca/workspaces/x/main')
+        self.checkout('Library/tool/repo')
+        self.checkout('.hidden/tool/repo')
+        self.checkout('.Trash/old/repo')
+        linked = self.home / 'linked/feature'
+        linked.mkdir(parents=True)
+        (linked / '.git').write_text('gitdir: /x')
+        self.cwd(linked)
+        (self.home / 'stale/repo/.git').mkdir(parents=True)
+        self.cwd(self.home / 'stale/repo', days_ago=40)
+        agy = self.home / wc.AGY_SESSIONS / 'a/.system_generated/logs/transcript_full.jsonl'
+        agy.parent.mkdir(parents=True)
+        (self.home / 'agy/repo/.git').mkdir(parents=True)
+        agy.write_text(json.dumps(dict(tool_calls=[dict(args=dict(Path=str(self.home / 'agy/repo/f')))])) + '\n')
+        for odd in (self.home, '/', self.home.parent, '/x\0y', str(self.home) + '/' + 'n' * 3000, self.home / 'code/gone'):
+            self.cwd(odd)
+        (self.home / '.git').mkdir()  # dotfiles kept in git
+        self.assertEqual(self.cli()[1]['discovered_roots'], ['~/agy', '~/code', '~/single', '~/work/team'])
+
+    def test_unreadable_sessions_stop_the_repair(self):
+        self.checkout('code/a')
+        (self.home / '.codex').mkdir()
+        (self.home / '.codex/sessions').symlink_to(self.home / 'nowhere')
+        self.assertEqual(self.cli('--run'), (1, None))
+        self.assertFalse(self.config.exists())
+
+    def test_moved_roots_are_replaced_and_everything_else_is_kept(self):
+        self.checkout('new/repo')
+        self.checkout('kept/repo')
+        self.write_config(low_space_gib=80, worktree_roots=['~/kept', '~/gone'], data_dir='~/tasks', docker=False)
+        code, plan = self.cli('--run')
+        self.assertEqual((code, plan['missing_data_dir']), (0, str(self.home / 'tasks')))
+        self.assertEqual(json.loads(self.config.read_text()),
+                         dict(low_space_gib=80, worktree_roots=['~/kept', '~/new'], data_dir='~/tasks', docker=False))
+        self.assertEqual(self.config.stat().st_mode & 0o777, 0o600)
+        self.assertFalse((self.home / 'tasks').exists())
+
+    def test_roots_that_all_exist_are_left_alone(self):
+        self.checkout('new/repo')
+        (self.home / 'code').mkdir()
+        self.write_config(worktree_roots=['~/code'])
+        plan = self.cli()[1]
+        self.assertEqual((plan['action'], plan['worktree_roots_after'], plan['discovered_roots']), ('keep_config', ['~/code'], ['~/new']))
+
+    def test_no_replacement_found(self):
+        self.write_config(worktree_roots=['~/gone'])
+        before = self.config.read_bytes()
+        code, plan = self.cli('--run')
+        self.assertEqual((code, plan['worktree_roots_after'], len(plan['warnings'])), (0, ['~/gone'], 1))
+        self.assertEqual(self.config.read_bytes(), before)
+        (self.home / 'code').mkdir()
+        self.write_config(worktree_roots=['~/gone', '~/code'])
+        plan = self.cli()[1]
+        self.assertEqual((plan['worktree_roots_after'], len(plan['warnings'])), (['~/code'], 1))
+
+    def test_root_on_a_disconnected_disk_is_kept(self):
+        self.checkout('new/repo')
+        away = '/Volumes/no-such-disk-for-this-test/code'
+        self.write_config(worktree_roots=[away, '~/gone'])
+        plan = self.cli()[1]
+        self.assertEqual((plan['worktree_roots_after'], len(plan['warnings'])), ([away, '~/new'], 2))
+
+    def test_existing_job_is_reused(self):
+        path = self.job('com.example.old.plist', 'com.example.nightly', '/usr/bin/python3', '/old/disk-daily-cleanup.py', '--run',
+                        StartCalendarInterval=dict(Hour=2, Minute=30))
+        self.job('other.plist', 'com.example.other', '/bin/true')
+        (self.agents / 'broken.plist').write_text('nonsense')
+        code, plan = self.cli('--run')
+        self.assertEqual((code, plan['plist_path'], len(plan['warnings'])), (0, str(path), 1))
+        new = self.plist(path.name)
+        self.assertEqual((new['Label'], new['StartCalendarInterval']), ('com.example.nightly', dict(Hour=2, Minute=30)))
+        self.assertEqual(new['ProgramArguments'], ['/bin/sh', str(self.runner), '--run', '--config', str(self.config)])
+        self.assertEqual(len(list(self.agents.iterdir())), 3)
+
+    def test_config_of_the_existing_job_is_used(self):
+        old = self.home / '.config/disk-daily-cleanup/config.json'
+        (self.home / 'mine').mkdir()
+        self.write_config(old, worktree_roots=['~/mine'], managed_worktree_roots=['~/managed'])
+        self.job('a.plist', 'a', '/x/disk-daily-cleanup.py', '--config', str(old), '--run')
+        code, plan = self.cli('--run')
+        self.assertEqual((code, plan['config_path'], plan['action']), (0, str(old), 'keep_config'))
+        self.assertEqual(self.plist('a.plist')['ProgramArguments'][2:], ['--run', '--config', str(old)])
+        self.assertFalse(self.config.exists())
+        old.unlink()
+        plan = self.cli()[1]
+        self.assertEqual((plan['config_path'], plan['action'], len(plan['warnings'])), (str(self.config), 'create_config', 1))
+
+    def test_config_option(self):
+        other = self.home / 'settings/mine.json'
+        code, plan = self.cli('--run', '--config', '~/settings/mine.json')
+        self.assertEqual((code, plan['config_path'], other.stat().st_mode & 0o777), (0, str(other), 0o600))
+        self.assertEqual(self.plist()['ProgramArguments'][2:], ['--run', '--config', str(other)])
+        self.cli('--run', '--config', str(self.config))
+        self.assertEqual(self.plist()['ProgramArguments'][2:], ['--run', '--config', str(self.config)])
+        self.assertEqual(self.cli('--config', ' ')[0], 2)
+        other.write_text('{"typo": 1}')
+        before = self.tree()
+        self.assertEqual(self.cli('--run', '--config', str(other)), (2, None))
+        self.assertEqual(self.tree(), before)
+
+    def test_label_option(self):
+        with self.assertRaises(SystemExit) as stop, contextlib.redirect_stderr(io.StringIO()):
+            m.main(['--label', 'x'])
+        self.assertEqual(stop.exception.code, 2)
+        self.job('a.plist', 'a', '/x/disk-daily-cleanup.py')
+        self.job('b.plist', 'b', '/x/mac-ai-disk-cleanup/run.sh')
+        self.job('other.plist', 'com.example.other', '/bin/true')
+        before = self.tree()
+        self.assertEqual(self.cli('--run'), (2, None))
+        self.assertIn('--label', self.err)
+        for bad in ('com.example.other', '../x', ''):
+            self.assertEqual(self.cli('--run', '--label', bad), (2, None))
+        self.assertEqual((self.tree(), self.calls), (before, []))
+        code, plan = self.cli('--run', '--label', 'b')
+        self.assertEqual((code, plan['plist_path'], len(plan['warnings'])), (0, str(self.agents / 'b.plist'), 1))
+        self.assertEqual(self.cli('--label', 'new'), (2, None))
+        self.assertIn('a, b', self.err)
+        for f in ('a.plist', 'b.plist'):
+            (self.agents / f).unlink()
+        self.assertEqual(self.cli('--label', 'com.example.other'), (2, None))
+        self.assertIn('another job', self.err)
+        self.assertEqual(self.cli('--label', 'new')[1]['plist_path'], str(self.agents / 'new.plist'))
+
+    def test_failed_lint_or_bootstrap(self):
+        path = self.job('a.plist', 'a', '/x/disk-daily-cleanup.py')
+        before = path.read_bytes()
+        self.checkout('new/repo')
+        self.write_config(worktree_roots=['~/gone'])
+        self.runner.write_text('old')
+        self.fail, tree = {'-lint': 1}, self.tree()
+        self.assertEqual(self.cli('--run'), (1, None))
+        self.assertIn('-lint', self.err)
+        self.assertIn('why it failed', self.err)
+        self.assertEqual((self.tree(), len(self.calls)), (tree, 1))
+        self.fail = {'bootstrap': 2}  # the old job needs a moment to go away
+        self.assertEqual(self.cli('--run')[0], 0)
+        path.write_bytes(before)
+        for failures, end in ((5, 'in place and loaded'), (10, 'in place but not loaded')):
+            self.fail, self.calls = {'bootstrap': failures}, []
+            self.assertEqual(self.cli('--run'), (1, None))
+            self.assertRegex(self.err, 'launchctl bootstrap .*why it failed.*' + end)
+            self.assertEqual((path.read_bytes(), len([c for c in self.calls if 'bootstrap' in c])), (before, min(failures + 1, 10)))
+        path.unlink()  # nothing to go back to
+        self.fail = {'bootstrap': 5}
+        self.assertEqual(self.cli('--run'), (1, None))
+        self.assertTrue((self.agents / 'local.mac-ai-disk-cleanup.plist').exists())
+
+    def test_pinned_copy_of_the_script_is_not_replaced(self):
+        self.config.parent.mkdir(parents=True)
+        self.link.write_text('mine')
+        code, plan = self.cli('--run')
+        self.assertEqual((code, self.link.read_text(), len(plan['warnings'])), (0, 'mine', 1))
+
+    def run_sh(self, *args):
+        """The generated run.sh in a real /bin/sh, with a stand-in for osascript that writes down its arguments"""
+        fake = self.home / 'osascript'
+        fake.write_text('#!/bin/sh\nfor a; do last=$a; done\necho "$last" >> "$HOME/notices"\n')
+        fake.chmod(0o755)
+        text = self.runner.read_text()
+        self.assertEqual(text.count('/usr/bin/osascript'), 1)
+        test = self.home / 'run-test.sh'
+        test.write_text(text.replace('/usr/bin/osascript', '"$HOME/osascript"'))
+        p = subprocess.run(['/bin/sh', str(test)] + list(args), env=dict(HOME=str(self.home), PATH='/usr/bin:/bin'),
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+        notices = self.home / 'notices'
+        return p.returncode, p.stdout.strip(), p.stderr, notices.read_text().splitlines() if notices.exists() else []
+
+    def test_runner_follows_a_moved_skill(self):
+        self.cli('--run')
+        link = str(self.link)
+        for _ in range(2):
+            self.assertEqual(self.run_sh('--run', 'a b')[:3], (0, str(self.script) + ' --run a b', ''))
+            self.assertEqual(os.readlink(link), str(self.script))
+        self.script.unlink()
+        moved = self.skill('.claude/skills')
+        self.assertEqual(self.run_sh('--run')[:3], (0, str(moved) + ' --run', ''))
+        self.assertEqual(os.readlink(link), str(moved))
+        elsewhere = self.skill('elsewhere')  # only the link knows this place, and it must survive being used
+        moved.unlink()
+        self.link.unlink()
+        self.link.symlink_to(elsewhere)
+        for _ in range(2):
+            self.assertEqual(self.run_sh('--run')[:2], (0, link + ' --run'))
+            self.assertEqual(os.readlink(link), str(elsewhere))
+
+    def test_runner_falls_back_to_the_place_it_was_made_from(self):
+        script = self.skill("odd 'place $HOME")
+        with patch.object(m, '__file__', str(script)):
+            self.cli('--run')
+        self.script.unlink()
+        self.link.unlink()
+        self.assertEqual(self.run_sh()[:3], (0, str(script), ''))
+        self.assertEqual(os.readlink(self.link), str(script))
+
+    def test_runner_notifies_once_when_the_skill_is_gone(self):
+        self.cli('--run')
+        self.script.unlink()
+        told = self.config.with_name('.missing-skill-notified')
+        for _ in range(3):
+            code, out, err, notices = self.run_sh('--run')
+            self.assertEqual((code, out, err.count('\n'), len(notices)), (1, '', 1, 1))
+        self.assertTrue(told.exists())
+        self.skill('.agents/skills')
+        self.assertEqual(self.run_sh()[0], 0)
+        self.assertFalse(told.exists())
+        shutil.rmtree(self.home / '.agents')
+        self.assertEqual(len(self.run_sh()[3]), 2)
+
+    def test_job_stops_when_its_config_is_gone(self):
+        self.cli('--run')
+        args = self.plist()['ProgramArguments'][2:]
+        self.config.unlink()
+        with patch.object(m.Cleaner, 'notification') as notice, patch.object(m, 'run_logged') as run, \
+             contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(m.main(args), 2)
+        notice.assert_called_once()
+        run.assert_not_called()
+
+    def test_log_dir_that_moved_away_with_its_folder(self):
+        self.checkout('new/repo')
+        usual = self.home / 'Library/Logs/disk-daily-cleanup'
+        for settings in (dict(worktree_roots=['~/gone'], log_dir='~/gone/data/logs', data_dir='~/gone/data'),
+                         dict(worktree_roots=['~/new'], log_dir='~/new/tasks/logs', data_dir='~/new/tasks')):
+            with self.subTest(settings=settings):
+                self.write_config(**settings)
+                plan = self.cli()[1]
+                self.assertEqual((plan['action'], plan['log_dir_after']), ('update_config', str(usual)))
+                self.assertTrue(any('log_dir was in' in w for w in plan['warnings']))
+                self.assertEqual(json.loads(self.config.read_text()), settings)
+                self.assertEqual(self.cli('--run')[0], 0)
+                self.assertEqual(json.loads(self.config.read_text()),
+                                 dict(settings, worktree_roots=['~/new'], log_dir='~/Library/Logs/disk-daily-cleanup'))
+                self.assertEqual(self.plist()['StandardOutPath'], str(usual / 'launchd.stdout.log'))
+                self.assertFalse((self.home / 'gone').exists() or (self.home / 'new/tasks').exists())
+
+    def test_log_dir_inside_a_code_folder_is_warned_about(self):
+        (self.home / 'code').mkdir()
+        self.write_config(worktree_roots=['~/code'], log_dir='~/code/logs')
+        plan = self.cli()[1]
+        self.assertEqual((plan['action'], plan['log_dir_after']), ('keep_config', str(self.home / 'code/logs')))
+        self.assertEqual(['log_dir is inside' in w for w in plan['warnings']], [True])
+
+    def test_replaced_roots_are_named_in_a_warning(self):
+        self.checkout('unrelated/repo')
+        self.write_config(worktree_roots=['~/gone'])
+        warnings = self.cli()[1]['warnings']
+        self.assertEqual(len(warnings), 1)
+        self.assertIn('~/gone; added folders found in agent sessions: ~/unrelated.', warnings[0])
+
+    def test_two_config_files_or_a_lost_one_are_warned_about(self):
+        (self.home / 'code').mkdir()
+        old = self.home / '.config/disk-daily-cleanup/config.json'
+        self.write_config(old)
+        self.write_config()
+        self.job('a.plist', 'a', '/x/disk-daily-cleanup.py', '--config', str(old))
+        for args, used in (((), old), (('--config', str(self.config)), self.config)):
+            plan = self.cli(*args)[1]
+            self.assertEqual((plan['config_path'], len(plan['warnings'])), (str(used), 1))
+            self.assertIn('Used here: %s' % used, plan['warnings'][0])
+        old.unlink()
+        plan = self.cli()[1]
+        self.assertEqual((plan['config_path'], plan['action'], len(plan['warnings'])), (str(self.config), 'keep_config', 1))
+        self.assertIn('is gone: %s' % old, plan['warnings'][0])
+
+    def test_job_that_only_mentions_the_cleanup_is_left_alone(self):
+        logs = str(self.home / 'Library/Logs/disk-daily-cleanup')
+        path = self.job('du.plist', 'com.example.du', '/usr/bin/du', '-sk', logs)
+        self.job('x.plist', 'com.example.x', '/bin/sh', '/x/my-mac-ai-disk-cleanup/run.sh')
+        before = path.read_bytes()
+        code, plan = self.cli('--run')
+        self.assertEqual((code, plan['label'], path.read_bytes()), (0, 'local.mac-ai-disk-cleanup', before))
+        self.assertEqual(sum('left alone' in w for w in plan['warnings']), 2)
+
+    def test_jobs_that_run_the_cleanup_are_recognised(self):
+        for arg in ('/x/scripts/disk-daily-cleanup.py', '/x/daily_cleanup.py', '/x/mac-ai-disk-cleanup/run.sh', '/x/disk-daily-cleanup/run.sh'):
+            with self.subTest(arg=arg):
+                self.job('a.plist', 'a', '/bin/sh', arg, '--run')
+                self.assertEqual(self.cli()[1]['label'], 'a')
+
+    def test_runner_follows_the_installed_skill_while_the_old_copy_is_still_there(self):
+        self.cli('--run')
+        new = self.skill('new-place')
+        installed = self.home / '.agents/skills/mac-ai-disk-cleanup'
+        installed.parent.mkdir(parents=True)
+        installed.symlink_to(new.parent.parent)
+        found = installed / 'references/daily_cleanup.py'
+        self.assertEqual(self.run_sh('--run')[:3], (0, str(found) + ' --run', ''))
+        self.assertEqual((os.readlink(self.link), self.script.exists()), (str(found), True))
+        self.link.unlink()
+        shutil.copy(new, self.link)  # a fixed version wins over all of them and is not replaced
+        self.config.with_name('.missing-skill-notified').touch()
+        self.assertEqual(self.run_sh('--run', 'a b')[:3], (0, str(self.link) + ' --run a b', ''))
+        self.assertFalse(self.link.is_symlink() or self.config.with_name('.missing-skill-notified').exists())
+
+    def test_old_lines_of_a_recent_session_are_ignored(self):
+        for name in ('old', 'mixed', 'undated'):
+            (self.home / name / 'repo/.git').mkdir(parents=True)
+        stamp = lambda days: time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(time.time() - days * 86400))
+        f = self.home / '.claude/projects/long.jsonl'
+        f.parent.mkdir(parents=True)
+        f.write_text(''.join(json.dumps(dict(cwd=str(self.home / name / 'repo'), timestamp=when)) + '\n' for name, when in (
+            ('old', stamp(400)), ('mixed', stamp(400)), ('mixed', stamp(1)), ('undated', 'yesterday'))))
+        self.assertEqual(self.cli()[1]['discovered_roots'], ['~/mixed', '~/undated'])
+
+    def test_archived_codex_sessions_alone_are_enough(self):
+        self.checkout('code/a', '.codex/archived_sessions')
+        self.assertEqual(self.cli()[1]['discovered_roots'], ['~/code'])
+        archived = self.home / '.codex/archived_sessions'
+        archived.chmod(0)
+        self.addCleanup(archived.chmod, 0o700)
+        self.assertEqual(self.cli(), (1, None))
+        self.assertIn('session_directory_unavailable', self.err)
+
+    def test_broken_symlinks_are_not_written_through(self):
+        outside = self.home / 'outside'
+        self.config.parent.mkdir(parents=True)
+        self.agents.mkdir(parents=True)
+        for link in (self.config, self.agents / 'local.mac-ai-disk-cleanup.plist'):
+            with self.subTest(link=link.name):
+                link.symlink_to(outside)
+                before = self.tree()
+                self.assertEqual(self.cli('--run'), (2, None))
+                self.assertEqual((self.tree(), self.calls), (before, []))
+                link.unlink()
+        self.runner.symlink_to(outside)
+        self.assertEqual(self.cli('--run')[0], 0)
+        self.assertFalse(outside.exists() or self.runner.is_symlink())
+        parent = self.home / 'settings'
+        parent.symlink_to(outside)
+        self.assertEqual(self.cli('--run', '--config', str(parent / 'mine.json')), (1, None))
+        self.assertFalse(outside.exists())
 
 
 if __name__ == '__main__':
