@@ -1622,6 +1622,23 @@ class CleanupTests(unittest.TestCase):
                 self.assertEqual(self.c.execute(False), 0)
         self.assertEqual((len(self.notices), state.exists()), (1, True))
 
+    def test_log_dir_in_a_code_or_task_folder_that_is_gone(self):
+        usual = self.home / 'Library/Logs/disk-daily-cleanup'
+        gone = dict(worktree_roots=['~/gone'], log_dir='~/gone/data/logs')
+        for _ in range(2):
+            code, out, notices = self.cli('--run', **gone)
+            self.assertEqual((code, Path(json.loads(out)['log']).parent), (0, usual))
+            self.assertFalse((self.home / 'gone').exists())
+            self.assertEqual(len(notices), 0 if _ else 1)
+        self.assertTrue((usual / 'missing-roots.json').exists())
+        (self.home / 'gone').mkdir()  # back again: the usual place, and the next loss is reported again
+        code, out, notices = self.cli('--run', **gone)
+        self.assertEqual((Path(json.loads(out)['log']).parent, notices), (self.home / 'gone/data/logs', []))
+        self.assertFalse((usual / 'missing-roots.json').exists())
+        code, out, notices = self.cli('--run', worktree_roots=['~/code'], data_dir='~/code/tasks', log_dir='~/code/tasks/logs')
+        self.assertEqual((Path(json.loads(out)['log']).parent, notices), (usual, []))
+        self.assertFalse((self.home / 'code/tasks').exists())
+
 
 class RepairTests(unittest.TestCase):
     """Default config, --repair and run.sh, in a temporary home. No command reaches the real launchctl or osascript."""
@@ -1985,6 +2002,30 @@ class RepairTests(unittest.TestCase):
             self.assertEqual(m.main(args), 2)
         notice.assert_called_once()
         run.assert_not_called()
+
+    def test_log_dir_that_moved_away_with_its_folder(self):
+        self.checkout('new/repo')
+        usual = self.home / 'Library/Logs/disk-daily-cleanup'
+        for settings in (dict(worktree_roots=['~/gone'], log_dir='~/gone/data/logs', data_dir='~/gone/data'),
+                         dict(worktree_roots=['~/new'], log_dir='~/new/tasks/logs', data_dir='~/new/tasks')):
+            with self.subTest(settings=settings):
+                self.write_config(**settings)
+                plan = self.cli()[1]
+                self.assertEqual((plan['action'], plan['log_dir_after']), ('update_config', str(usual)))
+                self.assertTrue(any('log_dir was in' in w for w in plan['warnings']))
+                self.assertEqual(json.loads(self.config.read_text()), settings)
+                self.assertEqual(self.cli('--run')[0], 0)
+                self.assertEqual(json.loads(self.config.read_text()),
+                                 dict(settings, worktree_roots=['~/new'], log_dir='~/Library/Logs/disk-daily-cleanup'))
+                self.assertEqual(self.plist()['StandardOutPath'], str(usual / 'launchd.stdout.log'))
+                self.assertFalse((self.home / 'gone').exists() or (self.home / 'new/tasks').exists())
+
+    def test_log_dir_inside_a_code_folder_is_warned_about(self):
+        (self.home / 'code').mkdir()
+        self.write_config(worktree_roots=['~/code'], log_dir='~/code/logs')
+        plan = self.cli()[1]
+        self.assertEqual((plan['action'], plan['log_dir_after']), ('keep_config', str(self.home / 'code/logs')))
+        self.assertEqual(['log_dir is inside' in w for w in plan['warnings']], [True])
 
 
 if __name__ == '__main__':

@@ -1100,8 +1100,10 @@ class Cleaner:
             return
         state = self.state_dir / 'missing-roots.json'
         if not all(absent(r) for r in self.roots):
-            if not absent(state):
-                state.unlink()
+            # The usual folder too: main() uses it while log_dir is gone together with a root
+            for f in (state, usual_log_dir(self.home) / state.name):
+                if not absent(f):
+                    f.unlink()
             return
         missing = sorted(map(str, self.roots))
         try:
@@ -1266,6 +1268,15 @@ def covered(path, roots):
     return any(inside(path, str(Path(r).resolve()).casefold()) for r in roots)
 
 
+def usual_log_dir(home):
+    return Path(str(home) + CONFIG['log_dir'][1:])
+
+
+def holding(path, cfg):
+    """The worktree_roots and data_dir that path is in"""
+    return [r for r in cfg['worktree_roots'] + [cfg['data_dir']] if r and covered(path, [r])]
+
+
 def find_code_roots(cleaner, days=30):
     """Folders holding the main checkouts that agent sessions of the last days worked in. A checkout directly in the
     home folder is a root itself, so the whole home folder never becomes one."""
@@ -1361,8 +1372,9 @@ def repair(config=None, label=None, apply=False):
         config_path = default
 
     creating = absent(config_path)
-    settings = {} if creating else read_config(config_path)
+    settings = original = {} if creating else read_config(config_path)
     cfg = make_config(settings, home)
+    log_before = cfg['log_dir']
     short = lambda p: '~/' + str(p.relative_to(home)) if inside(p, home) else str(p)
     found = find_code_roots(Cleaner(home=home, config=settings))
     before = [] if creating else settings.get('worktree_roots', CONFIG['worktree_roots'])
@@ -1384,8 +1396,17 @@ def repair(config=None, label=None, apply=False):
             after = kept + new
             if not new:
                 warnings.append('removed without a replacement; if it moved, add its new place to worktree_roots: ' + ', '.join(gone))
-    settings = dict(settings, worktree_roots=after) if after != before else settings
+    if after != before:
+        settings = dict(settings, worktree_roots=after)
+    folders = holding(log_before, cfg)
+    if any(absent(r) for r in folders):
+        settings = dict(settings, log_dir=CONFIG['log_dir'])
+        warnings.append('log_dir was in a folder that is gone, moved from %s to %s' % (log_before, CONFIG['log_dir']))
     cfg = make_config(settings, home)
+    folders = sorted(set(folders + holding(log_before, cfg)))
+    if cfg['log_dir'] == log_before and folders:
+        warnings.append('log_dir is inside %s. If that moves, launchd may not start the job. Better set log_dir to a folder '
+                        'outside, such as %s' % (', '.join(folders), CONFIG['log_dir']))
 
     folder = default.parent
     runner, link, logs = folder / 'run.sh', folder / 'daily_cleanup.py', Path(cfg['log_dir'])
@@ -1396,7 +1417,7 @@ def repair(config=None, label=None, apply=False):
         logs.mkdir(parents=True, exist_ok=True)
         folder.mkdir(parents=True, exist_ok=True)
         folder.chmod(0o700)
-        if after != before:
+        if settings != original:
             if not config_path.parent.exists():
                 config_path.parent.mkdir(parents=True, mode=0o700)
             write_file(config_path, (json.dumps(settings, ensure_ascii=False, indent=2) + '\n').encode(), 0o600)
@@ -1432,9 +1453,9 @@ def repair(config=None, label=None, apply=False):
                     raise
                 time.sleep(1)
     print(json.dumps(dict(
-        action='create_config' if creating else 'update_config' if after != before else 'keep_config', applied=apply,
+        action='create_config' if creating else 'update_config' if settings != original else 'keep_config', applied=apply,
         config_path=str(config_path), worktree_roots_before=before, worktree_roots_after=after,
-        discovered_roots=[short(r) for r in found],
+        discovered_roots=[short(r) for r in found], log_dir_before=log_before, log_dir_after=cfg['log_dir'],
         missing_data_dir=cfg['data_dir'] if cfg['data_dir'] and absent(cfg['data_dir']) else None,
         runner_path=str(runner), plist_path=str(plist_path), label=label, warnings=warnings), ensure_ascii=False, indent=2))
     return 0
@@ -1473,6 +1494,9 @@ def main(argv=None):
                                          encoding='utf-8') as log:
             return run_logged(config, True, log)
     logs = Path(config['log_dir'])
+    if any(absent(r) for r in holding(logs, config)):
+        # Creating it would bring the folder back as an empty shell, and nobody would notice that the real one is gone
+        logs = usual_log_dir(Path.home())
     logs.mkdir(parents=True, exist_ok=True)
     with (logs / 'cleanup.lock').open('a') as lock:
         try:

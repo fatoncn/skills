@@ -69,6 +69,7 @@
 
 - **配置**：没有就按找到的代码目录生成一份。已有的只改 `worktree_roots`：去掉已经不存在的，补上新找到的；其余设置原样保留，目录都还在就不改文件。找不到替代的目录、或目录在没接上的外接磁盘里，会写进 `warnings`。
 - **`data_dir` 不会自动改**：里面的闲置目录会被移走，不能靠猜。它不存在时只在 `missing_data_dir` 里标出，要改由用户自己填。
+- **`log_dir` 跟着目录一起没了**：改回默认的 `~/Library/Logs/disk-daily-cleanup`。还在、但放在代码目录或 `data_dir` 里面时只提醒：目录搬走后 launchd 可能打不开日志，建议移到外面。
 - **启动器**：写 `~/.config/mac-ai-disk-cleanup/run.sh`，并把同目录的 `daily_cleanup.py` 软链指向当前脚本。
 - **LaunchAgent**：已经有一份在跑清理的，沿用它的标签、文件名、运行时间和 `--config`，不会装出第二份。有好几份时报错，用 `--label` 指定一份。
 
@@ -80,6 +81,7 @@
 | skill 整个没了 | 弹一次通知，之后不再弹；装回来自动恢复 |
 | 一部分代码目录没了 | 只记日志（`root_missing`） |
 | 代码目录全没了 | 弹一次通知；缺的还是同一组就不再弹 |
+| `log_dir` 所在的代码目录或 `data_dir` 没了 | 日志先写到默认的 `~/Library/Logs/disk-daily-cleanup`，不会把旧目录重新建出来 |
 | `data_dir` 没了 | 只记日志（`data_dir_missing`），`basetemp` 和 `task_dir` 跳过 |
 
 想固定版本，就把 `daily_cleanup.py` 和 `../scripts/worktree_check.py` 都复制到 `~/.config/mac-ai-disk-cleanup/`。那里是普通文件时，`--repair` 不会替换它，每天运行的也是它。
@@ -112,7 +114,7 @@
 | `docker_bin`、`docker_socket`、`colima_bin`、`colima_disk`、`colima_trim_mount` | 自动查找；Colima 的默认位置 | 两个 `_bin` 没写时先查 `PATH`，再查 Homebrew 在 Apple 芯片和 Intel 上的目录。装在别处时改 |
 | `low_space_gib` | `50` | 低于多少弹通知，`0` 为不提醒 |
 | `space_extra_roots` | `[]` | 空间不足时额外要量的目录 |
-| `log_dir` | `~/Library/Logs/disk-daily-cleanup` | 日志、锁和空间快照 |
+| `log_dir` | `~/Library/Logs/disk-daily-cleanup` | 日志、锁和空间快照。不要放在代码目录或 `data_dir` 里面 |
 
 `garbage_extra`、`ignored_extra`、`generated_extra` 都拿相对 worktree 的路径来匹配。脚本只拦得住 `.+` 这种什么都匹配的写法，拦不住写宽了的正则：每一条都要人工确认只会匹配能重新生成的路径。
 
