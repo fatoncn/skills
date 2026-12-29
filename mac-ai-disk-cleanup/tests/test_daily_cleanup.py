@@ -351,7 +351,7 @@ class CleanupTests(unittest.TestCase):
         (host / 'Contents/Info.plist').write_bytes(plistlib.dumps({'CFBundleIdentifier': 'com.example.app'}))
         framework = str(host) + '/Contents/Frameworks/Sparkle.framework/Versions/B/'
         launcher = str(self.home / 'Library/Caches/com.example.app/org.sparkle-project.Sparkle/Launcher/x')
-        for command in (framework + 'Autoupdate com.example.app /Users/someone someone',
+        for command in (framework + 'Autoupdate com.example.app /home someone',
                         framework + 'Updater.app/Contents/MacOS/Updater %s 0' % host,
                         launcher + '/Updater.app/Contents/MacOS/Updater /Applications/Gone.app 0'):
             with self.subTest(command=command):
