@@ -43,6 +43,9 @@ CONFIG = dict(
     worktree_idle_hours=48,
     cache_idle_days=7,
     derived_data_idle_days=14,
+    # Update packages that desktop apps unpacked and left behind
+    app_updater=True,
+    app_updater_idle_days=7,
     base_branches=['main', 'master', 'staging', 'dev', 'development'],
     # Gitignored build output inside a kept worktree, removed when the worktree is idle
     build_caches=['app/.next', '.next', 'mobile/.expo', '.expo', 'mobile/android/app/build', 'android/app/build',
@@ -83,7 +86,7 @@ ZERO_OK = ('task_min_kib', 'low_space_gib')
 
 DEFAULT_CONFIG = '~/.config/mac-ai-disk-cleanup/config.json'
 MODULE = 'disk-daily-cleanup'
-COMPONENTS = ('worktree', 'pytest_tmpdir', 'basetemp', 'derived_data', 'build_cache', 'task_dir', 'docker')
+COMPONENTS = ('worktree', 'pytest_tmpdir', 'basetemp', 'derived_data', 'app_updater', 'build_cache', 'task_dir', 'docker')
 NAME = re.compile(r'(^|[-_.])(tmp|temp|basetemp)([-_.]|$)|pytest', re.I)
 # Untracked entries that never block worktree cleanup: caches, agent settings and files that installs recreate.
 GARBAGE = re.compile(r'\.watchman-cookie|(^|/)\.venv/?$|__pycache__|\.pytest_cache|\.DS_Store|\.log$|/debug-run|(^|/)\.claude/?$|node_modules'
@@ -93,6 +96,13 @@ GENERATED = re.compile(r'^(\.husky/_/.*|(app/)?next-env\.d\.ts|(mobile/)?expo-en
                        r'|(.*/)?\.claude/.*|(.*/)?\.(wxt|content-collections|test-dist)/)$')
 BASETEMP_CHILD = r'node-compile-cache|tsx-\d+|.+-[A-Za-z0-9_-]{6}(-analytics)?'
 NOTES_SKIP = {'node_modules', '.venv', 'venv', 'site-packages', '.git', '.pnpm', 'Pods', '.next', '.expo', '__pycache__'}
+MODULE_CACHE = 'ModuleCache.noindex'  # shared by every project in DerivedData, so any build may be using it
+XCODE_BUILD = re.compile(r'(^|/)(xcodebuild|Xcode|swift-frontend|swift-build|swift-test|SourceKitService|clang(\+\+)?)(\s|$)')
+SPARKLE = 'org.sparkle-project.Sparkle'
+SPARKLE_HELPER = re.compile(r'^/.*(Sparkle\.framework|org\.sparkle-project\.Sparkle)/(.*/)?(Autoupdate|Updater)(\s|$)')
+SPARKLE_CACHE = re.compile(r'/([^/]+)/org\.sparkle-project\.Sparkle/')  # a helper copied into the app's cache folder
+SPARKLE_HOST = re.compile(r'^(/.+?\.app)/Contents/Frameworks/Sparkle\.framework/')
+LARK_UPDATE = 'Library/Application Support/LarkShell/update'
 CALL_TYPES = ('function_call', 'custom_tool_call', 'local_shell_call')
 
 # For --repair
@@ -348,12 +358,13 @@ class Cleaner:
             raise CheckFailed('lsof_positive_control_no_log')
         self.refs, self.commands, self.pids = refs, commands, pids
 
-    def busy(self, path):
+    def busy(self, path, allow_watchman=True):
+        """watchman keeps every checkout it watches open, so by default it does not count"""
         path = Path(path).resolve()
         aliases = {str(path)}
         if str(path).startswith('/private/var/'):
             aliases.add(str(path)[8:])
-        return any(c != 'watchman' and inside(n, path) for p, c, f, n in self.refs) or any(a in c for a in aliases for c in self.commands)
+        return any(not (allow_watchman and c == 'watchman') and inside(n, path) for p, c, f, n in self.refs) or any(a in c for a in aliases for c in self.commands)
 
     def git(self, path, *args):
         return self.run(['/usr/bin/git', '-C', path] + list(args)).strip()
@@ -645,13 +656,94 @@ class Cleaner:
                     return 'basetemp_command_reference'
         return 'process_reference' if self.busy(p) else None
 
+    @staticmethod
+    def real_dir(p):
+        """Whether p is a folder reached without any symlink, in p itself or above it"""
+        try:
+            return not p.is_symlink() and p.is_dir() and p.resolve() == p
+        except (OSError, RuntimeError):  # Python before 3.13 raises RuntimeError on a symlink loop
+            return False
+
+    def changed_inside(self, p, days):
+        """Whether p or anything in it, at any depth, was modified in the last days"""
+        cut = self.now - days * 86400
+        return any(os.lstat(os.path.join(d, n)).st_mtime > cut for d, dirs, files in self.walk(p) for n in ['.'] + dirs + files)
+
     def derived_reason(self, item):
         p = item['path']
+        if p.name == MODULE_CACHE:
+            if not self.real_dir(p):
+                return 'missing_or_symlink'
+            if any(XCODE_BUILD.search(c) for c in self.commands):
+                return 'xcode_or_swift_running'
+            if self.busy(p, allow_watchman=False):
+                return 'process_reference'
+            return 'recent_mtime' if self.changed_inside(p, self.cfg['derived_data_idle_days']) else None
         if p.is_symlink() or not p.is_dir() or not (p / 'info.plist').is_file():
             return 'missing_info_plist'
         if any(x.lstat().st_mtime >= self.now - self.cfg['derived_data_idle_days'] * 86400 for x in [p] + list(p.iterdir())):
             return 'recent_mtime'
         return 'process_reference' if self.busy(p) else None
+
+    def sparkle_reason(self, app):
+        """Sparkle's helpers wait for the app to quit and then install what is in Installation. While waiting they may
+        hold no file open there, so they are matched by the app's bundle ID, which also names its cache folder."""
+        app = app.casefold()
+        for command in self.commands:
+            if not SPARKLE_HELPER.match(command):
+                continue
+            if app in command.casefold().split():
+                return 'updater_running'
+            cache, host = SPARKLE_CACHE.search(command), SPARKLE_HOST.match(command)
+            try:
+                if cache:
+                    owner = cache.group(1)
+                else:
+                    with open(host.group(1) + '/Contents/Info.plist', 'rb') as f:
+                        owner = plistlib.load(f)['CFBundleIdentifier']
+                owner = owner.casefold()
+            except Exception:  # plistlib raises many kinds; an unknown owner could be this app
+                return 'updater_unidentified'
+            # Some apps add a suffix to the ID for the cache folder
+            if (app + '.').startswith(owner + '.') or (owner + '.').startswith(app + '.'):
+                return 'updater_running'
+        return None
+
+    def app_updater_reason(self, item):
+        p = item['path']
+        if not self.real_dir(p):
+            return 'missing_or_symlink'
+        if not any(p.iterdir()):
+            return 'empty_directory'
+        if p.parent.name == SPARKLE:
+            reason = self.sparkle_reason(p.parent.parent.name)
+            if reason:
+                return reason
+            used = p
+        else:
+            if not absent(p.parent / 'update.task'):
+                return 'update_pending'
+            used = p.parent  # the updater program sits next to the packages
+        if self.busy(used, allow_watchman=False):
+            return 'process_reference'
+        return 'recent_mtime' if self.changed_inside(p, self.cfg['app_updater_idle_days']) else None
+
+    def scan_app_updater(self):
+        if not self.cfg['app_updater']:
+            self.event('app_updater', 'scan', 'skipped', reason='disabled')
+            return
+        caches = self.home / 'Library/Caches'
+        apps = [] if absent(caches) else sorted(caches.iterdir())
+        for p in [a / SPARKLE / 'Installation' for a in apps] + [self.home / LARK_UPDATE / n for n in ('update.noindex', 'update_downloading')]:
+            try:
+                if absent(p):
+                    continue
+            except NotADirectoryError:
+                continue  # a plain file in Caches
+            except OSError:
+                self.event('app_updater', 'scan', 'skipped', 'warning', path=str(p), reason='directory_unreadable')
+                continue
+            self.inspect('app_updater', dict(path=p))
 
     def build_cache_reason(self, item):
         p, wt = item['path'], item['worktree']
@@ -984,6 +1076,7 @@ class Cleaner:
         try:
             return {'worktree': self.worktree_reason, 'pytest_tmpdir': self.pytest_reason,
                     'basetemp': self.basetemp_reason, 'derived_data': self.derived_reason,
+                    'app_updater': self.app_updater_reason,
                     'build_cache': self.build_cache_reason, 'task_dir': self.task_dir_reason}[c](item)
         except (CheckFailed, OSError, ValueError) as e:
             return str(e) if isinstance(e, CheckFailed) else 'check_failed:' + type(e).__name__
@@ -1070,12 +1163,16 @@ class Cleaner:
             self.abandon('basetemp', 'directory_check_failed', e)
         try:
             for p in (self.home / 'Library/Developer/Xcode/DerivedData').iterdir():
-                if re.fullmatch(r'.+-[A-Za-z0-9]+', p.name) and (p / 'info.plist').is_file():
+                if p.name == MODULE_CACHE or re.fullmatch(r'.+-[A-Za-z0-9]+', p.name) and (p / 'info.plist').is_file():
                     self.inspect('derived_data', dict(path=p))
         except FileNotFoundError:
             pass
         except OSError as e:
             self.abandon('derived_data', 'directory_check_failed', e)
+        try:
+            self.scan_app_updater()
+        except (CheckFailed, OSError) as e:
+            self.abandon('app_updater', 'directory_check_failed', e)
         try:
             if data:
                 self.scan_task_dirs()

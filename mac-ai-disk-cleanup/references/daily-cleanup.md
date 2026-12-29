@@ -1,13 +1,14 @@
 # 每日自动清理
 
-[daily_cleanup.py](daily_cleanup.py) 处理 7 类东西。脚本不用改，每台机器的差别写在一份 JSON 配置里。
+[daily_cleanup.py](daily_cleanup.py) 处理 8 类东西。脚本不用改，每台机器的差别写在一份 JSON 配置里。
 
 | 类别 | 清什么 | 默认 |
 | --- | --- | --- |
 | `worktree` | 已合并、已推送、没有本地文件、48 小时没人用的 worktree，整个移走，再清掉 git 里的登记 | 开 |
 | `build_cache` | 留下来的 worktree 里 7 天没动过的构建产物和依赖 | 开 |
 | `pytest_tmpdir` | 系统临时目录里，进程已经退出的 pytest 目录 | 开 |
-| `derived_data` | 14 天没动过的 Xcode DerivedData | 开 |
+| `derived_data` | 14 天没动过的 Xcode DerivedData，包括各工程共用的 `ModuleCache.noindex` | 开 |
+| `app_updater` | 桌面应用更新后留下的安装包和解包目录，7 天没动过 | 开 |
 | `basetemp` | `data_dir` 下 24 小时没动过、内容认得出来的测试临时目录 | 设了 `data_dir` 才开 |
 | `task_dir` | `data_dir` 下 30 天没动过、agent 也没用过的任务目录，先归档 `.md` 笔记 | 设了 `data_dir` 才开 |
 | `docker` | Colima 里 7 天没用的构建缓存和没有标签的旧镜像，再做 trim | 关 |
@@ -15,6 +16,14 @@
 除了 `docker` 都是移进废纸篓，脚本**从不清空废纸篓**。剩余空间低于阈值时会弹通知，列出最大的几个目录和比上次多了多少。
 
 它拿不准就不动：检查命令失败、会话记录读不了、时间解析不出来，都算"还在用"。移走之前会再查一遍占用。
+
+`ModuleCache.noindex` 和 `app_updater` 比别的类别多几道检查，任何一条不满足都跳过：
+
+- **`ModuleCache.noindex`** 是所有工程共用的。只要有 `Xcode`、`xcodebuild`、`swift-frontend`、`swift-build`、`swift-test`、`SourceKitService`、`clang`、`clang++` 在运行，或里面有文件被打开、14 天内改过（查到最深一层），就不动。删掉后首次编译会变慢。
+- **Sparkle 应用**（`~/Library/Caches/<应用 ID>/org.sparkle-project.Sparkle/Installation`）：这个应用的 `Autoupdate` 或 `Updater` 还在运行就不动。它们可能没打开任何文件，只是在等应用退出再安装，所以按应用 ID 认，不只看文件占用。认不出属于哪个应用时，所有 Sparkle 目录都不动，原因是 `updater_unidentified`。
+- **飞书 / Lark**（`~/Library/Application Support/LarkShell/update` 下的 `update.noindex` 和 `update_downloading`）：旁边有 `update.task` 说明更新还没装完，不动；`update` 目录里有任何文件被打开也不动。
+
+清掉更新包只影响还没装的更新，应用会重新下载。
 
 ## 上线步骤
 
@@ -101,7 +110,9 @@
 | `cache_idle_days` | `7` | 构建产物和依赖的闲置天数 |
 | `build_caches` | `.next`、`.expo`、`android/app/build`、`ios/build` 等 | 构建产物，相对 worktree 的路径。没写这一项时，从 `dep_dirs` 去掉的目录名（如 `.next`）也不会从这里清 |
 | `dep_dirs` | `node_modules`、`Pods`、`.next` | 可重装的目录名，任意深度，一个 worktree 要么全清要么不清 |
-| `derived_data_idle_days` | `14` | DerivedData 的闲置天数 |
+| `derived_data_idle_days` | `14` | DerivedData 的闲置天数，`ModuleCache.noindex` 也用它 |
+| `app_updater` | `true` | 是否清理应用留下的更新包 |
+| `app_updater_idle_days` | `7` | 更新包的闲置天数，看目录里最近一次修改 |
 | `garbage_extra` | `[]` | 正则，匹配到的**未跟踪**文件不再保护 |
 | `ignored_extra` | `[]` | 正则，匹配到的**被 git 忽略**的文件不再保护 |
 | `generated_extra` | `[]` | 同上，但要匹配整个路径，目录以 `/` 结尾 |
