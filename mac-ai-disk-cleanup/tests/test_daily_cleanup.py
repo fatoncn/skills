@@ -319,6 +319,7 @@ class CleanupTests(unittest.TestCase):
             parent.rename(self.home / 'elsewhere')
             parent.symlink_to(self.home / 'elsewhere')
         # Swapped between the scan and the check before the move
+        run = self.c.run
         self.c.run = self.positive
         self.c.scan = lambda: (self.c.inspect('derived_data', item), relink())
         self.c.execute()
@@ -327,7 +328,7 @@ class CleanupTests(unittest.TestCase):
         self.assertFalse(self.trashes)
         # Already a symlink when the scan starts
         del self.c.scan
-        self.c.candidates = []
+        self.c.run, self.c.candidates = run, []
         self.c.scan()
         self.assertEqual(self.c.candidates, [])
         self.assertEqual(self.c.reasons['derived_data'], {'missing_or_symlink': 2})
