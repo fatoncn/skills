@@ -655,6 +655,14 @@ class Cleaner:
                     return 'basetemp_command_reference'
         return 'process_reference' if self.busy(p) else None
 
+    @staticmethod
+    def real_dir(p):
+        """Whether p is a folder reached without any symlink, in p itself or above it"""
+        try:
+            return not p.is_symlink() and p.is_dir() and p.resolve() == p
+        except (OSError, RuntimeError):  # Python before 3.13 raises RuntimeError on a symlink loop
+            return False
+
     def changed_inside(self, p, days):
         """Whether p or anything in it, at any depth, was modified in the last days"""
         cut = self.now - days * 86400
@@ -663,7 +671,7 @@ class Cleaner:
     def derived_reason(self, item):
         p = item['path']
         if p.name == MODULE_CACHE:
-            if p.is_symlink() or not p.is_dir():
+            if not self.real_dir(p):
                 return 'missing_or_symlink'
             if any(XCODE_BUILD.search(c) for c in self.commands):
                 return 'xcode_or_swift_running'
@@ -702,7 +710,7 @@ class Cleaner:
 
     def app_updater_reason(self, item):
         p = item['path']
-        if p.resolve() != p or not p.is_dir():
+        if not self.real_dir(p):
             return 'missing_or_symlink'
         if not any(p.iterdir()):
             return 'empty_directory'

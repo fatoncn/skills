@@ -312,6 +312,42 @@ class CleanupTests(unittest.TestCase):
         item['path'].symlink_to(moved)
         self.assertEqual(self.c.reason('derived_data', item), 'missing_or_symlink')
 
+    def test_module_cache_behind_symlinked_parent_skipped(self):
+        item = self.module_cache()
+        parent = item['path'].parent
+        def relink():
+            parent.rename(self.home / 'elsewhere')
+            parent.symlink_to(self.home / 'elsewhere')
+        # Swapped between the scan and the check before the move
+        self.c.run = self.positive
+        self.c.scan = lambda: (self.c.inspect('derived_data', item), relink())
+        self.c.execute()
+        self.assertEqual(self.c.counts['derived_data']['candidate'], 1)
+        self.assertEqual(self.c.reasons['derived_data'], {'missing_or_symlink': 1})
+        self.assertFalse(self.trashes)
+        # Already a symlink when the scan starts
+        del self.c.scan
+        self.c.candidates = []
+        self.c.scan()
+        self.assertEqual(self.c.candidates, [])
+        self.assertEqual(self.c.reasons['derived_data'], {'missing_or_symlink': 2})
+
+    def test_symlink_loops_do_not_stop_the_scan(self):
+        good = self.sparkle()
+        loops = [self.home / 'Library/Developer/Xcode/DerivedData/ModuleCache.noindex',
+                 self.home / 'Library/Application Support/LarkShell/update/update.noindex',
+                 self.home / 'Library/Caches/com.example.loop/org.sparkle-project.Sparkle/Installation']
+        for p in loops:
+            p.parent.mkdir(parents=True)
+            p.symlink_to(p)
+        self.c.scan()
+        self.assertEqual(self.c.candidates, [('app_updater', good)])
+        self.assertEqual(self.c.reasons['derived_data'], {'missing_or_symlink': 1})
+        self.assertEqual(self.c.reasons['app_updater'], {'missing_or_symlink': 2})
+        # A path that cannot be resolved, which Python 3.9 reports as RuntimeError
+        with patch.object(Path, 'resolve', side_effect=RuntimeError('Symlink loop')):
+            self.assertEqual(self.c.reason('app_updater', good), 'missing_or_symlink')
+
     def sparkle(self, days=8, app='com.example.app'):
         return self.aged(self.home / 'Library/Caches' / app / 'org.sparkle-project.Sparkle/Installation', days)
 
