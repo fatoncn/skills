@@ -7,27 +7,60 @@
 | agent 的 git worktree | `<仓库>/.claude/worktrees`、`<仓库>/.worktrees`、仓库旁的 `worktrees/` | 已合并且已推送的可从 git 找回 | `worktree_check.py` 判为 `remove` 的移进废纸篓 |
 | 闲置 worktree 里的依赖 | `node_modules`、`Pods`、`.next` | 重装即可 | `deps-only` 列出的目录；一个 worktree 要么全清要么不清 |
 | 测试临时目录 | `$TMPDIR/pytest-of-*`、`pytest --basetemp` 指向的目录、agent 用 `mktemp -d` 建的目录 | 一般没用；正在跑的不能动 | 确认对应进程已退出、没人打开后移走 |
+| 临时目录里的大块数据 | `/private/tmp`、`$TMPDIR` 下的 `tmp.*`（`mktemp` 建的）等，里面常是 DuckDB 库或批处理中间文件 | **不一定能再生成** | 逐个看，见下文 |
 | agent 任务目录 | 用户约定的数据或任务目录 | **不一定能再生成** | 先归档笔记，再逐个问用户 |
-| Xcode DerivedData | `~/Library/Developer/Xcode/DerivedData` | 下次编译变慢 | 每个 worktree 一份，清闲置 14 天以上的 |
+| Xcode DerivedData | `~/Library/Developer/Xcode/DerivedData` | 下次编译变慢 | 每个 worktree 一份，清闲置 14 天以上的。`ModuleCache.noindex` 是所有工程共用的，没有在编译、没开着 Xcode 时才能清 |
 | 模拟器设备 | `~/Library/Developer/CoreSimulator/Devices` | 设备里的 app 和数据丢失 | 用户运行 `xcrun simctl delete unavailable`，或对指定设备 `simctl erase` |
 | 模拟器运行时 | `xcrun simctl runtime list` | 要重新下载 | 在 Xcode 设置里删不用的版本 |
 | Docker / Colima 等虚拟机 | `~/.colima`、`~/.orbstack`、`~/Library/Containers/com.docker.docker` | 见下文 | 见下文 |
-| 包管理器缓存 | `~/Library/Caches`、`~/.npm`、`~/Library/pnpm/store`、`~/.cache/uv`、`~/.gradle` | 重新下载 | 用工具自带的清理命令 |
+| 包管理器缓存 | `~/.gradle/caches`、`~/Library/pnpm/store`、`~/.pnpm-store`、`~/.npm/_cacache`、`~/.cache/uv`、`~/Library/Caches` 下的 `CocoaPods` 和 `Homebrew` | 重新下载 | 用工具自带的清理命令，不进每日清理，见下文 |
 | Orca 托管的 worktree | `~/orca/workspaces` | 同上，但 Orca 自己有登记 | 先看 `orca workspace cleanup rules`，见下文 |
 | agent 会话记录 | `~/.claude/projects`、`~/.codex/sessions`、`~/Library/Application Support/orca/agy-sessions` | **找不回**，也没法恢复会话 | 只报大小，由用户决定 |
 | 多 agent 工具和 IDE 的本地索引 | `~/Library/Application Support/orca/ai-vault`、`DerivedData/*/Index.noindex` | 看是哪一种，见下文 | 见下文 |
 | 没有轮转的日志 | 自动化脚本、`~/Library/Logs`、LaunchAgent 的输出文件 | 找不回 | 先确认写日志的进程已停，再移走；同时补上轮转 |
-| 应用更新包 | `~/Library/Caches/*/org.sparkle-project.Sparkle`、`~/Library/Application Support/*` 里的更新目录 | 重新下载 | 退出应用后移走 |
+| 应用更新包 | `~/Library/Caches/*/org.sparkle-project.Sparkle/Installation`、`~/Library/Application Support/*` 里的更新目录（如 `LarkShell/update`） | 重新下载 | 先装完更新，确认更新进程已退出再移走，见下文 |
 | Spotlight 索引 | `/System/Volumes/Data/.Spotlight-V100` | 自动重建，期间搜索不全 | 见下文 |
 | APFS 本地快照 | `tmutil listlocalsnapshots /System/Volumes/Data` | 少一个可回退的时间点 | 多数会自动过期；由用户决定 |
+
+## 临时目录里的大块数据
+
+`/private/tmp` 和 `$TMPDIR` 下的 `tmp.*` 常有 agent 跑分析留下的几 GB 目录：DuckDB 库、导出的数据、批处理中间文件。逐个处理：
+
+1. `lsof +D <目录>` 查有没有人在用，查不了就不动。
+2. 看里面是什么。有 `.md` 笔记就先归档到别处并核对数量，数据是不是唯一一份要问用户。
+3. 用 `/usr/bin/trash` 移走。
+
+不要在定时清理里写"扫整个临时目录"的规则：`tmp.*` 这样的名字看不出是谁建的、还要不要。每日清理只认有明确前缀和进程锁的，例如 `pytest-of-*`。
+
+## 包管理器缓存
+
+空间紧张时手动清一次可以，**不放进每日自动清理**：
+
+- 清了马上又要重新下载，空间很快涨回来，每次安装还变慢，离线时直接装不上。
+- pnpm、uv 在 APFS 上用克隆或硬链接把文件放进各个 worktree。只清 store，已有的 worktree 还占着同一份数据，腾不出多少；之后新装的依赖是另一份，不再和旧的共享，总占用反而变大。
+
+手动清时先停掉正在跑的安装和构建，用自带命令：`pnpm store prune`、`npm cache clean --force`、`uv cache prune`、`pod cache clean --all`、`brew cleanup`。Gradle 先 `./gradlew --stop`，再移走 `~/.gradle/caches`。这些命令多数直接删除，不进废纸篓。
+
+## 应用更新包
+
+- 飞书 / Lark 的 `update` 目录里有 `update.task`，说明更新还没装完，先重启应用装完再看。
+- Sparkle 应用的 `Autoupdate`、`Updater` 会等应用退出后再安装。应用一直不退出，它们就一直留着，父进程变成 1，几 GB 的 `Installation` 也就一直清不掉：
+
+  ```bash
+  ps -axo pid,ppid,etime,command | grep -E 'Sparkle.*/(Autoupdate|Updater)( |$)' | grep -v grep
+  ```
+
+  `ppid` 是 1 本身是正常的，运行了好几天才算滞留。先让用户正常退出并重新打开对应的应用，更新装完它们会自己退出。还在的话核对属于哪个应用，经用户同意再对那个 PID 用 `SIGTERM`，不要按名字批量杀。
 
 ## Docker 和虚拟机
 
 - 先看 `docker system df -v`。能再生成的只有构建缓存和没有标签的旧镜像。
 - **卷、容器、带标签的镜像可能是唯一副本**。不要用 `system prune`、`--volumes`、`image prune -a`：最后一个会把当前没有容器在用的镜像全部删掉，包括本地构建的。
-- 测试容器删除时没带 `-v`，会留下大量匿名卷。里面可能有数据，列出来由用户运行 `docker volume prune`。
+- 测试容器删除时没带 `-v`，会留下大量匿名卷。里面可能有数据，列出来由用户运行 `docker volume prune`，不要加 `-a`：不加时只删没有容器在用的匿名卷，加了会连没在用的命名卷一起删。
 - 列出的缓存大小会高估，因为各层互相共享。以 prune 自己报告的数字为准。
 - 虚拟机的磁盘文件不会随 prune 自动变小，还要在虚拟机里做一次 trim，例如 `colima ssh -- sudo fstrim -av`。用 `du -k <磁盘文件>` 对比前后，不要看 `ls -l` 的大小，那是上限。
+- **Colima 可能不止一个 profile**，每个都有自己的虚拟机和磁盘。先看 `colima list`，再用 `du -k ~/.colima/_lima/_disks/*/datadisk` 量每一个。停着的 profile 也占空间，常被漏掉。非默认的 profile 要指明：`colima ssh -p <profile> -- sudo fstrim -av`，Docker 命令也要用 `docker context use` 或 `-H` 切到对应的虚拟机。每日清理的 `docker` 只处理配置里写的那一个。
+- 顺序是先清匿名卷和缓存，再 trim；只做前一步，Mac 上看不到空间变化。
 
 ## Orca
 

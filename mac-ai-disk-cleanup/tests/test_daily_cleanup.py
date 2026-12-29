@@ -254,6 +254,170 @@ class CleanupTests(unittest.TestCase):
         os.utime(item['path'] / 'info.plist', (self.now, self.now))
         self.assertEqual(self.c.reason('derived_data', item), 'recent_mtime')
 
+    def aged(self, p, days, name='sub/deep/file'):
+        """Folder p holding one nested file, everything in it last modified that many days ago"""
+        (p / name).parent.mkdir(parents=True)
+        (p / name).touch()
+        for x in [p] + list(p.rglob('*')):
+            os.utime(x, (self.now - days * 86400,) * 2)
+        return {'path': p}
+
+    def opened(self, p):
+        self.c.refs = [(123, 'helper', '7r', str(p / 'sub/deep/file'))]
+
+    def module_cache(self, days=15):
+        return self.aged(self.home / 'Library/Developer/Xcode/DerivedData/ModuleCache.noindex', days)
+
+    def test_idle_module_cache_found_by_scan(self):
+        item = self.module_cache()
+        self.c.scan()
+        self.assertIn(('derived_data', item), self.c.candidates)
+
+    def test_module_cache_skipped_while_anything_builds(self):
+        item = self.module_cache()
+        for command in ('/Applications/Xcode.app/Contents/MacOS/Xcode', '/Applications/Xcode beta.app/Contents/MacOS/Xcode -x',
+                        'xcodebuild -scheme App', '/usr/bin/xcodebuild build', '/toolchain/usr/bin/swift-frontend -c a.swift',
+                        '/toolchain/usr/bin/swift-build', '/toolchain/usr/bin/swift-test --parallel',
+                        '/x/SourceKitService.xpc/Contents/MacOS/SourceKitService'):
+            with self.subTest(command=command):
+                self.c.commands = [command]
+                self.assertEqual(self.c.reason('derived_data', item), 'xcode_or_swift_running')
+        # Tools shipped inside Xcode.app run all day without building anything
+        self.c.commands = ['/Applications/Xcode.app/Contents/Developer/usr/bin/git status']
+        self.assertIsNone(self.c.reason('derived_data', item))
+
+    def test_module_cache_open_file_skipped(self):
+        item = self.module_cache()
+        self.opened(item['path'])
+        self.assertEqual(self.c.reason('derived_data', item), 'process_reference')
+
+    def test_module_cache_recent_file_at_any_depth_skipped(self):
+        item = self.module_cache(13)
+        self.assertEqual(self.c.reason('derived_data', item), 'recent_mtime')
+        for x in [item['path']] + list(item['path'].rglob('*')):
+            os.utime(x, (self.now - 15 * 86400,) * 2)
+        self.assertIsNone(self.c.reason('derived_data', item))
+        os.utime(item['path'] / 'sub/deep/file', (self.now, self.now))
+        self.assertEqual(self.c.reason('derived_data', item), 'recent_mtime')
+
+    def test_module_cache_unreadable_folder_or_symlink_skipped(self):
+        item = self.module_cache()
+        deep = item['path'] / 'sub/deep'
+        deep.chmod(0)
+        self.addCleanup(lambda: deep.exists() and deep.chmod(0o700))
+        self.assertEqual(self.c.reason('derived_data', item), 'directory_unreadable')
+        deep.chmod(0o700)
+        moved = item['path'].rename(self.home / 'elsewhere')
+        item['path'].symlink_to(moved)
+        self.assertEqual(self.c.reason('derived_data', item), 'missing_or_symlink')
+
+    def sparkle(self, days=8, app='com.example.app'):
+        return self.aged(self.home / 'Library/Caches' / app / 'org.sparkle-project.Sparkle/Installation', days)
+
+    def lark(self, days=8, name='update.noindex'):
+        return self.aged(self.home / 'Library/Application Support/LarkShell/update' / name, days)
+
+    def test_idle_app_updates_found_by_scan(self):
+        items = [self.sparkle(), self.lark(), self.lark(name='update_downloading')]
+        (self.home / 'Library/Caches/plain-file').touch()
+        self.c.scan()
+        self.assertEqual([i for c, i in self.c.candidates if c == 'app_updater'], items)
+        self.assertFalse([e for e in self.c.events if e['component'] == 'app_updater' and e['level'] != 'info'])
+
+    def test_app_updates_recent_open_empty_or_symlinked_skipped(self):
+        for make in (self.sparkle, self.lark):
+            with self.subTest(make=make.__name__):
+                item = make(6)
+                p = item['path']
+                self.assertEqual(self.c.reason('app_updater', item), 'recent_mtime')
+                self.c.cfg['app_updater_idle_days'] = 5
+                self.assertIsNone(self.c.reason('app_updater', item))
+                self.opened(p)
+                self.assertEqual(self.c.reason('app_updater', item), 'process_reference')
+                self.c.refs = []
+                self.c.cfg['app_updater_idle_days'] = 7
+                moved = p.rename(self.home / (make.__name__ + '-moved'))
+                p.symlink_to(moved)
+                self.assertEqual(self.c.reason('app_updater', item), 'missing_or_symlink')
+                p.unlink()
+                p.mkdir()
+                self.assertEqual(self.c.reason('app_updater', item), 'empty_directory')
+
+    def test_sparkle_helper_blocks_only_its_own_app(self):
+        item, other = self.sparkle(), self.sparkle(app='com.example.other')
+        suffixed = self.sparkle(app='com.example.app.sparkle')
+        host = self.home / 'My App.app'
+        (host / 'Contents').mkdir(parents=True)
+        (host / 'Contents/Info.plist').write_bytes(plistlib.dumps({'CFBundleIdentifier': 'com.example.app'}))
+        framework = str(host) + '/Contents/Frameworks/Sparkle.framework/Versions/B/'
+        launcher = str(self.home / 'Library/Caches/com.example.app/org.sparkle-project.Sparkle/Launcher/x')
+        for command in (framework + 'Autoupdate com.example.app /Users/someone someone',
+                        framework + 'Updater.app/Contents/MacOS/Updater %s 0' % host,
+                        launcher + '/Updater.app/Contents/MacOS/Updater /Applications/Gone.app 0'):
+            with self.subTest(command=command):
+                self.c.commands = [command]
+                self.assertEqual(self.c.reason('app_updater', item), 'updater_running')
+                self.assertEqual(self.c.reason('app_updater', suffixed), 'updater_running')
+                self.assertIsNone(self.c.reason('app_updater', other))
+        self.c.commands = ['/Applications/Gone.app/Contents/Frameworks/Sparkle.framework/Versions/B/Autoupdate']
+        self.assertEqual(self.c.reason('app_updater', other), 'updater_unidentified')
+
+    def test_lark_update_task_or_running_updater_skipped(self):
+        items = [self.lark(), self.lark(name='update_downloading')]
+        update = items[0]['path'].parent
+        for item in items:
+            self.c.commands = [str(update / 'darwin-updater') + ' --install']
+            self.assertEqual(self.c.reason('app_updater', item), 'process_reference')
+            self.c.commands = []
+            (update / 'update.task').touch()
+            self.assertEqual(self.c.reason('app_updater', item), 'update_pending')
+            (update / 'update.task').unlink()
+            self.assertIsNone(self.c.reason('app_updater', item))
+
+    def test_app_updater_can_be_turned_off(self):
+        self.sparkle()
+        self.c.cfg['app_updater'] = False
+        self.c.scan()
+        self.assertFalse(self.c.candidates)
+        self.assertEqual(self.c.reasons['app_updater'], {'disabled': 1})
+
+    def test_app_updater_config_defaults_and_validation(self):
+        cfg = m.make_config({}, self.home)
+        self.assertEqual((cfg['app_updater'], cfg['app_updater_idle_days']), (True, 7))
+        for bad in ({'app_updater': 1}, {'app_updater_idle_days': 0}, {'app_updater_idle_days': True}):
+            with self.subTest(bad=bad), self.assertRaises(m.ConfigError):
+                m.make_config(bad, self.home)
+
+    def test_new_rules_check_again_before_trash(self):
+        cases = (('derived_data', self.module_cache(), 'xcodebuild build', 'xcode_or_swift_running'),
+                 ('app_updater', self.sparkle(), '/A.app/Contents/Frameworks/Sparkle.framework/Autoupdate com.example.app',
+                  'updater_running'))
+        self.c.scan = lambda: [self.c.inspect(c, item) for c, item, command, reason in cases]
+        calls = [0]
+        def run(args):
+            raw = self.positive(args)
+            if args[0] == '/bin/ps':
+                calls[0] += 1
+                if calls[0] > 1:
+                    raw += ''.join('99999%d %s\n' % (i, case[2]) for i, case in enumerate(cases))
+            return raw
+        self.c.run = run
+        self.c.execute()
+        self.assertFalse(self.trashes)
+        for c, item, command, reason in cases:
+            self.assertEqual(self.c.counts[c]['candidate'], 1)
+            summary = [e for e in self.c.events if (e['component'], e['operation'], e['status']) == (c, 'run', 'succeeded')]
+            self.assertEqual(summary[0]['skip_reasons'], {reason: 1})
+
+    def test_idle_app_update_goes_to_trash(self):
+        item = self.sparkle()
+        self.c.run = self.positive
+        self.c.scan = lambda: self.c.inspect('app_updater', item)
+        self.c.trash = lambda p: p.rename(self.home / 'trashed-fixture')
+        self.c.execute()
+        self.assertFalse(item['path'].exists())
+        self.assertEqual(self.c.counts['app_updater']['trashed'], 1)
+
     def positive(self, args):
         if args[0] == '/usr/sbin/lsof':
             return 'p%d\ncPython\nf3\nn%s\n' % (os.getpid(), self.log.name)
