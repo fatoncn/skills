@@ -19,7 +19,7 @@
 
 `ModuleCache.noindex` 和 `app_updater` 比别的类别多几道检查，任何一条不满足都跳过：
 
-- **`ModuleCache.noindex`** 是所有工程共用的。只要有 `Xcode`、`xcodebuild`、`swift-frontend`、`swift-build`、`swift-test`、`SourceKitService` 在运行，或里面有文件被打开、14 天内改过（查到最深一层），就不动。删掉后首次编译会变慢。
+- **`ModuleCache.noindex`** 是所有工程共用的。只要有 `Xcode`、`xcodebuild`、`swift-frontend`、`swift-build`、`swift-test`、`SourceKitService`、`clang`、`clang++` 在运行，或里面有文件被打开、14 天内改过（查到最深一层），就不动。删掉后首次编译会变慢。
 - **Sparkle 应用**（`~/Library/Caches/<应用 ID>/org.sparkle-project.Sparkle/Installation`）：这个应用的 `Autoupdate` 或 `Updater` 还在运行就不动。它们可能没打开任何文件，只是在等应用退出再安装，所以按应用 ID 认，不只看文件占用。认不出属于哪个应用时，所有 Sparkle 目录都不动，原因是 `updater_unidentified`。
 - **飞书 / Lark**（`~/Library/Application Support/LarkShell/update` 下的 `update.noindex` 和 `update_downloading`）：旁边有 `update.task` 说明更新还没装完，不动；`update` 目录里有任何文件被打开也不动。
 

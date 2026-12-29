@@ -278,12 +278,13 @@ class CleanupTests(unittest.TestCase):
         for command in ('/Applications/Xcode.app/Contents/MacOS/Xcode', '/Applications/Xcode beta.app/Contents/MacOS/Xcode -x',
                         'xcodebuild -scheme App', '/usr/bin/xcodebuild build', '/toolchain/usr/bin/swift-frontend -c a.swift',
                         '/toolchain/usr/bin/swift-build', '/toolchain/usr/bin/swift-test --parallel',
-                        '/x/SourceKitService.xpc/Contents/MacOS/SourceKitService'):
+                        '/x/SourceKitService.xpc/Contents/MacOS/SourceKitService', 'clang -c a.c',
+                        '/toolchain/usr/bin/clang -x c -', '/usr/bin/clang++ -c a.cc'):
             with self.subTest(command=command):
                 self.c.commands = [command]
                 self.assertEqual(self.c.reason('derived_data', item), 'xcode_or_swift_running')
         # Tools shipped inside Xcode.app run all day without building anything
-        self.c.commands = ['/Applications/Xcode.app/Contents/Developer/usr/bin/git status']
+        self.c.commands = ['/Applications/Xcode.app/Contents/Developer/usr/bin/git status', '/usr/bin/clang-format a.c']
         self.assertIsNone(self.c.reason('derived_data', item))
 
     def test_module_cache_open_file_skipped(self):
@@ -389,7 +390,7 @@ class CleanupTests(unittest.TestCase):
                 m.make_config(bad, self.home)
 
     def test_new_rules_check_again_before_trash(self):
-        cases = (('derived_data', self.module_cache(), 'xcodebuild build', 'xcode_or_swift_running'),
+        cases = (('derived_data', self.module_cache(), '/usr/bin/clang -c a.c', 'xcode_or_swift_running'),
                  ('app_updater', self.sparkle(), '/A.app/Contents/Frameworks/Sparkle.framework/Autoupdate com.example.app',
                   'updater_running'))
         self.c.scan = lambda: [self.c.inspect(c, item) for c, item, command, reason in cases]
