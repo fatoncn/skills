@@ -380,6 +380,15 @@ class CleanupTests(unittest.TestCase):
                 p.mkdir()
                 self.assertEqual(self.c.reason('app_updater', item), 'empty_directory')
 
+    def test_watchman_counts_as_in_use_for_the_new_rules(self):
+        for c, item in (('derived_data', self.module_cache()), ('app_updater', self.sparkle()), ('app_updater', self.lark())):
+            with self.subTest(path=item['path']):
+                self.assertIsNone(self.c.reason(c, item))
+                self.c.refs = [(123, 'watchman', '7r', str(item['path'] / 'sub'))]
+                self.assertEqual(self.c.reason(c, item), 'process_reference')
+                self.assertFalse(self.c.busy(item['path']))  # still ignored for worktrees
+                self.c.refs = []
+
     def test_sparkle_helper_blocks_only_its_own_app(self):
         item, other = self.sparkle(), self.sparkle(app='com.example.other')
         suffixed = self.sparkle(app='com.example.app.sparkle')

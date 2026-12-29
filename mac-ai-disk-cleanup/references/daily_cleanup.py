@@ -358,12 +358,13 @@ class Cleaner:
             raise CheckFailed('lsof_positive_control_no_log')
         self.refs, self.commands, self.pids = refs, commands, pids
 
-    def busy(self, path):
+    def busy(self, path, allow_watchman=True):
+        """watchman keeps every checkout it watches open, so by default it does not count"""
         path = Path(path).resolve()
         aliases = {str(path)}
         if str(path).startswith('/private/var/'):
             aliases.add(str(path)[8:])
-        return any(c != 'watchman' and inside(n, path) for p, c, f, n in self.refs) or any(a in c for a in aliases for c in self.commands)
+        return any(not (allow_watchman and c == 'watchman') and inside(n, path) for p, c, f, n in self.refs) or any(a in c for a in aliases for c in self.commands)
 
     def git(self, path, *args):
         return self.run(['/usr/bin/git', '-C', path] + list(args)).strip()
@@ -675,7 +676,7 @@ class Cleaner:
                 return 'missing_or_symlink'
             if any(XCODE_BUILD.search(c) for c in self.commands):
                 return 'xcode_or_swift_running'
-            if self.busy(p):
+            if self.busy(p, allow_watchman=False):
                 return 'process_reference'
             return 'recent_mtime' if self.changed_inside(p, self.cfg['derived_data_idle_days']) else None
         if p.is_symlink() or not p.is_dir() or not (p / 'info.plist').is_file():
@@ -723,7 +724,7 @@ class Cleaner:
             if not absent(p.parent / 'update.task'):
                 return 'update_pending'
             used = p.parent  # the updater program sits next to the packages
-        if self.busy(used):
+        if self.busy(used, allow_watchman=False):
             return 'process_reference'
         return 'recent_mtime' if self.changed_inside(p, self.cfg['app_updater_idle_days']) else None
 
