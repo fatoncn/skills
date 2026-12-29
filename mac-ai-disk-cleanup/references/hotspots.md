@@ -59,7 +59,7 @@
 - 测试容器删除时没带 `-v`，会留下大量匿名卷。里面可能有数据，列出来由用户运行 `docker volume prune`，不要加 `-a`：不加时只删没有容器在用的匿名卷，加了会连没在用的命名卷一起删。
 - 列出的缓存大小会高估，因为各层互相共享。以 prune 自己报告的数字为准。
 - 虚拟机的磁盘文件不会随 prune 自动变小，还要在虚拟机里做一次 trim，例如 `colima ssh -- sudo fstrim -av`。用 `du -k <磁盘文件>` 对比前后，不要看 `ls -l` 的大小，那是上限。
-- **Colima 可能不止一个 profile**，每个都有自己的虚拟机和磁盘。先看 `colima list`，再用 `du -k ~/.colima/_lima/_disks/*/datadisk` 量每一个。停着的 profile 也占空间，常被漏掉。非默认的 profile 要指明：`colima ssh -p <profile> -- sudo fstrim -av`，Docker 命令也要用 `docker context use` 或 `-H` 切到对应的虚拟机。每日清理的 `docker` 只处理配置里写的那一个。
+- **Colima 可能不止一个 profile**，每个都有自己的虚拟机和磁盘。先看 `colima list`，再用 `du -k ~/.colima/_lima/_disks/*/datadisk` 量每一个。停着的 profile 也占空间，常被漏掉。非默认的 profile 要指明：`colima ssh -p <profile> -- sudo fstrim -av`，Docker 命令也要用 `docker context use` 或 `-H` 单独指到同一个虚拟机。每日清理的 `docker` 和其中的 trim 按默认 profile 设计，改 `docker_socket` 不会让 trim 跟着换虚拟机，非默认的 profile 要手动清。
 - 顺序是先清匿名卷和缓存，再 trim；只做前一步，Mac 上看不到空间变化。
 
 ## Orca
