@@ -3,6 +3,7 @@
 import contextlib
 import io
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -43,12 +44,79 @@ def run(text, code=CODE, suffix='', now=NOW):
     return brief.check(text, code, suffix, now)
 
 
+# 规则原句 → brief.py 里对应的检查。原句不在了，说明规则改过：先核对那条检查，两边一致后再更新这里的原句
+SOURCES = {
+    'orchestrate.md': {
+        '第 2 轮复审起，默认同时派一个减法复审': '「没派减法复审」提醒，从第 2 轮算起',
+        '这是默认，不是硬性：派不派、哪一轮派，由你': '「没派减法复审」提醒，2 轮只是留意',
+        '复审之后代码只要又改过，就**必再派一轮审增量**': '复审早于最后一次改代码，算要补',
+        '机械检查：每次重做，对着最终版本': '机械检查早于最后一次改代码，算要补',
+        '看改动：每次看这一轮的增量': '看改动早于最后一次改代码，算要补',
+        '额外审查：做过的，对增量再跑': '额外审查早于最后一次改代码，算要补',
+        '小验收、大验收：按第 7 节「返工后的复测」判': '小验收、大验收早于最后一次改代码，只算留意',
+        '验收通过后的返工不重跑整套冒烟': '小验收、大验收早于最后一次改代码，只算留意',
+        '它引出的这一轮复审不计入第 ⑤ 条的轮次': '「没派减法复审」提醒里扣掉的轮数（extra）',
+        '最后一张表里有 ❌ 的不报可合': '「某某没做」提醒，算要补',
+        '走极简流程的在第一行写明依据': 'check_flow：走极简没写依据就拦',
+        '### 额外审查（可选，默认不做）': '缺行检查里放过「额外审查」',
+    },
+    'templates.md': {
+        '减法复审没派的，复审 2 轮算「留意」，3 轮以上算「要补」': '「没派减法复审」提醒的级别',
+        '格式不对不输出；内容不拦': '哪些拦、哪些只提醒',
+        '✅ 做了、⚠️ 没做全（只做了一部分）、➖ 不做（按规则或用户的话不需要）、❌ 未做（该做没做）': 'MARKS 四个符号和报错里的含义',
+        '每一行都填，结果一栏只填符号，四选一': '缺行、空行、结果符号的检查',
+        '这几行，完成时间早于「最后一次改代码」就是没覆盖最终版本': 'TIMED 和早于最后一次改代码的提醒',
+        '写成 `MM-DD HH:MM`，只知道哪天的写 `MM-DD`': 'parse_time 和完成时间的检查',
+        '**完成时间写这个环节最后一次做完的时间**': '完成时间在将来就拦',
+        '不凭印象写；你自己做的（看改动、自己重跑的检查）做完当场记下时间。没做的填 ➖': '完成时间可以填 ➖',
+        '**能不能报可合只看最后一张表**': '完成时间、缺行和提醒只看最后一张表',
+        '**「要补」是流程缺了一步**': 'MUST 这一级',
+        '「留意」是可能没问题的，原样留着': 'MAYBE 这一级',
+        '首行的复审轮数是派过的总轮数，返工轮数是发回实现者改了几轮': 'check_flow 和首行轮数对不上的提醒',
+        '由脚本从提交记录里取，同步 base 的合并不算': 'code_time 跳过合并提交',
+        '每改一次加一张表': 'form --add 和改需求标题的检查',
+        '项目自己要求的环节可以加行，放在最后': '行的排序，不认识的行不拦',
+    },
+}
+REFERENCES = Path(brief.__file__).resolve().parent.parent / 'references'
+
+
+@unittest.skipUnless(REFERENCES.is_dir(), '找不到 ../references/，没法核对规则原句')
+class Sources(unittest.TestCase):
+    def test_rules_still_say_so(self):
+        for name, rules in SOURCES.items():
+            text = (REFERENCES / name).read_text(encoding='utf-8')
+            for quote, where in rules.items():
+                with self.subTest(quote):
+                    if quote not in text:
+                        self.fail('\n规则改了：%s 里找不到「%s」。\n核对 brief.py 的这条检查：%s。\n两边一致后，再更新 SOURCES 里的原句。'
+                                  % (name, quote, where))
+
+    def test_row_names(self):
+        hint = '规则里的环节变了：核对 brief.py 的 %s，两边一致后再改这条测试'
+        text = (REFERENCES / 'templates.md').read_text(encoding='utf-8')
+        timed = re.search(r'^- (\S+)这几行，完成时间早于', text, re.M)
+        self.assertEqual(set(timed.group(1).split('、')) if timed else None, brief.TIMED, hint % 'TIMED')
+        text = (REFERENCES / 'orchestrate.md').read_text(encoding='utf-8')
+        flow = re.search(r'^调研.*→.*收口$', text, re.M)
+        self.assertTrue(flow, hint % 'ROWS')
+        steps = re.split(r'\s*[→↔]\s*', re.sub(r'（.*?）|\*', '', flow.group()))
+        inside = ['机械检查', '看改动', '减法复审']  # 写在括号里的
+        self.assertEqual([x for x in steps if x not in ('你验收这一轮', '返工', '收口')], [x for x in brief.ROWS if x not in inside], hint % 'ROWS')
+        found = [flow.group().find(x) for x in brief.ROWS]
+        self.assertTrue(-1 not in found and found == sorted(found), hint % 'ROWS')
+
+
 class Case(unittest.TestCase):
-    def ok(self, text, **kw):
-        out, problems, notes = run(text, **kw)
+    def ok(self, text, *facts, **kw):
+        """一次出成品，提醒正好是这几条（级别：事实），都印在最后一张表和隐藏标记之间；成品再跑一遍不变。"""
+        out, problems, got, _ = run(text, **kw)
         self.assertEqual(problems, [])
-        again = run(out, **kw)
-        self.assertEqual((again[0], again[1]), (out, []), '成品再跑一遍结果要一样')
+        self.assertEqual(['%s：%s' % x for x in got], list(facts))
+        printed = ''.join('> 脚本提醒（%s）：%s\n' % x for x in got)
+        self.assertIn('|\n\n' + printed + ('\n' if facts else '') + '<!-- foreman-brief', out)
+        self.assertEqual(out.count('脚本提醒'), len(facts))
+        self.assertEqual(run(out, **kw)[:3], (out, [], got))
         return out
 
     def bad(self, text, *words, count=1, **kw):
@@ -88,7 +156,7 @@ class Format(Case):
         self.bad(draft(看改动='06-10 12:30 | ✅ | 改了 a | b 两处'), '有 5 列', '\\|')
         self.ok(draft(看改动='06-10 12:30 | ✅ | 改了 `a \\| b` 两处'))
         self.bad(draft(看改动='06-10 12:30 | 通过 | 看过'), '只填一个符号')
-        self.bad(draft().replace('| 完成时间 |', '| 时间 |'), '表头')
+        self.bad(draft().replace('| 环节 | 完成时间 |', '| 环节 |'), '表头')
 
     def test_row_order(self):
         extra = '| 灰度观察 | ➖ | ➖ | 无 |\n'
@@ -97,12 +165,17 @@ class Format(Case):
         out = self.ok(head + extra + '| 调研' + rest + review)
         names = [x.split(' | ')[0][2:] for x in out.splitlines() if x.startswith('| ')][1:]
         self.assertEqual(names, brief.ROWS + ['灰度观察'])
-        self.bad(head + extra + '| 调研' + rest.replace('不属于四种情况', '同上'), '不敢代排')
+        out = self.ok(head + extra + '| 调研' + rest.replace('不属于四种情况', '同上'))
+        self.assertLess(out.index('灰度观察'), out.index('| 调研'), '写了「同上」的不挪行')
 
-    def test_own_rows_only_checked_for_format(self):
+    def test_own_rows(self):
         self.ok(draft(灰度观察='➖ | ➖ | 不需要'))
-        self.bad(draft(灰度观察='昨晚 | ✅ | 看过'), '「灰度观察」行', '没写成')
-        self.bad(draft(灰度观察='➖ | ❌ | 还没看'), '还是 ❌')
+        self.bad(draft(灰度观察='昨晚 | ✅ | 看过'), '「灰度观察」行', '没按格式写')
+
+    def test_own_row_name_keeps_spaces(self):
+        out = self.ok(draft(**{'API v2 兼容性': '➖ | ➖ | 没碰接口'}).replace('| 看改动 |', '| 看 改动 |'))
+        self.assertIn('\n| API v2 兼容性 |', out)
+        self.assertIn('\n| 看改动 |', out)
 
     def test_unfilled_form(self):
         text = brief.join('## Foreman 简报', brief.FLOW_FORM, brief.blank(brief.ROWS, brief.HINTS))
@@ -122,69 +195,80 @@ class Format(Case):
         self.assertRegex(out, r'<!-- foreman-brief \S+ -->\n\n要知道的')
         self.assertTrue(out.endswith(tail + '\n'))
         self.assertEqual(out.count('<!-- foreman-brief'), 1)
-        self.assertEqual(len(run(old + draft() + tail)[2]), 2)
+        self.assertEqual(len(run(old + draft() + tail)[3]), 2)
 
 
-class Rules(Case):
-    def test_todo(self):
-        self.bad(draft(小验收='➖ | ❌ | 还没跑'), '还是 ❌', '原话')
-
-    def test_time_must_cover_final_version(self):
-        for name in brief.TIMED:
-            self.bad(draft(**{name: '06-10 11:59 | ✅ | 做了'}), name, '早于最后一次改代码')
-            self.ok(draft(**{name: '06-10 11:59 | ⚠️ | 之后只同步了主干，按同步不算那条不重做'}))
-            self.bad(draft(**{name: '06-10 | ✅ | 做了'}), '到分钟')
-            self.bad(draft(**{name: '➖ | ✅ | 做了'}), '到分钟')
-            self.ok(draft(**{name: '06-10 12:00 | ✅ | 同一分钟'}))
-        self.ok(draft(调研='06-01 | ✅ | 看过', 减法复审='06-10 11:00 | ✅ | 删了一处'))
-
-    def test_future_and_nonsense_time(self):
+class Times(Case):
+    def test_three_forms_for_every_row(self):
+        for name in brief.ROWS:
+            for when in ('06-10 12:30', '06-10', '➖'):
+                self.ok(draft(**{name: when + ' | ⚠️ | 只做了一半'}))
+            for when in ('06-10 13:0x', '06-10 下午', '06-31', '见页面', ''):
+                self.bad(draft(**{name: when + ' | ⚠️ | 只做了一半'}), name, '没按格式写')
         self.bad(draft(看改动='06-10 18:01 | ✅ | 看过'), '在将来')
-        self.bad(draft(看改动='06-11 09:00 | ⚠️ | 只看了一半'), '在将来')
-        self.bad(draft(看改动='06-31 09:00 | ✅ | 看过'), '没写成')
-        self.bad(draft(看改动='06-10 13:0x | ✅ | 看过'), '没写成')
-        self.bad(draft(实现='06-10 下午 | ✅ | 甲模型'), '可以只写日期')
+        self.bad(draft(看改动='06-11 | ⚠️ | 只看了一半'), '在将来')
+
+    def test_note_must_be_written(self):
+        self.bad(draft(看改动='06-10 12:30 | ✅ | '), '交代是空的')
+        self.bad(draft(看改动='06-10 12:30 | ✅ | <含越界核查>'), '交代是空的')
+
+
+class Facts(Case):
+    """内容不拦，只把事实印出来。"""
+
+    def test_final_version(self):
+        for name in brief.TIMED:
+            level = '留意：' if name in ('小验收', '大验收') else '要补：'
+            unsure = '留意：' + name + '没写到分钟，核不了是否覆盖最终版本'
+            self.ok(draft(**{name: '06-10 11:59 | ✅ | 做了'}), level + name + '完成于 06-10 11:59，早于最后一次改代码 06-10 12:00')
+            self.ok(draft(**{name: '06-09 | ✅ | 做了'}), level + name + '完成于 06-09，早于最后一次改代码 06-10 12:00')
+            self.ok(draft(**{name: '06-10 | ✅ | 做了'}), unsure)
+            self.ok(draft(**{name: '➖ | ✅ | 做了'}), unsure)
+            self.ok(draft(**{name: '06-10 12:00 | ✅ | 同一分钟'}))
+            self.ok(draft(**{name: '06-10 11:59 | ⚠️ | 之后只同步了主干'}))
+        self.ok(draft(看改动='06-10 | ✅ | 改完第二天看的'), code=datetime(2026, 6, 9, 23, 0))
+        self.ok(draft(调研='06-01 | ✅ | 看过', 减法复审='06-10 11:00 | ✅ | 删了一处'))
 
     def test_new_year(self):
         rows = {k: '➖ | ➖ | 用户说这次免了' for k in GOOD}
         kw = dict(code=datetime(2026, 12, 31, 23, 0), now=datetime(2027, 1, 2, 9, 0))
         self.ok(draft(FLOW, **dict(rows, 复审='12-31 23:30 | ✅ | 一轮')), **kw)
-        self.ok(draft(FLOW, **dict(rows, 复审='01-01 00:10 | ✅ | 一轮')), **kw)
-        self.bad(draft(FLOW, **dict(rows, 复审='12-31 22:30 | ✅ | 一轮')), '早于', **kw)
+        self.ok(draft(FLOW, **dict(rows, 复审='01-01 | ✅ | 一轮')), **kw)
+        self.ok(draft(FLOW, **dict(rows, 复审='12-31 22:30 | ✅ | 一轮')), '要补：复审完成于 12-31 22:30，早于最后一次改代码 12-31 23:00', **kw)
         self.bad(draft(FLOW, **dict(rows, 复审='01-03 08:00 | ✅ | 一轮')), '在将来', **kw)
         kw['code'] = datetime(2027, 1, 1, 8, 0)
-        self.bad(draft(FLOW, **dict(rows, 复审='12-31 23:30 | ✅ | 一轮')), '早于', **kw)
-
-    def test_reasons(self):
-        for note in ('没做', '不需要。', '无', 'N/A', '➖', '没做，不需要'):
-            self.bad(draft(小验收='➖ | ➖ | ' + note), '不是理由')
-        self.bad(draft(小验收='➖ | ➖ | '), '交代是空的')
-        self.bad(draft(看改动='06-10 12:30 | ✅ | '), '交代是空的')
-        for note in ('只改文档', '没有页面', '没做：只改了一个数字', '同上', '用户原话「不用验」'):
-            self.ok(draft(小验收='➖ | ➖ | ' + note))
+        self.ok(draft(FLOW, **dict(rows, 复审='12-31 23:30 | ✅ | 一轮')), '要补：复审完成于 12-31 23:30，早于最后一次改代码 01-01 08:00', **kw)
 
     def test_review_rounds(self):
-        self.bad(draft('流程：完整　复审：0 轮　返工：0 轮'), '复审 0 轮', '✅')
-        self.ok(draft('流程：完整　复审：0 轮　返工：0 轮', 复审='➖ | ➖ | 只改错字，按规则可以不派'))
-        self.bad(draft(复审='➖ | ➖ | 只改错字'), '却都没做过')
-        self.ok(draft(复审='06-10 11:00 | ⚠️ | 两行增量没再派，走极简自己看的'))
-        # 轮数只认首行，不从交代里猜
-        self.ok(draft(复审='06-10 13:00 | ✅ | 一轮；另连跑 500 轮没有出错'))
+        none = '流程：完整　复审：0 轮　返工：0 轮'
+        self.ok(draft(none), '要补：首行写复审 0 轮，表里的复审填了 ✅')
+        self.ok(draft(none, 复审='➖ | ➖ | 只改错字'))
+        self.ok(draft(复审='➖ | ➖ | 只改错字'), '要补：首行写复审 1 轮，各张表的复审都没填 ✅ 或 ⚠️')
+        self.ok(draft(复审='06-10 13:00 | ✅ | 一轮；另连跑 500 轮没有出错'))  # 轮数只认首行
 
     def test_trim(self):
         two = '流程：完整　复审：2 轮　返工：1 轮'
-        for note in ('没做', '两轮收敛', '没到第三轮', '第 2 轮就通过了', '没到轮次', '共 2 轮复审未达第 3 轮触发条件', '没派：第二轮没有新意见',
-                     '复审第 2 轮即收敛，未达第 3 轮触发条件，按规则免做。', '仅返工 1 轮，未达第 3 轮减法复审触发线'):
-            self.bad(draft(two, 减法复审='➖ | ➖ | ' + note), '没说为什么不会做重')
-            self.bad(draft(two, 减法复审='➖ | ⚠️ | ' + note), '没说为什么不会做重')
-        for note in ('这张本身就是删代码', '两轮收敛，生产代码只加了八行', '第二轮是改需求引出的，不计轮次', '没派：没有新增状态', '用户说不用派'):
-            self.ok(draft(two, 减法复审='➖ | ➖ | ' + note))
+        for note in ('没做', '无', '两轮收敛', '漏了', '只加了八行，没有新增状态'):  # 理由写什么都一样印
+            self.ok(draft(two, 减法复审='➖ | ➖ | ' + note), '留意：复审 2 轮，没派减法复审')
         self.ok(draft(two, 减法复审='06-10 12:40 | ✅ | 删了一处'))
-        self.ok(draft(减法复审='➖ | ➖ | 没到轮次'))
-        self.bad(draft(two, 减法复审='➖ | ➖ | '), '交代是空的')
+        self.ok(draft(减法复审='➖ | ➖ | 没做'))
 
-    def test_all_problems_at_once(self):
-        self.bad(draft('流程：标准　返工：0 轮', 调研=None, 小验收='➖ | ❌ | 没跑', 复审='06-10 11:00 | ✅ | 一轮'), count=5)
+    def test_old_reminders_are_dropped(self):
+        stale = '\n> 脚本提醒：旧写法\n> 脚本提醒（要补）：看改动没做\n> 脚本提醒（留意）：别的\n'
+        self.ok(draft() + stale)
+
+    def test_honest_gaps_pass_first_time(self):
+        """如实写漏了的，一次就出成品。"""
+        three = '流程：完整　复审：3 轮　返工：2 轮'
+        self.ok(draft(three, 减法复审='➖ | ❌ | 漏了，第 2 轮就该派'), '要补：减法复审没做', '要补：复审 3 轮，没派减法复审')
+        self.ok(draft(看改动='06-10 11:20 | ✅ | 最后那次改动忘了看'), '要补：看改动完成于 06-10 11:20，早于最后一次改代码 06-10 12:00')
+        self.ok(draft(复审='06-10 | ✅ | 一轮，只记得是今天'), '留意：复审没写到分钟，核不了是否覆盖最终版本')
+        self.ok(draft(小验收='➖ | ❌ | 漏了，没跑'), '要补：小验收没做')
+        self.ok(draft(调研='➖ | ➖ | 没做', 机械检查='➖ | ✅ | 跑过，忘了记时间', 复审='➖ | ❌ | 没派'),
+                '要补：复审没做', '要补：首行写复审 1 轮，各张表的复审都没填 ✅ 或 ⚠️', '留意：机械检查没写到分钟，核不了是否覆盖最终版本')
+
+    def test_all_format_problems_at_once(self):
+        self.bad(draft('流程：标准　返工：0 轮', 调研=None, 小验收='➖ | 没跑 | 没跑', 复审='昨晚 | ✅ | 一轮'), count=5)
 
 
 class Changes(Case):
@@ -203,12 +287,19 @@ class Changes(Case):
 
     def test_across_tables(self):
         two = '流程：完整　复审：2 轮　返工：1 轮'
-        self.ok(self.two({'减法复审': '06-10 09:00 | ✅ | 删了一处'}, flow=two, 减法复审='➖ | ➖ | 没到轮次'))
+        self.ok(self.two({'减法复审': '06-10 09:00 | ✅ | 删了一处'}, flow=two.replace('2 轮', '3 轮'), 减法复审='➖ | ➖ | 上一张做过'))
         # 改需求引出的那一轮不计：两张表各一轮不用派，再多一轮就要
         self.ok(self.two({}, flow=two, 减法复审='➖ | ➖ | 没到轮次'))
-        self.bad(self.two({}, flow=two.replace('2 轮', '3 轮'), 减法复审='➖ | ➖ | 没到轮次'), '没说为什么不会做重')
+        self.ok(self.two({}, flow=two.replace('2 轮', '3 轮')), '留意：复审 3 轮（其中改需求引出的 1 轮不算），没派减法复审')
+        self.ok(self.two({}, flow=two.replace('2 轮', '4 轮')), '要补：复审 4 轮（其中改需求引出的 1 轮不算），没派减法复审')
         self.ok(self.two({}, 复审='➖ | ➖ | 只改了颜色，用户说不用再审'))
-        self.bad(self.two({}, flow='流程：完整　复审：0 轮　返工：0 轮', 复审='➖ | ➖ | 用户说不审'), '第 1 张表「复审」行')
+        self.ok(self.two({}, flow='流程：完整　复审：0 轮　返工：0 轮', 复审='➖ | ➖ | 用户说不审'), '要补：首行写复审 0 轮，表里的复审填了 ✅')
+
+    def test_change_before_first_review(self):
+        # 改需求时还没复审过：后面的两轮都算，不扣
+        two = '流程：完整　复审：2 轮　返工：1 轮'
+        first = {'复审': '➖ | ➖ | 还没走到就改了需求'}
+        self.ok(self.two(first, flow=two), '留意：复审 2 轮，没派减法复审')
 
     def test_title(self):
         self.bad(self.two({}, title='\n说明一句\n\n'), '改需求：原来 → 改成')
@@ -219,7 +310,7 @@ class Changes(Case):
 
 class CodeLine(Case):
     def test_script_wins_over_draft(self):
-        out, problems, notes = run(draft(code='06-10 09:00（记错了）'))
+        out, problems, facts, notes = run(draft(code='06-10 09:00（记错了）'))
         self.assertIn('最后一次改代码：06-10 12:00\n', out)
         self.assertIn('06-10 09:00（记错了）', notes[0])
         self.assertIn('06-10 12:00（之后只改了描述）\n', self.ok(draft(code='06-10 12:00（之后只改了描述）')))
@@ -291,6 +382,19 @@ class Cli(unittest.TestCase):
         code, out, err = self.run_cli('form', *self.span('--code-commit', merged))
         self.assertIn('最后一次改代码：%s\n' % self.at(merged), out)
 
+    def test_commit_without_subject(self):
+        self.clock += 1
+        self.git('commit', '-q', '--allow-empty', '--allow-empty-message', '-m', '')
+        code, out, err = self.run_cli('form', *self.span())
+        self.assertEqual(code, 0, err)
+        self.assertIn('最后一次改代码：%s\n' % self.at('HEAD'), out)
+
+    def test_odd_line_break_in_subject(self):
+        self.commit('前半\u2028后半')
+        code, out, err = self.run_cli('form', *self.span())
+        self.assertEqual(code, 0, err)
+        self.assertIn('最后一次改代码：%s\n' % self.at('HEAD'), out)
+
     def test_code_commit(self):
         mine = self.commit('改功能')
         later = self.commit('只改说明')
@@ -321,8 +425,15 @@ class Cli(unittest.TestCase):
         self.assertTrue(out.startswith('## Foreman 简报'))
         self.assertEqual(self.run_cli('check', self.file(out), '--code-time', '06-10 12:00')[:2], (0, out))
         code, out, err = self.run_cli('check', path, '--code-time', '06-10 15:00')
+        self.assertEqual((code, out.count('> 脚本提醒（要补）：'), err.count('早于最后一次改代码')), (0, 3, 3))
+        self.assertIn('→ 补做后再跑一遍', err)
+        self.assertNotIn('留意', err)
+        code, out, err = self.run_cli('check', self.file(draft(小验收='➖ | ❌ | 没跑')), '--code-time', '06-10 12:00')
+        self.assertEqual((code, '> 脚本提醒（要补）：小验收没做\n' in out), (0, True))
+        self.assertIn('有 ❌，先别报可合', err)
+        code, out, err = self.run_cli('check', self.file(draft(调研=None)), '--code-time', '06-10 12:00')
         self.assertEqual((code, out), (1, ''))
-        self.assertIn('不通过，3 处', err)
+        self.assertIn('没做就填 ❌ 或写漏了', err)
 
     def test_add(self):
         done = self.run_cli('check', self.file(draft(灰度观察='➖ | ➖ | 没有灰度') + '\n署名'), '--code-time', '06-10 12:00')[1]
