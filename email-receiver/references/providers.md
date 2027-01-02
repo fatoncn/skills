@@ -4,7 +4,7 @@
 
 - 都不写 `smtp` 段。只有一个账号能写 `default = true`。
 - 示例里的 `alice@example.com` 换成自己的完整邮箱地址。
-- 钥匙串条目的命名：`-s himalaya-<账号名> -a <邮箱地址>`，录入命令见 [SKILL.md](../SKILL.md)「首次配置」。
+- 密码与令牌按全局或项目规则约定的凭证来源保存和取用（录入见 [SKILL.md](../SKILL.md)「首次配置」），每个邮箱账号使用独立的凭证条目，互不共用。配置里只写 `*.command`（直接调用规则约定的取密命令输出到标准输出，或由外层按需注入进程环境变量后用 `["printenv", "<变量名>"]` 读取），不写 `*.raw` 明文；模板中的 `["<取密命令>", "..."]` / `["<取令牌命令>", "..."]` 按实际规则替换。
 - **`sasl.plain` 和 `sasl.login` 不能随便换**：前者发 `AUTHENTICATE PLAIN`，后者发 IMAP `LOGIN`。163、126、阿里邮箱只认后者。报 `Not support mechanism` 或 `invalid command` 时先查这里。
 - 专用密码本身通常也能发信和删信，只读靠的是不配 `smtp` 加上遵守 SKILL.md 的底线。能申请只读令牌的（Gmail API、Graph、Fastmail）优先用只读令牌。
 
@@ -17,7 +17,7 @@
 default = true
 imap.server = "imaps://imap.gmail.com:993"
 imap.sasl.plain.username = "alice@example.com"
-imap.sasl.plain.password.command = ["security", "find-generic-password", "-s", "himalaya-personal", "-a", "alice@example.com", "-w"]
+imap.sasl.plain.password.command = ["<取密命令>", "..."]
 mailbox.alias.sent = "[Gmail]/Sent Mail"
 mailbox.alias.drafts = "[Gmail]/Drafts"
 mailbox.alias.trash = "[Gmail]/Trash"
@@ -60,7 +60,7 @@ imap.sasl.xoauth2.token.command = ["ortie", "token", "show", "-a", "msimap-outlo
 imap.server = "imaps://imap.163.com:993"
 imap.id.auto = true        # 不发 ID 会报 Unsafe Login
 imap.sasl.login.username = "alice@example.com"
-imap.sasl.login.password.command = ["security", "find-generic-password", "-s", "himalaya-netease", "-a", "alice@example.com", "-w"]
+imap.sasl.login.password.command = ["<取密命令>", "..."]
 ```
 
 其他 Coremail 企业邮向管理员要服务器地址，同样保留 `imap.id.auto = true`。用 `sasl.plain` 或 `sasl.xoauth2` 时再加 `imap.sasl-ir = false`：它会声明支持 SASL-IR，却拒绝这种登录。
@@ -74,7 +74,7 @@ QQ 邮箱用网页版设置里生成的授权码；企业邮用客户端专用�
 imap.server = "imaps://imap.qq.com:993"
 imap.id.auto = true
 imap.sasl.plain.username = "alice@example.com"
-imap.sasl.plain.password.command = ["security", "find-generic-password", "-s", "himalaya-qq", "-a", "alice@example.com", "-w"]
+imap.sasl.plain.password.command = ["<取密命令>", "..."]
 ```
 
 只能看到最近 30 天的信时，去网页版的收发信设置里把收取范围改成「全部」。
@@ -87,7 +87,7 @@ imap.sasl.plain.password.command = ["security", "find-generic-password", "-s", "
 [accounts.feishu]
 imap.server = "imaps://imap.feishu.cn:993"
 imap.sasl.plain.username = "alice@example.com"
-imap.sasl.plain.password.command = ["security", "find-generic-password", "-s", "himalaya-feishu", "-a", "alice@example.com", "-w"]
+imap.sasl.plain.password.command = ["<取密命令>", "..."]
 ```
 
 ## iCloud Mail
@@ -99,7 +99,7 @@ imap.sasl.plain.password.command = ["security", "find-generic-password", "-s", "
 imap.server = "imaps://imap.mail.me.com:993"
 imap.sort.fallback = true  # iCloud 的服务器排序不可信；v3.0.0 会自动识别，这里写明
 imap.sasl.plain.username = "alice"
-imap.sasl.plain.password.command = ["security", "find-generic-password", "-s", "himalaya-icloud", "-a", "alice@example.com", "-w"]
+imap.sasl.plain.password.command = ["<取密命令>", "..."]
 mailbox.alias.sent = "Sent Messages"
 ```
 
@@ -111,7 +111,7 @@ mailbox.alias.sent = "Sent Messages"
 [accounts.aliyun]
 imap.server = "imaps://imap.qiye.aliyun.com:993"
 imap.sasl.login.username = "alice@example.com"
-imap.sasl.login.password.command = ["security", "find-generic-password", "-s", "himalaya-aliyun", "-a", "alice@example.com", "-w"]
+imap.sasl.login.password.command = ["<取密命令>", "..."]
 ```
 
 ## 通用 IMAP / JMAP
@@ -123,17 +123,17 @@ JMAP 以 Fastmail 为例，生成 API token 时选只读：
 ```toml
 [accounts.fastmail]
 jmap.server = "https://api.fastmail.com/jmap/session"
-jmap.auth.bearer.token.command = ["security", "find-generic-password", "-s", "himalaya-fastmail", "-a", "alice@example.com", "-w"]
+jmap.auth.bearer.token.command = ["<取令牌命令>", "..."]
 ```
 
 ## OAuth 令牌：ortie
 
 `brew install pimalaya/tap/ortie`。从 [ortie README](https://github.com/pimalaya/ortie#configuration) 复制 Google 或 Microsoft 的现成账号到 `~/.config/ortie/config.toml`。
 
-**每个邮箱加协议的组合用一个独立别名**，如 `google-work`、`msgraph-outlook`、`msimap-outlook`；同一厂商的多个邮箱也要分开。ortie 不会按账号隔离存储，共用钥匙串条目时，后登录的会覆盖前一个的令牌，甚至读到别人的信箱。同一个别名要出现在四处：
+**每个邮箱加协议的组合用一个独立别名**，如 `google-work`、`msgraph-outlook`、`msimap-outlook`；同一厂商的多个邮箱也要分开。ortie 不会按账号隔离存储，共用同一凭证条目时，后登录的会覆盖前一个的令牌，甚至读到别人的信箱。同一个别名要出现在四处：
 
 - ortie 配置的表头 `[accounts.<ortie别名>]`
-- 两条 `storage` 命令的 `-s ortie-<ortie别名> -a <邮箱地址>`
+- 两条 `storage` 命令对应的独立凭证条目（如 `ortie-<ortie别名>`）
 - 登录命令 `ortie auth get -a <ortie别名>`
 - Himalaya 配置的 `["ortie", "token", "show", "-a", "<ortie别名>"]`
 
@@ -143,27 +143,27 @@ jmap.auth.bearer.token.command = ["security", "find-generic-password", "-s", "hi
    - Google：`["https://www.googleapis.com/auth/gmail.readonly"]`
    - Microsoft Graph：`["offline_access", "https://graph.microsoft.com/User.Read", "https://graph.microsoft.com/Mail.Read"]`
    - Microsoft IMAP：`["offline_access", "https://outlook.office.com/IMAP.AccessAsUser.All"]`，这个权限能改信，但不能发信
-2. 令牌存进钥匙串，每个别名各用各的条目（省略了照抄的 `client-id`、`endpoints` 等，其他别名同理）：
+2. 令牌按规则存入凭证来源，每个别名各用各的条目（省略了照抄的 `client-id`、`endpoints` 等，其他别名同理）：
 
    ```toml
    [accounts.google-work]
-   storage.read.command = "security find-generic-password -s ortie-google-work -a alice@example.com -w"
-   storage.write.command = "security add-generic-password -U -s ortie-google-work -a alice@example.com -w \"$(cat)\""
+   storage.read.command = "<按规则读取 google-work 令牌的命令>"
+   storage.write.command = "<按规则从标准输入写入 google-work 令牌的命令>"
 
    [accounts.msgraph-outlook]
-   storage.read.command = "security find-generic-password -s ortie-msgraph-outlook -a alice@example.com -w"
-   storage.write.command = "security add-generic-password -U -s ortie-msgraph-outlook -a alice@example.com -w \"$(cat)\""
+   storage.read.command = "<按规则读取 msgraph-outlook 令牌的命令>"
+   storage.write.command = "<按规则从标准输入写入 msgraph-outlook 令牌的命令>"
    ```
 
-   `-w "$(cat)"` 会在登录和每次刷新写回的瞬间，把令牌放进本机进程参数，`ps` 能短暂看到。只适合个人单用户的 Mac，多人共用的机器不要用，改用专用密码、只读 API token，或能从 stdin 直接写系统 Keychain API 的工具。
-3. 仅 Google：上游模板里有 `client-secret.raw`，删掉它，把值按 [SKILL.md](../SKILL.md)「首次配置」的办法交互录入钥匙串（`-s ortie-client-<ortie别名>`，`-w` 不带值），再改成读命令，这样 ortie 配置里也没有 `.raw`：
+   `storage.write.command` 优先用能直接消费标准输入的写法，避免用 `$(cat)` 把令牌拼进命令行参数导致登录和每次刷新写回时本机 `ps` 短暂可见；若所用凭证工具只能走命令参数，则仅限个人单用户机器，多人共用的机器改用专用密码、只读 API token，或支持从标准输入直接写入的凭证工具。
+3. 仅 Google：上游模板里有 `client-secret.raw`，删掉它，把值按 [SKILL.md](../SKILL.md)「首次配置」的办法交互录入凭证来源（单独使用一个条目，如 `ortie-client-<ortie别名>`），再改成读命令，这样 ortie 配置里也没有 `.raw`：
 
    ```toml
-   client-secret.command = "security find-generic-password -s ortie-client-google-work -a alice@example.com -w"
+   client-secret.command = "<按规则读取该别名 client-secret 的命令>"
    ```
 
 最后由用户在自己的终端逐个别名运行 `ortie auth get -a <ortie别名>` 完成登录，再用 `ortie token inspect -a <ortie别名>` 核对实际授予的 scope 是否只读、有没有 refresh token（不会打印令牌）。有 refresh token 时，过期会自动刷新。
 
-## 多台 Mac 同步
+## 多机同步
 
-`config.toml` 只有账号名、服务器地址和读钥匙串的命令，没有密码，可以用 dotfiles 同步；里面有邮箱地址，放私有仓库。每台机器各自装好 `himalaya`，往本机钥匙串录入同名条目，再跑一遍 `himalaya account check -a <账号名>`。用 ortie 的账号在每台机器上各登录一次。
+`config.toml` 只有账号名、服务器地址和取凭证的命令，没有密码，可以用 dotfiles 同步；里面有邮箱地址，放私有仓库。每台机器各自装好 `himalaya`，按规则接入或同步对应的凭证条目，再跑一遍 `himalaya account check -a <账号名>`。用 ortie 的账号在每台机器上各登录一次。
